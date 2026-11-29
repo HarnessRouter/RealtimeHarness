@@ -517,6 +517,10 @@ class Server:
         if call is not None:
             d["model"] = call.model
             d["responses"] = [call.record.response_dict(t) for t in call.record.turns]
+            # the call's whole usage, including what the provider reported while no turn was open, and what the
+            # caller said that no turn has answered yet: a server bills by these, not by the turns alone
+            d["usage"] = call.record.call_usage
+            d["unanswered_input"] = list(call.record.pending_input)
             if call.reason:
                 d["ended_reason"] = call.reason
             d["last_response_id"] = call.record.turns[-1].id if call.record.turns else None

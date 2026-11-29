@@ -100,6 +100,10 @@ jobs:
           ln -s "$PKG" /tmp/wheel-tests/realtime_harness
           cd /tmp/wheel-tests
           /tmp/venv/bin/python -m pytest -q -p no:cacheprovider
+          # and again without Pipecat's two LGPL packages, the install the README describes (test.yml does the same)
+          /tmp/venv/bin/pip uninstall -y soxr num2words docopt
+          /tmp/venv/bin/python -I -c "import importlib.util as u; left = [m for m in ('soxr', 'num2words', 'docopt') if u.find_spec(m)]; assert not left, left"
+          /tmp/venv/bin/python -m pytest -q -p no:cacheprovider
 
       - uses: actions/upload-artifact@v4
         with:

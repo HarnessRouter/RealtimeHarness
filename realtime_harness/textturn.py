@@ -161,6 +161,11 @@ async def _one_response(next_event: Callable[[], Awaitable[dict]], send: Callabl
     by_provider_id: dict[str, dict] = {}         # the provider's item id -> our item
     calls: list[dict] = []
     cancel_sent = False
+    loop = asyncio.get_running_loop()
+    # The wait below is cut every quarter second to look at the cancel flag, which restarts next_event()'s own
+    # timer each time: without this clock of its own, a provider that went silent mid-response held the turn
+    # for as long as the caller's limit allowed, never the EVENT_TIMEOUT_S that ends a silent turn elsewhere.
+    last_event = loop.time()
     while True:
         if cancelled.is_set() and not cancel_sent:
             await send({"type": "response.cancel"})
@@ -168,7 +173,10 @@ async def _one_response(next_event: Callable[[], Awaitable[dict]], send: Callabl
         try:
             ev = await asyncio.wait_for(next_event(), 0.25 if not cancel_sent else EVENT_TIMEOUT_S)
         except asyncio.TimeoutError:
+            if cancel_sent or loop.time() - last_event >= EVENT_TIMEOUT_S:
+                raise
             continue
+        last_event = loop.time()
         t = ev.get("type")
         if t == "error":
             err = ev.get("error") or {}
