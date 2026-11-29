@@ -6,8 +6,9 @@ served model from, so the turn's result carries it: what the provider said, neve
 for, and empty when the provider named none.
 """
 import asyncio
+import json
 
-from realtime_harness.config import HarnessConfig
+from realtime_harness.config import HarnessConfig, McpServer
 from realtime_harness.credentials import Connection
 from realtime_harness.textturn import Listener, run_text_turn
 from realtime_harness.tools import ToolExecutor
@@ -17,14 +18,14 @@ from fake_provider import FakeRealtime
 ASKED = "my-deployment"
 
 
-async def _turn(fake: FakeRealtime, text: str = "Hello"):
+async def _turn(fake: FakeRealtime, text: str = "Hello", mcp_url: str = "", max_step: int | None = None):
     url = await fake.start()
-    executor = ToolExecutor(HarnessConfig(id="h", name="h"))
+    executor = ToolExecutor(HarnessConfig(id="h", name="h", mcp_servers=[McpServer("fx", mcp_url)] if mcp_url else []))
     await executor.open()
     try:
         return await run_text_turn(Connection(url=url, headers={}, model=ASKED, ref={}), instructions="Be brief.",
                                    executor=executor, history=[], text=text, listener=Listener(),
-                                   cancelled=asyncio.Event())
+                                   cancelled=asyncio.Event(), max_step=max_step)
     finally:
         await executor.close()
         await fake.stop()
@@ -47,3 +48,49 @@ def test_a_turn_the_provider_fails_still_names_the_model():
     result = asyncio.run(_turn(FakeRealtime([], refuse_after=0, model="gpt-realtime-2.1-2026-10-01")))
     assert result.status == "failed" and result.error["code"] == "provider_error"
     assert result.model == "gpt-realtime-2.1-2026-10-01"
+
+
+# ── the step budget ─────────────────────────────────────────────────────────────────────────────
+CHAIN = "What is the weather in Paris, Lisbon and Tokyo?"          # three rounds: the provider asks one city a response
+
+
+def _rounds(result) -> list[str]:
+    """The cities whose call was answered: a round is a call AND its answer, both items this harness made."""
+    answered = {i["call_id"] for i in result.output if i["type"] == "function_call_output"}
+    return [json.loads(i["arguments"])["city"] for i in result.output if i["type"] == "function_call" and i["call_id"] in answered]
+
+
+def _asked(result) -> list[str]:
+    return [json.loads(i["arguments"])["city"] for i in result.output if i["type"] == "function_call"]
+
+
+def test_a_budget_of_one_runs_one_round_and_stops_the_turn_when_the_model_asks_for_another(mcp_url):
+    """Tasks §1.1: a server stops a task "at or after the budget". The budget was checked before the calls it
+    counted had run, so a budget of one ran no tool at all, and a client could not tell a bounded turn from one
+    whose tools never worked."""
+    result = asyncio.run(_turn(FakeRealtime([]), CHAIN, mcp_url, max_step=1))
+    assert result.status == "incomplete"
+    assert _rounds(result) == ["Paris"]                              # the one round the budget allows ran
+    assert _asked(result) == ["Paris", "Lisbon"]                     # the model asked for a second, which did not
+    assert not [i for i in result.output if i["type"] == "message"]  # and nothing was said as if the work were done
+
+
+def test_a_budget_of_two_runs_two_rounds(mcp_url):
+    result = asyncio.run(_turn(FakeRealtime([]), CHAIN, mcp_url, max_step=2))
+    assert result.status == "incomplete" and _rounds(result) == ["Paris", "Lisbon"] and _asked(result)[-1] == "Tokyo"
+
+
+def test_work_that_fits_the_budget_exactly_is_completed_not_cut(mcp_url):
+    result = asyncio.run(_turn(FakeRealtime([]), CHAIN, mcp_url, max_step=3))
+    assert result.status == "completed" and _rounds(result) == ["Paris", "Lisbon", "Tokyo"]
+    assert [i for i in result.output if i["type"] == "message"]      # the model answered from the last result
+
+
+def test_with_no_budget_the_chain_runs_to_its_end(mcp_url):
+    result = asyncio.run(_turn(FakeRealtime([]), CHAIN, mcp_url))
+    assert result.status == "completed" and _rounds(result) == ["Paris", "Lisbon", "Tokyo"]
+
+
+def test_a_turn_that_calls_no_tool_is_completed_whatever_the_budget(mcp_url):
+    result = asyncio.run(_turn(FakeRealtime([]), "Hello", mcp_url, max_step=1))
+    assert result.status == "completed" and _asked(result) == []
