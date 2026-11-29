@@ -85,6 +85,10 @@ class CallRecord:
         self.turns: list[Turn] = []
         self.current: Turn | None = None
         self.pending_input: list[dict] = []
+        # every usage the provider reported on this call, whether or not a turn was open to take it: a caller
+        # who cuts off every answer before its first word still had their speech transcribed and the model's
+        # tokens spent, and a server that bills the call reads this total, not only the turns'
+        self.call_usage: dict | None = None
         self.ignored_device_events = 0
         self._publish = publish
         self._ending: asyncio.TimerHandle | None = None
@@ -178,11 +182,9 @@ class CallRecord:
         self.event({"type": "response.output_item.added", "response_id": t.id, "output_index": len(t.output) - 1, "item": item})
         self.event({"type": "response.output_item.done", "response_id": t.id, "output_index": len(t.output) - 1, "item": item})
 
-    def usage(self, u) -> None:
-        t = self.current or (self.turns[-1] if self.turns else None)
-        if t is None:
-            return
-        total = dict(t.usage or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0})
+    @staticmethod
+    def _add(total: dict | None, u) -> dict:
+        total = dict(total or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0})
         total["input_tokens"] += int(getattr(u, "prompt_tokens", 0) or 0)
         total["output_tokens"] += int(getattr(u, "completion_tokens", 0) or 0)
         total["total_tokens"] += int(getattr(u, "total_tokens", 0) or 0)
@@ -191,7 +193,14 @@ class CallRecord:
             v = getattr(u, k, None)
             if v:
                 total[k] = total.get(k, 0) + int(v)
-        t.usage = total
+        return total
+
+    def usage(self, u) -> None:
+        self.call_usage = self._add(self.call_usage, u)
+        t = self.current or (self.turns[-1] if self.turns else None)
+        if t is None:
+            return                  # counted on the call (call_usage), with no turn to show it on
+        t.usage = self._add(t.usage, u)
 
     def speech_started(self) -> None:
         self.event({"type": "realtime.speech_started"})
