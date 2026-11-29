@@ -123,8 +123,12 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
                 return result
             if not calls:
                 return result
+            # A step is one round of tool calls: the model asks, the calls run, the answers go back. A budget
+            # of N runs N rounds and ends the turn when the model asks for one more, so the work is stopped AT
+            # the budget (Tasks §1.1: "at or after the budget"). Counted before the calls ran, as this was, a
+            # budget of N ran N-1 rounds, and a budget of 1 ran no tool at all.
             steps += 1
-            if max_step is not None and steps >= max_step:
+            if max_step is not None and steps > max_step:
                 result.status = "incomplete"          # the step budget ended the turn (Tasks §1.4)
                 return result
             outputs = await asyncio.gather(*(executor.call(c["name"], c["arguments"]) for c in calls))

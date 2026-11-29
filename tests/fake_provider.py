@@ -2,7 +2,8 @@
 model. It hears speech as loud audio followed by a pause, and takes the words from a list of utterances, in
 order. It answers from what its conversation holds, so a test can tell whether the conversation reached it:
 
-- a question about the weather, with a weather tool offered: it calls the tool, then answers from the result
+- a question about the weather, with a weather tool offered: it calls the tool, then answers from the result;
+  a question that names several cities asks about one city per response, so it is a chain of that many rounds
 - "which city": it names the last city its conversation mentions, or says it does not know
 - anything else: "Hello."
 
@@ -129,6 +130,12 @@ class FakeRealtime:
     async def _respond(self, s: dict, send) -> None:
         last = s["items"][-1] if s["items"] else {}
         if last.get("type") == "function_call_output":
+            asked = next((self._text(it) for it in reversed(s["items"]) if it.get("role") == "user"), "")
+            called = " ".join(str(it.get("arguments") or "") for it in s["items"] if it.get("type") == "function_call")
+            left = [c for c in CITIES if c in asked and c not in called]
+            if left and "weather" in s["tools"]:
+                await self._call(s, send, "weather", {"city": left[0]})         # the next round of the chain
+                return
             out = str(last.get("output") or "")
             city = next((c for c in CITIES if c in out), "the city")
             celsius = re.search(r'celsius\\?"?:\s*(\d+)', out)
