@@ -159,6 +159,12 @@ the connect token (over WebRTC, with a new offer), and gets a new token. What th
 the record, between `realtime.session.paused` and `realtime.session.resumed`. A device that does not come
 back ends the call with reason `device_lost`.
 
+Over WebSocket, the token a device came back with is spent when the device first sends something on the new
+connection (audio or an event), not when it connects. So a device keeps the newest token it has received and
+comes back with that one: if a reconnection is lost before its new token arrived, the token it still holds
+gets it back. A device that sends nothing after it reconnects leaves that token good for as long. Over WebRTC
+a token is spent by the offer it comes with.
+
 Behind a NAT, give the server STUN servers for WebRTC in `RTH_ICE_SERVERS` (comma separated).
 
 **A provider that drops is replaced.** If the provider's connection ends mid-call, the harness releases it at

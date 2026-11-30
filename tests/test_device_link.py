@@ -84,6 +84,34 @@ def test_a_device_that_does_not_come_back_ends_the_call():
     asyncio.run(go())
 
 
+def test_each_connection_is_heard_from_once_at_its_first_message_and_a_replaced_one_never_is():
+    async def go():
+        a, b, c = FakeSocket(), FakeSocket(), FakeSocket()
+        heard = []
+        link = DeviceLink(a, 5.0, on_lost=lambda: None, on_back=lambda: None, on_heard=lambda: heard.append(1))
+        await asyncio.sleep(0.05)
+        assert heard == []                                     # connected is not heard from
+        a.says(b"one")
+        a.says(b"two")
+        await link.receive()
+        await link.receive()
+        assert heard == [1]                                    # once for the connection, not once a message
+        a.drops()
+        link.attach(b)                                         # b comes back and drops without a word
+        b.drops()
+        reading = asyncio.create_task(link.receive())
+        await asyncio.sleep(0.05)
+        assert heard == [1] and link.paused
+        link.attach(c)
+        b.says(b"late, from the connection c replaced")
+        await asyncio.sleep(0.05)
+        assert heard == [1] and not reading.done()
+        c.says(b"three")
+        assert (await asyncio.wait_for(reading, 1))["bytes"] == b"three"
+        assert heard == [1, 1]
+    asyncio.run(go())
+
+
 def test_a_device_back_before_the_drop_was_noticed_replaces_its_old_connection():
     async def go():
         a, b = FakeSocket(), FakeSocket()                      # a is half-open: it never says anything again

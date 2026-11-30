@@ -165,6 +165,39 @@ def test_a_device_that_drops_comes_back_to_the_same_provider_conversation(mcp_ur
     asyncio.run(go())
 
 
+def test_a_reconnection_lost_before_the_device_read_its_new_token_does_not_cost_the_call(mcp_url):
+    async def go():
+        fake = FakeRealtime(["What is the weather in Lisbon?", "Which city did I just ask about?"])
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            held = p.token
+            p.ws.transport.abort()                                       # the network goes
+            await p.until("realtime.session.paused")
+            # the device gets back to the server, and the network goes again before it has read anything:
+            # the new token was sent and never arrived, so the device still holds the old one
+            ws = await websockets.connect(f"{p.url}?token={held}")
+            ws.transport.abort()
+            await p.until("realtime.session.paused", n=2)
+            await p.connect(held)                                        # the token it holds still gets it back
+            await p.until("realtime.session.resumed", n=2)
+            await p.say()                                                # heard from: the old token is spent
+            await p.answers(2)
+            try:
+                await websockets.connect(f"{p.url}?token={held}")
+                raise AssertionError("a spent resume token connected")
+            except websockets.InvalidStatus:
+                pass
+            rec = await p.hang_up()
+        assert fake.connections == 1 and creds.minted == 1               # one provider conversation throughout
+        assert p.said(rec["responses"][-1]) == "You asked about Lisbon."
+        kinds = [e["type"] for e in p.events if e["type"].startswith("realtime.session.")]
+        assert kinds == ["realtime.session.live", "realtime.session.paused", "realtime.session.resumed",
+                         "realtime.session.paused", "realtime.session.resumed", "realtime.session.ended"]
+    asyncio.run(go())
+
+
 def test_a_provider_that_drops_is_replaced_and_the_new_one_knows_what_was_said(mcp_url):
     async def go():
         fake = FakeRealtime(["What is the weather in Tokyo?", "Which city did I just ask about?"], drop_after=1)

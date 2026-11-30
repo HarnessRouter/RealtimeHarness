@@ -520,7 +520,11 @@ it did not:
    held through the grace, so the conversation is intact and nothing is replayed. What the model says
    meanwhile is recorded, between `realtime.session.paused` and `.resumed`, and not heard. Each return
    gets a new token, and a device may return before the server noticed the drop (a half-open
-   connection): the new connection replaces the old one. A device that does not return ends the call
+   connection): the new connection replaces the old one. Over WebSocket the token a device returned
+   with is spent when the device is first heard from on the new connection, not when it connects: the
+   new token is the first thing sent there, and a connection lost before it arrives must not leave the
+   device with no way back to a call that is still waiting. At most two tokens are good at once, the
+   one the device returned with and the one it was sent. A device that does not return ends the call
    with reason `device_lost`. When the provider
    connection drops, the harness resumes where the provider supports it (Gemini's
    `sessionResumption` handle). Otherwise it opens a new provider session seeded with the transcript

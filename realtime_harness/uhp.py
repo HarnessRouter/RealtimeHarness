@@ -88,6 +88,7 @@ class Call:
     token_used: bool = False
     transport: str = "websocket"
     resume_token: str = ""                        # the device's way back after a dropped connection (R-11)
+    resume_held: str = ""                         # the token a device came back with, good until it is heard from
     device: DeviceLink | webrtc.WebRTCDevice | None = None
     task: asyncio.Task | None = None
     events: list[dict] = field(default_factory=list)
@@ -431,26 +432,47 @@ class Server:
 
     def claim(self, token: str) -> Call:
         """A connect token is good for one connection, within its minute (design §6.2). A resume token is good
-        for one reconnection to a call that is still on: paused within its grace, or live, when the device
-        noticed a dead connection before the server did (R-11)."""
-        sid = self.tokens.pop(token, None)
+        for a reconnection to a call that is still on: paused within its grace, or live, when the device
+        noticed a dead connection before the server did (R-11).
+
+        A resume token is not spent by the reconnection it starts. It is spent when the device is heard from on
+        that connection (`_device_heard`). The new token is the first thing sent on the connection, and a
+        connection that dies before the device has it would otherwise leave the device with no way back to a
+        call that is still waiting for it. So a device whose reconnection failed comes back with the token it
+        holds, whichever of the two that is."""
+        sid = self.tokens.get(token)
         call = self.calls.get(sid or "")
-        if call is not None and token == call.resume_token:
-            call.resume_token = ""
+        if call is not None and token in (call.resume_token, call.resume_held):
             if call.status in ("live", "paused") and call.device is not None and not call.device.end_reason:
+                if call.resume_held and call.resume_held != token:
+                    self.tokens.pop(call.resume_held, None)      # the device has the newer one: the older is done
+                call.resume_held = token
                 return call
+            self._drop_resume_tokens(call)
             raise UhpError(401, "invalid_credential", "The connect token is not valid.", etype="authentication_error")
+        self.tokens.pop(token, None)
         if call is None or call.token_used or time.time() > call.token_expires:
             raise UhpError(401, "invalid_credential", "The connect token is not valid.", etype="authentication_error")
         call.token_used = True
         return call
 
     def _issue_resume_token(self, call: Call) -> str:
-        if call.resume_token:
+        if call.resume_token and call.resume_token != call.resume_held:
             self.tokens.pop(call.resume_token, None)
         call.resume_token = secrets.token_urlsafe(32)
         self.tokens[call.resume_token] = call.session.id
         return call.resume_token
+
+    def _device_heard(self, call: Call) -> None:
+        """The device said something on the connection it came back on: it is there, and the token it came back
+        with is spent."""
+        self.tokens.pop(call.resume_held, None)
+        call.resume_held = ""
+
+    def _drop_resume_tokens(self, call: Call) -> None:
+        for t in (call.resume_token, call.resume_held):
+            self.tokens.pop(t, None)
+        call.resume_token = call.resume_held = ""
 
     def _pause_hooks(self, call: Call):
         def lost() -> None:
@@ -478,12 +500,14 @@ class Server:
             await call.device.attach(websocket).wait()
             return
         lost, back = self._pause_hooks(call)
-        call.device = DeviceLink(websocket, RESUME_GRACE_S, on_lost=lost, on_back=back)
+        call.device = DeviceLink(websocket, RESUME_GRACE_S, on_lost=lost, on_back=back,
+                                 on_heard=lambda: self._device_heard(call))
         call.status = "live"
         await self._run_call(call)
 
     async def serve_webrtc(self, sdp: str, call: Call) -> str:
         """A device on WebRTC: its offer in, the answer out. The call runs on after this returns."""
+        self._device_heard(call)       # over WebRTC a token is spent by the offer it comes with, as it always was
         if call.device is not None:
             answer = await call.device.resume(sdp)
         else:
@@ -498,7 +522,7 @@ class Server:
         """The call is over: its turns join the session's history, and the stream ends with its one terminal event."""
         call.reason, call.status = reason, "ended"
         self.tokens.pop(call.token, None)
-        self.tokens.pop(call.resume_token, None)
+        self._drop_resume_tokens(call)
         for t in call.record.turns:
             call.session.items += [dict(i) for i in t.input] + [dict(i) for i in t.output]
         if call.record.turns:
