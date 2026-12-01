@@ -1,4 +1,5 @@
 """A text turn on a realtime model, over the OpenAI realtime wire (OpenAI, Azure OpenAI): design §6.4.
+A connection on Gemini Live takes the same turn on its own wire (gemini.run_text_turn).
 
 A realtime model also takes a text turn, so the `realtime` base answers `POST /v1/responses` like any
 other base. One turn is one WebSocket connection: the harness's configuration first (`session.update`:
@@ -82,6 +83,10 @@ def history_events(items: list[dict]) -> list[dict]:
 
 async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolExecutor, history: list[dict],
                         text: str, listener: Listener, cancelled: asyncio.Event, max_step: int | None = None) -> TurnResult:
+    if getattr(conn, "provider", "openai") == "gemini":
+        from . import gemini
+        return await gemini.run_text_turn(conn, instructions=instructions, executor=executor, history=history,
+                                          text=text, listener=listener, cancelled=cancelled, max_step=max_step)
     result = TurnResult()
     try:
         ws = await websockets.connect(conn.url, additional_headers=conn.headers, max_size=None, open_timeout=OPEN_TIMEOUT_S)

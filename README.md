@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-285AFF?style=flat&amp;labelColor=444c56" alt="License: Apache 2.0"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Version-0.1.0-285AFF?style=flat&amp;labelColor=444c56" alt="Version 0.1.0"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Version-0.2.0-285AFF?style=flat&amp;labelColor=444c56" alt="Version 0.2.0"></a>
   <a href="docs/reports/uhp-conformance-core-2026-10-27.json"><img src="https://img.shields.io/badge/UHP%202026--10--04-Core-16824B?style=flat&amp;labelColor=444c56" alt="UHP 2026-10-04 conformance: Core"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-285AFF?style=flat&amp;labelColor=444c56" alt="Python 3.11 or newer"></a>
 </p>
@@ -37,16 +37,16 @@ This is the first slice, not a release.
 
 | | |
 |---|---|
-| Provider | Azure OpenAI (`gpt-realtime-2.1`), on the OpenAI realtime wire. OpenAI direct uses the same path and has not been measured yet. Gemini Live, Nova Sonic and Grok Voice follow, each when it is measured (design §10). |
+| Providers | Azure OpenAI (`gpt-realtime-2.1`), on the OpenAI realtime wire. Gemini Live (`gemini-3.8-live`), on Google's Live API, with a Gemini API key or an ephemeral token per connection. A session's model picks its provider. OpenAI direct uses the OpenAI wire and has not been measured yet; Nova Sonic and Grok Voice follow, each when it is measured (design §10). |
 | Transport | WebSocket (PCM16 audio and JSON events), and WebRTC (Opus audio, events on a data channel) with the `webrtc` extra. |
 | UHP | **Core, 40/40** on text turns ([report](docs/reports/uhp-conformance-core-2026-10-27.json)). The Realtime chapter is implemented as proposed in design §6 and is not yet part of a published UHP version. |
-| Realtime checks | **R-01 to R-11, 11/11** on Azure OpenAI `gpt-realtime-2.1`, over WebSocket and WebRTC ([report](docs/reports/realtime-checks-2026-10-27.json), from [tests/live/call_checks.py](tests/live/call_checks.py); the checks are design §11). |
+| Realtime checks | **R-01 to R-11, 11/11** on Azure OpenAI `gpt-realtime-2.1`, over WebSocket and WebRTC ([report](docs/reports/realtime-checks-2026-10-27.json)). **11/11** on Gemini Live `gemini-3.8-live`, over WebSocket and WebRTC, with a Gemini API key ([report](docs/reports/realtime-checks-gemini-3.8-live-2026-11-30.json)) and with an ephemeral token per connection ([report](docs/reports/realtime-checks-gemini-3.8-live-token-2026-11-30.json)). From [tests/live/call_checks.py](tests/live/call_checks.py); the checks are design §11. |
 | Tools | MCP servers over Streamable HTTP or SSE. |
 
 ## Quickstart
 
 ```bash
-python3.12 -m venv .venv && .venv/bin/pip install -e ".[test,webrtc]"     # leave out webrtc for WebSocket only
+python3.12 -m venv .venv && .venv/bin/pip install -e ".[test,webrtc,gemini]"   # webrtc: calls over WebRTC; gemini: calls on Gemini Live
 ```
 
 A harness file says what every call runs with:
@@ -73,6 +73,17 @@ python tests/fixture_mcp.py 18933 &               # a test MCP server with a wea
 rth serve --config harness.yaml --port 8790
 ```
 
+On Gemini Live, with a Gemini API key from Google AI Studio and the `gemini` extra:
+
+```bash
+export GEMINI_API_KEY=...
+rth serve --config harness.yaml --port 8790 --model gemini-3.8-live   # a harness's voice is used when it is a Gemini voice
+```
+
+A session whose model is `gemini-…` runs on Gemini Live and any other on the OpenAI realtime wire, so one server
+with both keys and both `--model`s serves both. A Gemini Live model answers in audio only: a typed turn on it is
+spoken, its text is the provider's transcript, and it is billed as audio output.
+
 Then make a call with the example device, which plays a recorded question and prints the call's record:
 
 ```bash
@@ -89,7 +100,10 @@ turn resp_… completed: input='What is the weather in Paris? Use the weather to
 ### Behind a HarnessRouter server
 
 The harness holds no provider key. For each connection it asks the server's realtime mint for a short-lived
-credential, scoped to one call and billed to the caller's organization:
+credential, scoped to one call and billed to the caller's organization. For Gemini Live the server answers
+`{"provider": "gemini", "client_secret": "auth_tokens/…", "model": "gemini-3.8-live", "url": "wss://generativelanguage.googleapis.com"}`:
+an ephemeral token for one session of that model, which the harness opens on the Live API's constrained method
+and resumes on when Gemini closes the connection (design §1.8):
 
 ```bash
 export RTH_SERVER_URL=https://<your-server>/api/harness RTH_SERVER_HARNESS=<the server's harness id>
