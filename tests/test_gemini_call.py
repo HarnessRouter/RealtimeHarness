@@ -9,6 +9,7 @@ import json
 
 import pytest
 import uvicorn
+import websockets
 
 from conftest import free_port
 from fake_gemini import FakeGemini
@@ -138,6 +139,42 @@ def test_a_device_that_drops_comes_back_to_the_same_gemini_session(mcp_url):
     fake, p, rec, creds = asyncio.run(go())
     assert len(fake.connections) == 1 and creds.minted == 1                            # R-11: one provider session
     assert p.said(rec["responses"][-1]) == "You asked about Lisbon."
+
+
+def test_a_reconnection_lost_before_the_device_has_its_new_token_does_not_cost_a_gemini_call(mcp_url):
+    """The device's way back is the harness's, whichever provider: while the device is away and one of its
+    reconnections is lost before its new token arrives, Gemini ends its connection (goAway) and the session is
+    resumed upstream. The token the device holds gets it back to the same call and the same Gemini session."""
+    async def go():
+        fake = FakeGemini(["What is the weather in Lisbon?", "Which city did I just ask about?"], go_away_after=1)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            held = p.token
+            p.ws.transport.abort()                                        # the network goes
+            await p.until("realtime.session.paused")
+            ws = await websockets.connect(f"{p.url}?token={held}")        # back, and gone before it read anything
+            ws.transport.abort()
+            await p.until("realtime.session.paused", n=2)
+            await p.until("realtime.session.provider_reconnected")        # Gemini's connection ended meanwhile
+            await p.connect(held)                                         # the token it holds still gets it back
+            await p.say()                                                 # heard from: the old token is spent
+            await p.answers(2)
+            try:
+                await websockets.connect(f"{p.url}?token={held}")
+                raise AssertionError("a spent resume token connected")
+            except websockets.InvalidStatus:
+                pass
+            rec = await p.hang_up()
+        return fake, p, rec, creds
+    fake, p, rec, creds = asyncio.run(go())
+    assert fake.went_away == 1 and creds.minted == 1 and len(fake.connections) == 2     # resumed, not replaced
+    assert [e.get("resumed") for e in p.events if e["type"] == "realtime.session.provider_reconnected"] == [True]
+    assert p.said(rec["responses"][-1]) == "You asked about Lisbon."
+    kinds = [e["type"] for e in p.events if e["type"] in ("realtime.session.paused", "realtime.session.resumed")]
+    assert kinds == ["realtime.session.paused", "realtime.session.resumed"] * 2
+    assert p.events[-1]["reason"] == "hangup"
 
 
 def test_a_gemini_connection_that_drops_is_resumed_on_the_same_credential(mcp_url):

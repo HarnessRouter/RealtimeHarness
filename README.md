@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-285AFF?style=flat&amp;labelColor=444c56" alt="License: Apache 2.0"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Version-0.2.0-285AFF?style=flat&amp;labelColor=444c56" alt="Version 0.2.0"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Version-0.2.1-285AFF?style=flat&amp;labelColor=444c56" alt="Version 0.2.1"></a>
   <a href="docs/reports/uhp-conformance-core-2026-10-27.json"><img src="https://img.shields.io/badge/UHP%202026--10--04-Core-16824B?style=flat&amp;labelColor=444c56" alt="UHP 2026-10-04 conformance: Core"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-285AFF?style=flat&amp;labelColor=444c56" alt="Python 3.11 or newer"></a>
 </p>
@@ -155,7 +155,7 @@ A call adds four endpoints (design §6.2):
 |---|---|
 | `POST /v1/realtime/sessions` | Makes a call. Returns the session and `connect: {transport, url, token, expires_at}`. The token connects once, within a minute. With `previous_response_id`, the call continues that session and starts from what was said in it. |
 | `WS /v1/realtime/connect?token=…` | A WebSocket call's device. Binary messages are PCM16 mono audio at 24 kHz, both ways. Text messages are JSON events; the first is `realtime.session.resume_token`. |
-| `POST /v1/realtime/connect?token=…` | A WebRTC call's device (`"transport": "webrtc"` when the call is made), the WHIP pattern: the SDP offer in (`application/sdp`), the answer out (201). Audio is Opus; the device opens a data channel named `uhp`, which carries the same events, both ways. |
+| `POST /v1/realtime/connect?token=…` | A WebRTC call's device (`"transport": "webrtc"` when the call is made), the WHIP pattern: the SDP offer in (`application/sdp`), the answer out (201, with the device's resume token in `UHP-Resume-Token`). Audio is Opus; the device opens a data channel named `uhp`, which carries the same events, both ways. |
 | `GET /v1/sessions/{id}/events` | The call's events (SSE), with one `sequence_number` from 0 across the whole call, ending with `realtime.session.ended`. |
 | `POST /v1/sessions/{id}/cancel` | Hangs up. The session and its turns stay readable (`GET /v1/sessions/{id}`, `GET /v1/responses/{id}`). |
 
@@ -177,6 +177,20 @@ held, so the conversation is intact. The device comes back at the same URL with 
 the connect token (over WebRTC, with a new offer), and gets a new token. What the model said meanwhile is in
 the record, between `realtime.session.paused` and `realtime.session.resumed`. A device that does not come
 back ends the call with reason `device_lost`.
+
+A device keeps the newest token it has received and comes back with that one. The token it came back with is
+spent once the device is on the new connection, not by the reconnection itself, so a reconnection lost before
+its new token arrived costs nothing: the token the device still holds gets it back.
+
+- Over WebSocket, the new token is the first message on the connection, and the old one is spent when the
+  device first sends something there (audio or an event). So a device reads that first message before it
+  sends anything. A device that sends nothing after it reconnects leaves the old token good until it does.
+- Over WebRTC, the old token is spent when the new peer connection connects. The `201` that carries the answer
+  carries the new token too, in the `UHP-Resume-Token` header, and the data channel carries it again once open.
+  A new offer replaces the old peer connection at once, so the call is paused until the new one connects, and
+  ends as `device_lost` if it never does.
+
+At most two tokens are good at once, and none once the call is ending (hung up, out of budget or ended).
 
 Behind a NAT, give the server STUN servers for WebRTC in `RTH_ICE_SERVERS` (comma separated).
 

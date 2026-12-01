@@ -28,10 +28,13 @@ _DISCONNECT = {"type": "websocket.disconnect", "code": NORMAL_CLOSURE}
 
 
 class DeviceLink:
-    def __init__(self, websocket, grace_s: float, on_lost: Callable[[], None], on_back: Callable[[], None]):
+    def __init__(self, websocket, grace_s: float, on_lost: Callable[[], None], on_back: Callable[[], None],
+                 on_heard: Callable[[], None] | None = None):
         self.grace_s = grace_s
         self.on_lost = on_lost
         self.on_back = on_back
+        self.on_heard = on_heard                    # the first message of each connection: the device is on it
+        self._unheard = None
         self.headers: dict = {}
         self.end_reason: str | None = None          # hangup | device_lost, once the device has gone for good
         self._q: asyncio.Queue = asyncio.Queue()
@@ -82,6 +85,10 @@ class DeviceLink:
                     return _DISCONNECT
                 self._lose(ws)
                 continue
+            if self._unheard is ws:
+                self._unheard = None
+                if self.on_heard is not None:
+                    self.on_heard()
             return msg
 
     async def send_bytes(self, data: bytes) -> None:
@@ -122,6 +129,7 @@ class DeviceLink:
             return done
         old, was_paused = self._ws, self._ws is None and self._lost_at is not None
         self._ws, self._lost_at = websocket, None
+        self._unheard = websocket
         self._done[websocket] = done
         self._readers[websocket] = asyncio.get_running_loop().create_task(self._read(websocket))
         if old is not None:

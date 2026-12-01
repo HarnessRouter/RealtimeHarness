@@ -105,35 +105,151 @@ def test_a_call_starts_with_what_each_side_said_before():
     assert context_messages(history) == [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "It is clear."}]
 
 
-def test_a_resume_token_reconnects_once_and_only_to_a_call_that_is_still_on():
-    import asyncio
+class _Dead:
+    """A device connection that says nothing."""
+    async def receive(self):
+        import asyncio
+        await asyncio.Event().wait()
 
+
+def _live_call():
+    """A call with a device on it, and the resume token that device holds."""
     from realtime_harness.device import DeviceLink
     server, c = _app()
     s = c.post("/v1/realtime/sessions", headers=H, json={}).json()
     call = server.claim(s["connect"]["token"])
+    call.device = DeviceLink(_Dead(), 20, on_lost=lambda: None, on_back=lambda: None)
+    call.status = "live"
+    return server, call, server._issue_resume_token(call)
 
-    class Dead:
-        async def receive(self):
-            await asyncio.Event().wait()
+
+def _refused(server, token) -> bool:
+    try:
+        server.claim(token)
+        return False
+    except UhpError as e:
+        return e.status == 401
+
+
+def test_a_resume_token_is_spent_once_the_device_is_heard_from_and_reaches_only_a_call_that_is_still_on():
+    import asyncio
 
     async def go():
-        call.device = DeviceLink(Dead(), 20, on_lost=lambda: None, on_back=lambda: None)
-        call.status = "live"
-        tok = server._issue_resume_token(call)
+        server, call, tok = _live_call()
         assert server.claim(tok) is call                       # live: the device noticed the drop first
-        try:
-            server.claim(tok)
-            raise AssertionError("a resume token was accepted twice")
-        except UhpError as e:
-            assert e.status == 401
-        tok2 = server._issue_resume_token(call)
+        tok2 = server._issue_resume_token(call)                # the first thing the new connection is sent
+        server._device_heard(call)                             # the device speaks on it
+        assert [t for t, sid in server.tokens.items() if sid == call.session.id] == [tok2]   # the old one is not kept
+        assert _refused(server, tok), "a resume token was accepted after the device was heard from"
+        assert _refused(server, tok), "and a refused token stays refused"
         call.device.end_reason = "device_lost"
+        assert _refused(server, tok2), "a resume token reached a call that is over"
+        assert call.session.id not in server.tokens.values()   # nothing of the call's is left to try
+        await call.device.close()
+    asyncio.run(go())
+
+
+def test_a_reconnection_that_dies_before_the_device_has_its_new_token_leaves_the_one_it_holds_good():
+    import asyncio
+
+    class GoneBeforeItsFirstMessage(_Dead):
+        async def send_text(self, data):
+            raise RuntimeError("connection lost")
+
+    async def go():
+        server, call, held = _live_call()
         try:
-            server.claim(tok2)
-            raise AssertionError("a resume token reached a call that is over")
-        except UhpError as e:
-            assert e.status == 401
+            await server.serve_call(GoneBeforeItsFirstMessage(), server.claim(held))   # the route, after its accept
+            raise AssertionError("the dead connection took the token")
+        except RuntimeError:
+            pass
+        assert server.claim(held) is call                      # the device tries again with what it holds
+        await call.device.close()
+    asyncio.run(go())
+
+
+def test_a_device_may_come_back_with_either_token_until_it_is_heard_from_and_only_two_are_ever_good():
+    import asyncio
+
+    async def go():
+        server, call, t1 = _live_call()
+        mine = lambda: sorted(t for t, sid in server.tokens.items() if sid == call.session.id)  # noqa: E731
+        # it came back with t1, was sent t2, and was never heard from: it may hold either
+        server.claim(t1)
+        t2 = server._issue_resume_token(call)
+        assert mine() == sorted([t1, t2])
+        # it holds t1 still (t2 never arrived): t2 is replaced, t1 stays
+        server.claim(t1)
+        t3 = server._issue_resume_token(call)
+        assert mine() == sorted([t1, t3]) and _refused(server, t2)
+        # it holds t3 (the newer arrived, then that connection dropped): t1 is done
+        server.claim(t3)
+        t4 = server._issue_resume_token(call)
+        assert mine() == sorted([t3, t4]) and _refused(server, t1)
+        # the call ends with both still good: nothing is left
+        server._close_call(call, "hangup")
+        assert mine() == [] and _refused(server, t3) and _refused(server, t4)
+        await call.device.close()
+    asyncio.run(go())
+
+
+def test_over_webrtc_a_resume_token_is_spent_when_the_new_peer_connection_connects_not_by_its_offer():
+    import asyncio
+
+    class Peer:
+        """A WebRTC device already on the call: it takes a new offer and is sent events. `connects` is what
+        WebRTCDevice does when the new peer connection connects (tests/test_webrtc_call.py runs the real one)."""
+        end_reason = None
+
+        def __init__(self, on_heard):
+            self.sent, self.connects = [], on_heard
+
+        async def resume(self, sdp):
+            return "answer"
+
+        def send(self, event):
+            self.sent.append(event)
+
+        async def close(self):
+            pass
+
+    async def go():
+        server, call, held = _live_call()
+        await call.device.close()
+        call.device = Peer(lambda: server._device_heard(call))
+        answer, new = await server.serve_webrtc("v=0", server.claim(held))
+        assert answer == "answer" and new == call.device.sent[-1]["token"]   # with the answer, and on the data channel
+        # the answer is lost, or the peer connection never connects: the device offers again with what it holds
+        answer, newer = await server.serve_webrtc("v=0", server.claim(held))
+        assert _refused(server, new)                           # replaced by the offer that came after it
+        call.device.connects()
+        assert _refused(server, held)                          # connected: the token it came back with is spent
+        assert server.claim(newer) is call
+    asyncio.run(go())
+
+
+def test_a_call_that_is_ending_takes_no_device_back_and_keeps_no_token():
+    import asyncio
+
+    async def go():
+        for ending in ("hangup", "budget"):                    # the client's cancel, the harness's limit
+            server, call, held = _live_call()
+            server.claim(held)
+            new = server._issue_resume_token(call)             # both are good while the device is unheard
+            call.end_reason.append(ending)                     # set before the call has wound down
+            assert _refused(server, held) and _refused(server, new)
+            assert call.session.id not in server.tokens.values()
+            await call.device.close()
+    asyncio.run(go())
+
+
+def test_an_empty_token_is_no_resume_token():
+    import asyncio
+
+    async def go():
+        server, call, _ = _live_call()
+        server._device_heard(call)                             # nothing held: resume_held is ""
+        assert call.resume_held == "" and _refused(server, "")
         await call.device.close()
     asyncio.run(go())
 

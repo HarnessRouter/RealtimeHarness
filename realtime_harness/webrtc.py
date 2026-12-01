@@ -5,7 +5,10 @@ aiortc (`pip install "realtime-harness[webrtc]"`).
 
 A closed or failed peer connection pauses the call, as a dropped WebSocket does (design §9, item 2): the
 provider connection is held, and the device comes back by POSTing a new offer with its resume token, which
-restarts the peer connection into the same call. Over WebRTC a hang-up is explicit: `realtime.session.end` on
+restarts the peer connection into the same call. The answer carries the device's next token (the
+`UHP-Resume-Token` header, and the data channel once it opens); the token it came back with stays good until
+the new peer connection connects, so an answer lost on the way, or a peer connection that never connects,
+does not leave the device without a way back. Over WebRTC a hang-up is explicit: `realtime.session.end` on
 the data channel, or the client's cancel. A device that does not come back within the grace ends the call
 with reason `device_lost`.
 """
@@ -34,11 +37,13 @@ def ice_servers() -> list[str]:
 
 
 class WebRTCDevice:
-    def __init__(self, connection, grace_s: float, on_lost: Callable[[], None], on_back: Callable[[], None]):
+    def __init__(self, connection, grace_s: float, on_lost: Callable[[], None], on_back: Callable[[], None],
+                 on_heard: Callable[[], None] | None = None):
         self.connection = connection
         self.grace_s = grace_s
         self.on_lost = on_lost
         self.on_back = on_back
+        self.on_heard = on_heard           # each peer connection that connects: the device applied its answer
         self.end_reason: str | None = None
         self.paused = False
         self._grace: asyncio.TimerHandle | None = None
@@ -47,15 +52,19 @@ class WebRTCDevice:
         self._out_track = None
 
     @classmethod
-    async def answer(cls, sdp: str, grace_s: float, on_lost, on_back) -> tuple["WebRTCDevice", str]:
+    async def answer(cls, sdp: str, grace_s: float, on_lost, on_back, on_heard=None) -> tuple["WebRTCDevice", str]:
         from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
         conn = SmallWebRTCConnection(ice_servers=ice_servers() or None)
         await conn.initialize(sdp=sdp, type="offer")
-        return cls(conn, grace_s, on_lost, on_back), conn.get_answer()["sdp"]
+        return cls(conn, grace_s, on_lost, on_back, on_heard), conn.get_answer()["sdp"]
 
     async def resume(self, sdp: str) -> str:
-        """The device is back with a new offer: a new peer connection carries the same call."""
+        """The device is back with a new offer: a new peer connection carries the same call. The old one is closed
+        here, and closes quietly, so a device that offered before the server noticed its drop is paused now: the
+        call waits for the new peer connection as it would after any drop, and the grace ends it if that never
+        connects."""
         old = self._out_track
+        self._lost()
         await self.connection.renegotiate(sdp=sdp, type="offer", restart_pc=True)
         _settle(old)
         return self.connection.get_answer()["sdp"]
@@ -84,6 +93,8 @@ class WebRTCDevice:
         async def _here(_t, _c):
             self._out_track = getattr(self._client, "_audio_output_track", None)
             self._back()
+            if self.on_heard is not None:
+                self.on_heard()
         self._client = getattr(t, "_client", None)
         return t
 

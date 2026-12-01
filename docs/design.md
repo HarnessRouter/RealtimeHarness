@@ -469,7 +469,8 @@ few event types. It reuses everything else:
    channel. Over WebSocket, a device that closes the socket with code 1000 hangs up, and any other drop
    pauses the call (§9, item 2). Over WebRTC, a hang-up is `realtime.session.end`, and a closed peer
    connection pauses the call; the device comes back by POSTing a new offer with its resume token,
-   which restarts the peer connection into the same call.
+   which restarts the peer connection into the same call. Over WebRTC the `201` with the answer also
+   carries the device's new resume token, in the `UHP-Resume-Token` header.
 4. **The session's event stream.** `GET /v1/sessions/{id}/events` (SSE, one `sequence_number`
    across the whole call), and the same events on the data channel. Per turn: the existing
    vocabulary. Per call, new and optional: `realtime.session.live`, `realtime.input_transcript.delta`
@@ -562,8 +563,15 @@ it did not:
    held through the grace, so the conversation is intact and nothing is replayed. What the model says
    meanwhile is recorded, between `realtime.session.paused` and `.resumed`, and not heard. Each return
    gets a new token, and a device may return before the server noticed the drop (a half-open
-   connection): the new connection replaces the old one. A device that does not return ends the call
-   with reason `device_lost`. When the provider
+   connection): the new connection replaces the old one. The token a device returned with is spent
+   when the device is first heard from on the new connection, not when it connects: a reconnection
+   lost before the new token arrives must not leave the device with no way back to a call that is
+   still waiting. Over WebSocket that is the device's first message there; the new token is the first
+   thing sent there, and a device reads it before it sends anything, so its first message also says
+   it has the token. Over WebRTC it is the new peer connection connecting, which needs the answer, and
+   the answer's response carries the new token (`UHP-Resume-Token`). At most two tokens are good at
+   once, the one the device returned with and the one it was sent, and none once the call is ending.
+   A device that does not return ends the call with reason `device_lost`. When the provider
    connection drops, the harness resumes where the provider supports it (Gemini's
    `sessionResumption` handle). Otherwise it opens a new provider session seeded with the transcript
    so far, and records the seam. On the OpenAI wire: the dropped connection's credential is released at
