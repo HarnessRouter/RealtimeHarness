@@ -401,7 +401,13 @@ class Server:
             h = session.harness if session is not None else self.harness(str(meta.get("harness_id") or self.default_harness))
         credentials = self._call_upstream(upstream) if upstream is not None else self.credentials
         model = str(body.get("model") or h.default_model or self.models[0])
-        if model not in self.models:
+        if upstream is not None:
+            # The operator brings the call's way to the provider, so the model is the operator's to choose: this
+            # server's own list says what its own credentials run, and a model the operator's provider does not
+            # run is refused there, at the first connection.
+            if not model.strip() or len(model) > 200:
+                raise UhpError(400, "invalid_input", "model names the call's realtime model.", param="model")
+        elif model not in self.models:
             raise UhpError(422, "model_unavailable", f"This server does not run {model!r}.", param="model",
                            detail={"available": list(self.models)})
         transport = str(body.get("transport") or "websocket")

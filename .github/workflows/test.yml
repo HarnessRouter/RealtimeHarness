@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[test,webrtc]"
+      - run: pip install -e ".[test,webrtc,gemini]"
       # no provider key: whole calls run against tests/fake_provider.py, tools against tests/fixture_mcp.py
       - run: python -m pytest -q
       # Pipecat's core install requires two LGPL packages the harness does not use (README, License).

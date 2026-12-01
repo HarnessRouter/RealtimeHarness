@@ -56,7 +56,7 @@ exception, run by the provider, and they are out of scope here.
 | GPT-Live, client delegation | the application's own backend | `session.delegation.created` | `session.commentary.append` (spoken) or `session.thinking.append` (unspoken), 500 tokens each | Yes, by construction | **To measure** |
 | Azure OpenAI | as OpenAI Realtime | as OpenAI Realtime | as OpenAI Realtime | Yes: a result 8 s late was taken, and the model answered other speech meanwhile (§1.7) | The response is cancelled; a pending call is not, and its late result is taken (§1.7) |
 | xAI Grok Voice | `session.update` `tools` (per integrators) | `response.function_call_arguments.done` | `function_call_output` item + one `response.create` after all results | Not documented | **To measure** |
-| Gemini Live | `setup.tools[].function_declarations` | `toolCall.functionCalls[]` | `toolResponse.functionResponses[]` by `id` | `behavior: NON_BLOCKING`, `scheduling` `INTERRUPT` / `WHEN_IDLE` / `SILENT`. Google's table: 2.5 Flash Live sync and async, 3.1 Flash Live **sync only** ("the model will not start responding until you've sent the tool response") | `toolCallCancellation` |
+| Gemini Live | `setup.tools[].function_declarations` | `toolCall.functionCalls[]` | `toolResponse.functionResponses[]` by `id` | `behavior: NON_BLOCKING`, `scheduling` `INTERRUPT` / `WHEN_IDLE` / `SILENT`. Google's table (2026-11-30): 3.8 Live sync and async, NON_BLOCKING by default; 3.8 Live Extended Thinking **async only**; 3.1 Flash Live **sync only**; 2.5 Flash Live sync and async. Measured on 3.8 Live (§1.8) | `toolCallCancellation` |
 | Nova Sonic | `promptStart` tool configuration | `toolUse` (`toolUseId`) | TOOL content block with `toolResult` | Documentation silent. **To measure** | Documentation silent. **To measure** |
 
 One practitioner report says Nova Sonic gathers a tool's parameters and then, about a quarter of the
@@ -73,7 +73,7 @@ exactly this case, and they differ in what the credential can pin:
 | OpenAI | `POST /v1/realtime/client_secrets` (session config set at mint) | The mint sets the config. The documentation does not say a client is prevented from sending `session.update` later. **To measure** |
 | Azure OpenAI | `POST /openai/v1/realtime/client_secrets` on the resource (the GA endpoint; the preview `sessions` endpoint is deprecated) | **No** (measured, §1.7). A client holding the secret replaced the tools and the instructions with `session.update`. |
 | xAI | `POST /v1/realtime/client_secrets` with `expires_after` only; the mint "does not support" a `session` field | **No.** Nothing can be pinned at mint. |
-| Gemini | `auth_tokens` (`expireTime` default 30 min, `newSessionExpireTime` default 1 min, `uses`), `liveConnectConstraints` and `lockAdditionalFields`; Gemini API `v1beta` only | Model and config can be locked. Whether the system instruction and tools are lockable is not stated. **To measure** |
+| Gemini | `auth_tokens` (`expireTime` default 30 min, `newSessionExpireTime` default 1 min, `uses`), `bidiGenerateContentSetup` and `fieldMask` (the SDK's `liveConnectConstraints` and `lockAdditionalFields`); Gemini API `v1beta` only | **The model is locked** (measured, §1.8): a token minted with `fieldMask: model` ran its own model under a setup that named another. Whether the system instruction and tools lock was not measured: the harness holds the token (relay), so nothing else needs to. |
 | AWS Bedrock | STS session credentials scoped to `InvokeModelWithBidirectionalStream` on one model | Nothing is pinned. The caller signs every request, and there is no browser path. |
 
 ### 1.4 Who is on the connection
@@ -150,6 +150,48 @@ client runs itself. Small samples: these numbers place the design, they are not 
 | Sideband | Not measurable from the client: attaching to a call takes the resource key. Azure's documentation still says nothing; this is measured from the upstream service (§7) when it exists. |
 
 Every other provider in §10 is measured the same way before its row is shipped.
+
+### 1.8 Measured on Gemini Live (2026-11-30)
+
+The second provider measured, on `gemini-3.8-live` through the Gemini API (`v1beta`), with a Gemini API key
+from a test machine in the US: first by hand, on the raw wire, then through the harness (the realtime checks,
+§11). Turns were sent as text and as the recorded speech of §11. Small samples, as in §1.7.
+
+**What Google's documentation says**, read on 2026-11-30:
+
+| What | Documented |
+|---|---|
+| Live models | `gemini-3.8-live`, **Stable**, updated September 2026, "the default Live API model for most low-latency voice agent experiences"; `gemini-3.8-live-extended-thinking`, **Stable**, configurable background reasoning (`thinking_level` `low`, `medium`, `high`), function calling async only; `gemini-3.1-flash-live-preview`, **Preview**, "legacy", Google recommends 3.8 Live; `gemini-2.5-flash-native-audio-preview-12-2025`, **Preview**, the 2.5 family limited to existing users. All native audio (audio to audio); none is a half-cascade. Input 131,072 tokens, output 65,536. [Models](https://aistudio.google.com/docs/models), [3.8 Live](https://aistudio.google.com/docs/models/gemini-3.8-live), [3.8 Live Extended Thinking](https://aistudio.google.com/docs/models/gemini-3.8-live-extended-thinking) |
+| Price, paid tier, per million tokens | 3.8 Live, 3.8 Live Extended Thinking and 3.1 Flash Live: input text **$0.75**, audio **$3.00** (or $0.005 a minute), image and video $1.00 (or $0.002 a minute); output text **$4.50** (thinking included), audio **$12.00** (or $0.018 a minute). No context caching, no cached price. 2.5 Flash native audio: text in $0.50, audio and video in $3.00, text out $2.00, audio out $12.00. Free tier: free of charge, and used to improve Google's products. [Pricing](https://aistudio.google.com/docs/pricing) |
+| Session limits | Without context window compression, an audio-only session lasts 15 minutes and an audio-and-video one 2; compression (a sliding window) lifts the limit. A **connection** lasts about 10 minutes; `goAway` (`timeLeft`) warns of its end, and session resumption carries the session to a new one; a resumption handle is good for 2 hours after the session's last connection ends. Context window 128k tokens on the native audio models. [Session management](https://aistudio.google.com/docs/live-api/session-management), [Capabilities](https://aistudio.google.com/docs/live-api/capabilities) |
+| Function calling | Declared in the setup; called by `toolCall`; answered by `toolResponse` matched by `id`; no automatic handling. 3.8 Live runs calls NON_BLOCKING unless declared `BLOCKING`. [Tools](https://aistudio.google.com/docs/live-api/tools), [3.8 Live migration notes](https://aistudio.google.com/docs/models/gemini-3.8-live) |
+| Transcription | `inputAudioTranscription` and `outputAudioTranscription` in the setup; the native audio models answer in AUDIO only, and the output transcript is their text. Input audio 16-bit PCM, 16 kHz natively (another rate is resampled when its MIME type says it); output 24 kHz. [Capabilities](https://aistudio.google.com/docs/live-api/capabilities) |
+| Ephemeral tokens | `POST /v1beta/auth_tokens` with the key (`x-goog-api-key`): `uses`, `expireTime` (default 30 minutes), `newSessionExpireTime` (default 1 minute), `bidiGenerateContentSetup` and `fieldMask` to lock fields. The answer's `name` is the token; it opens `BidiGenerateContentConstrained` as `?access_token=` or `Authorization: Token`. Live API only, `v1beta` only, preview. [Ephemeral tokens](https://aistudio.google.com/docs/live-api/ephemeral-tokens), [Live API reference](https://aistudio.google.com/api-reference/live) |
+| How it is reached | The Gemini API: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` with a Gemini API key, or `…BidiGenerateContentConstrained` with an ephemeral token. Vertex AI serves the Live API too, with Google Cloud credentials and no ephemeral token; this harness uses the Gemini API. [WebSocket guide](https://aistudio.google.com/docs/live-api/get-started-websocket) |
+| Usage | `usageMetadata`: `promptTokenCount`, `cachedContentTokenCount`, `responseTokenCount`, `toolUsePromptTokenCount`, `thoughtsTokenCount`, `totalTokenCount` and the per-modality lists. The reference does not say whether it is per turn or for the session. [Live API reference](https://aistudio.google.com/api-reference/live) |
+
+**What was measured:**
+
+| What | Measured |
+|---|---|
+| The models a key lists for `bidiGenerateContent` | `gemini-3.8-live`, `gemini-3.8-live-extended-thinking`, `gemini-3.1-flash-live-preview`, `gemini-2.5-flash-native-audio-latest`, `-preview-09-2025` and `-preview-12-2025`, `gemini-3.5-live-translate-preview`, `gemini-3.5-transcribe-live`. |
+| The key | Taken in `x-goog-api-key` and as `?key=` alike. A key restricted to addresses refuses a request from any other, an IPv6 address of an allowed network included (403 `API_KEY_IP_ADDRESS_BLOCKED`). |
+| Text out | Refused: `responseModalities: ["TEXT"]` closes the session (1007, "The requested combination of response modalities (TEXT) is not supported by the model"). A typed turn is answered in audio, and its text is the output transcript. |
+| An ephemeral token | Minted with the key; the answer holds `name` alone. It opened the constrained method by `?access_token=` and by `Authorization: Token`. With `uses: 1`, a second session on it was refused (1011, "Token has been used too many times"); the session it opened **was resumed on it** after its connection closed (a new connection with the resumption handle), and remembered what was said. |
+| Locking the model | A token minted with `bidiGenerateContentSetup: {model}` and `fieldMask: "model"` answered a setup naming a model that does not exist; the same setup on the key was refused (1008, not found). The token's model holds. |
+| A function call, default (NON_BLOCKING) | `toolCall` 0.62 s after the ask, then at once `generationComplete` and `turnComplete`: the model's turn is over before the result. The answer to the result came as a generation of its own, and the next client turn interrupted it. |
+| A function call, `BLOCKING` | `toolCall` 0.55 s after the ask; the answer's first audio 0.74 s after the result; one `turnComplete` for the question, the call and the answer. |
+| A call pending while the caller speaks | Through the harness (the `slow-tool` check, BLOCKING declarations): the caller asked about the weather while an 8 s call was open, the model answered it, and the late result was taken. A blocking call holds the model's answer to that call, not the conversation. |
+| `turnComplete` | Comes after the audio's real-time length: 4.2 s after `generationComplete` for one sentence. The transcript is whole at `generationComplete`. |
+| Usage | On `turnComplete` only, for that turn. `promptTokenCount` is the whole context the turn read (546, 616, 654, 799 as one typed session grew), and Google bills it each turn. `thoughtsTokenCount` was 33 to 101 a turn although 3.8 Live takes no thinking setting, and `totalTokenCount` leaves it out. A session with no audio input reported 222 AUDIO prompt tokens. A spoken weather question with one tool call: about 1,860 tokens in (660 audio), 270 to 320 out (160 to 183 audio). |
+| History | Earlier tool calls and results replay as `functionCall` and `functionResponse` parts of `clientContent` turns, and the model answered from them. |
+| The input transcript | Comes in pieces, and can come after the model's answer has started. A caller who spoke before the session was ready lost their first words until the harness held that audio (§9). |
+| Pipecat's client | Google's `google-genai` 2.34.0 sends the setup in camelCase and the rest of its messages with snake_case keys (`realtime_input`, `mime_type`); the Live API takes both. It warns that ephemeral tokens are "v1alpha only"; `v1beta` takes them. |
+| The realtime checks | **R-01 to R-11, 11/11**, over WebSocket and WebRTC, with the key ([report](reports/realtime-checks-gemini-3.8-live-2026-11-30.json)) and with an ephemeral token minted per connection by a server ([report](reports/realtime-checks-gemini-3.8-live-token-2026-11-30.json)). |
+| A call past one connection's lifetime | One call on one ephemeral token, a question, 11.5 minutes of silence, a second question. Gemini closed the connection at exactly 10 minutes (1011, "The service is currently unavailable."), with no `goAway` before it; the harness resumed the session on the same token, connected again 1.1 s later, and the model answered the second question from the first ("You just asked about the weather in Paris"). One token served the whole call. |
+
+Still to measure on Gemini: whether `goAway` comes before a connection's end at all (it did not in the one call
+held past ten minutes), the usage against Google's own billing for the same session, and Vertex AI.
 
 ## 2. First principles: what a harness for a realtime model is
 
@@ -531,7 +573,12 @@ it did not:
    so far, and records the seam. On the OpenAI wire: the dropped connection's credential is released at
    once, the turn the drop cut off fails, the new session gets what each side said as conversation
    items, and the stream carries `realtime.session.provider_reconnected`. Two replacements per call,
-   then the call ends with `provider_closed`.
+   then the call ends with `provider_closed`. On Gemini Live (§1.8): a connection that ends is resumed on the
+   same credential with the session's resumption handle (`provider_reconnected` with `resumed: true`), which
+   keeps the conversation and is not a replacement; Gemini closes every connection after ten minutes (measured:
+   1011, about 1 s of silence while the session resumes), so this is how a long call goes on. Where Gemini sends
+   `goAway` first, the harness resumes as soon as the model is not speaking, before the close. A connection that cannot be resumed is replaced as above. While the provider's session is opening
+   (at the start, and during a resume), up to 5 s of the caller's audio is held and sent once it is ready.
 3. **Fail fast at connect.** A device connect that gets no answer within 5 s retries once, then
    reports the failure. An ingress with no ready backend can hold a connection for 30 s, and on a
    voice call that reads as a dead line.
@@ -548,7 +595,7 @@ Model ids are confirmed from each provider's model list at measurement, not copi
 | OpenAI (gpt-realtime family) | OpenAI Realtime | WebSocket | yes | output can follow | yes | documented | docs read; **to measure** |
 | OpenAI GPT-Live | GPT-Live | WebSocket | delegation | yes | yes | documented | docs read; **to measure** |
 | Azure OpenAI (gpt-realtime deployment) | OpenAI Realtime | WebSocket | yes | as OpenAI | yes | not documented | first to measure |
-| Gemini Live (Gemini API; Vertex AI) | Gemini Live | WebSocket | yes | 2.5 Flash Live only | Gemini API only | no | docs read; **to measure** |
+| Gemini Live (Gemini API; Vertex AI) | Gemini Live | WebSocket | yes | 3.8 Live and 2.5 Flash Live; 3.8 Extended Thinking async only; 3.1 Flash Live none | Gemini API only; the model lockable (measured) | no | **measured** on `gemini-3.8-live` through the Gemini API (§1.8), 11/11 realtime checks; Vertex AI not measured |
 | Nova Sonic (Bedrock) | Nova Sonic | HTTP/2 SigV4 | yes | undocumented | STS | no | docs read; **to measure** |
 | xAI Grok Voice | OpenAI Realtime (compatible) | WebSocket | yes | not documented | yes, cannot lock | no | docs read; **to measure** |
 | Azure Voice Live | Azure Voice Live | WebSocket | results only on a later context update (§3.1) | errors on intermediate results | Entra | no | after the first release |
@@ -620,7 +667,10 @@ Decided in review on 2026-10-27:
    startup time to every call. A harness whose tools need a sandbox (a local MCP server in a
    plugin) is refused for this base in the first release. The upstream is a separate service (§7).
 3. **Async tools are marked by the owner** (`asyncTools` on the harness), never inferred. The owner
-   knows which tool is slow; a guess would make the model announce work that finishes instantly.
+   knows which tool is slow; a guess would make the model announce work that finishes instantly. So on
+   Gemini Live, whose 3.8 models run every call NON_BLOCKING unless told otherwise, the harness declares
+   each tool `BLOCKING` (2026-11-30, §1.8), except on a model that takes nothing but NON_BLOCKING
+   (3.8 Live Extended Thinking).
 4. **Cascades** (speech-to-text, any HarnessRouter text model, text-to-speech) are a separate base,
    after this one. Pipecat does them well, and they would put every text model behind a voice, but
    they are a different product with different latency.
@@ -648,7 +698,9 @@ Decided in review on 2026-10-27:
 - Microsoft: Realtime audio over WebRTC on Azure OpenAI:
   https://learn.microsoft.com/azure/foundry/openai/how-to/realtime-audio-webrtc
 - Google: Live API tools, ephemeral tokens: https://ai.google.dev/gemini-api/docs/live-tools,
-  https://ai.google.dev/gemini-api/docs/ephemeral-tokens
+  https://ai.google.dev/gemini-api/docs/ephemeral-tokens. Read again on 2026-11-30 (the pages moved to
+  aistudio.google.com/docs): models, pricing, session management, capabilities, tools, ephemeral tokens, the
+  WebSocket guide and the Live API reference, each linked in §1.8.
 - xAI: ephemeral tokens: https://docs.x.ai/developers/model-capabilities/audio/ephemeral-tokens
 - AWS: Nova Sonic input and output events, tool use:
   https://docs.aws.amazon.com/nova/latest/userguide/output-events.html,
