@@ -187,6 +187,8 @@ its new token arrived costs nothing: the token the device still holds gets it ba
   sends anything. A device that sends nothing after it reconnects leaves the old token good until it does.
 - Over WebRTC, the old token is spent when the new peer connection connects. The `201` that carries the answer
   carries the new token too, in the `UHP-Resume-Token` header, and the data channel carries it again once open.
+  A new offer replaces the old peer connection at once, so the call is paused until the new one connects, and
+  ends as `device_lost` if it never does.
 
 At most two tokens are good at once, and none once the call is ending (hung up, out of budget or ended).
 

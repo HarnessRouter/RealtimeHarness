@@ -59,8 +59,12 @@ class WebRTCDevice:
         return cls(conn, grace_s, on_lost, on_back, on_heard), conn.get_answer()["sdp"]
 
     async def resume(self, sdp: str) -> str:
-        """The device is back with a new offer: a new peer connection carries the same call."""
+        """The device is back with a new offer: a new peer connection carries the same call. The old one is closed
+        here, and closes quietly, so a device that offered before the server noticed its drop is paused now: the
+        call waits for the new peer connection as it would after any drop, and the grace ends it if that never
+        connects."""
         old = self._out_track
+        self._lost()
         await self.connection.renegotiate(sdp=sdp, type="offer", restart_pc=True)
         _settle(old)
         return self.connection.get_answer()["sdp"]
