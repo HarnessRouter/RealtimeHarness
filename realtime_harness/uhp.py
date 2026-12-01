@@ -442,14 +442,17 @@ class Server:
         noticed a dead connection before the server did (R-11).
 
         A resume token is not spent by the reconnection it starts. It is spent when the device is heard from on
-        that connection (`_device_heard`). The new token is the first thing sent on the connection, and a
-        connection that dies before the device has it would otherwise leave the device with no way back to a
+        that connection (`_device_heard`): over WebSocket, its first message there; over WebRTC, the new peer
+        connection connecting, which it cannot do without the answer that carried the new token. A reconnection
+        that dies before the device has its new token would otherwise leave the device with no way back to a
         call that is still waiting for it. So a device whose reconnection failed comes back with the token it
-        holds, whichever of the two that is."""
+        holds, whichever of the two that is. A call that is ending (hung up, out of budget) takes no device
+        back, and keeps no token."""
         sid = self.tokens.get(token)
         call = self.calls.get(sid or "")
         if call is not None and token in (call.resume_token, call.resume_held):
-            if call.status in ("live", "paused") and call.device is not None and not call.device.end_reason:
+            if (call.status in ("live", "paused") and call.device is not None and not call.device.end_reason
+                    and not call.end_reason):
                 if call.resume_held and call.resume_held != token:
                     self.tokens.pop(call.resume_held, None)      # the device has the newer one: the older is done
                 call.resume_held = token
@@ -511,18 +514,24 @@ class Server:
         call.status = "live"
         await self._run_call(call)
 
-    async def serve_webrtc(self, sdp: str, call: Call) -> str:
-        """A device on WebRTC: its offer in, the answer out. The call runs on after this returns."""
-        self._device_heard(call)       # over WebRTC a token is spent by the offer it comes with, as it always was
+    async def serve_webrtc(self, sdp: str, call: Call) -> tuple[str, str]:
+        """A device on WebRTC: its offer in; the answer and the device's new resume token out. The call runs on
+        after this returns.
+
+        The token goes back with the answer (the route puts it in a header) as well as on the data channel. A
+        device can only connect by applying the answer, so a device whose new peer connection connects has the
+        token, and that is when the one it came back with is spent (`WebRTCDevice.on_heard`)."""
         if call.device is not None:
             answer = await call.device.resume(sdp)
         else:
             lost, back = self._pause_hooks(call)
-            call.device, answer = await webrtc.WebRTCDevice.answer(sdp, RESUME_GRACE_S, lost, back)
+            call.device, answer = await webrtc.WebRTCDevice.answer(sdp, RESUME_GRACE_S, lost, back,
+                                                                   on_heard=lambda: self._device_heard(call))
             call.status = "live"
             call.task = asyncio.get_running_loop().create_task(self._run_call(call))
-        call.device.send({"type": "realtime.session.resume_token", "token": self._issue_resume_token(call)})
-        return answer
+        token = self._issue_resume_token(call)
+        call.device.send({"type": "realtime.session.resume_token", "token": token})
+        return answer, token
 
     def _close_call(self, call: Call, reason: str) -> None:
         """The call is over: its turns join the session's history, and the stream ends with its one terminal event."""
@@ -818,9 +827,9 @@ def create_app(server: Server) -> FastAPI:
             sdp = (await request.body()).decode("utf-8", "replace")
             if "v=0" not in sdp:
                 raise UhpError(400, "invalid_input", "The body is not an SDP offer.")
-            answer = await server.serve_webrtc(sdp, call)
+            answer, resume = await server.serve_webrtc(sdp, call)
             return Response(answer, status_code=201, media_type="application/sdp",
-                            headers={"Location": f"/v1/sessions/{call.session.id}"})
+                            headers={"Location": f"/v1/sessions/{call.session.id}", "UHP-Resume-Token": resume})
         return await guarded(request, h, public=True)          # the connect token is the credential here
 
     @app.get("/v1/sessions/{sid}")

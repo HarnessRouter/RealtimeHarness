@@ -193,15 +193,16 @@ def test_a_device_may_come_back_with_either_token_until_it_is_heard_from_and_onl
     asyncio.run(go())
 
 
-def test_over_webrtc_a_resume_token_is_spent_by_the_offer_it_comes_with():
+def test_over_webrtc_a_resume_token_is_spent_when_the_new_peer_connection_connects_not_by_its_offer():
     import asyncio
 
     class Peer:
-        """A WebRTC device already on the call: it takes a new offer and is sent events."""
+        """A WebRTC device already on the call: it takes a new offer and is sent events. `connects` is what
+        WebRTCDevice does when the new peer connection connects (tests/test_webrtc_call.py runs the real one)."""
         end_reason = None
 
-        def __init__(self):
-            self.sent = []
+        def __init__(self, on_heard):
+            self.sent, self.connects = [], on_heard
 
         async def resume(self, sdp):
             return "answer"
@@ -215,11 +216,30 @@ def test_over_webrtc_a_resume_token_is_spent_by_the_offer_it_comes_with():
     async def go():
         server, call, held = _live_call()
         await call.device.close()
-        call.device = Peer()
-        assert await server.serve_webrtc("v=0", server.claim(held)) == "answer"
-        new = call.device.sent[-1]["token"]
-        assert _refused(server, held)                          # no second offer on the same token
-        assert server.claim(new) is call
+        call.device = Peer(lambda: server._device_heard(call))
+        answer, new = await server.serve_webrtc("v=0", server.claim(held))
+        assert answer == "answer" and new == call.device.sent[-1]["token"]   # with the answer, and on the data channel
+        # the answer is lost, or the peer connection never connects: the device offers again with what it holds
+        answer, newer = await server.serve_webrtc("v=0", server.claim(held))
+        assert _refused(server, new)                           # replaced by the offer that came after it
+        call.device.connects()
+        assert _refused(server, held)                          # connected: the token it came back with is spent
+        assert server.claim(newer) is call
+    asyncio.run(go())
+
+
+def test_a_call_that_is_ending_takes_no_device_back_and_keeps_no_token():
+    import asyncio
+
+    async def go():
+        for ending in ("hangup", "budget"):                    # the client's cancel, the harness's limit
+            server, call, held = _live_call()
+            server.claim(held)
+            new = server._issue_resume_token(call)             # both are good while the device is unheard
+            call.end_reason.append(ending)                     # set before the call has wound down
+            assert _refused(server, held) and _refused(server, new)
+            assert call.session.id not in server.tokens.values()
+            await call.device.close()
     asyncio.run(go())
 
 
