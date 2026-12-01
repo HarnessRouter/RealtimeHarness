@@ -1,7 +1,12 @@
 <h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/images/realtime-harness-logo-dark.png">
+    <img src=".github/images/realtime-harness-logo.png" alt="Realtime Harness" width="160">
+  </picture>
+  <br>
   Realtime Harness
   <br>
-  <sub>The harness for realtime speech models.</sub>
+  <sub>A realtime voice harness: one call on the realtime model you choose, with your tools and skills.</sub>
 </h1>
 
 <p align="center">
