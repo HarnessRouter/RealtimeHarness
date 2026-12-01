@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-285AFF?style=flat&amp;labelColor=444c56" alt="License: Apache 2.0"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Version-0.2.0-285AFF?style=flat&amp;labelColor=444c56" alt="Version 0.2.0"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Version-0.2.1-285AFF?style=flat&amp;labelColor=444c56" alt="Version 0.2.1"></a>
   <a href="docs/reports/uhp-conformance-core-2026-10-27.json"><img src="https://img.shields.io/badge/UHP%202026--10--04-Core-16824B?style=flat&amp;labelColor=444c56" alt="UHP 2026-10-04 conformance: Core"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-285AFF?style=flat&amp;labelColor=444c56" alt="Python 3.11 or newer"></a>
 </p>
