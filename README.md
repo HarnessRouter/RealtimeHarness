@@ -25,12 +25,18 @@ servers, keeps the configuration yours, and writes each turn of the call as it h
 WebSocket or WebRTC; your backend makes and follows the call over the
 [Unified Harness Protocol](https://unifiedharnessprotocol.org) (UHP), the same API as every other harness.
 
+<p align="center">
+  <img src="docs/images/realtime-call-live.gif" width="676" alt="A voice call in HarnessRouter's console, carried by the Realtime Harness on gpt-realtime-2.1. The caller asks for a visitor badge for Jordan Lee. While the call is live, the model's words stream in with each step: it loads the visitor-badge skill, reads the skill's badge rules, runs the skill's script, loads a second skill, and answers with badge FD-7629.">
+  <br>
+  <sub><strong>A test call in HarnessRouter's console, carried by the Realtime Harness on <code>gpt-realtime-2.1</code>.</strong> The model loads a skill, reads its rules, runs its script and answers, and each step streams in while the call is live (shown at about twice real speed).</sub>
+</p>
+
 A realtime model already runs its own conversation: it listens, decides when to speak, and calls functions. What
 it cannot do is decide who configures it, run your tools, keep a record, or hold the credential and the meter.
 That is the harness.
 
 > [!TIP]
-> **Start here:** [Run it](#quickstart) · [How a call works](#how-it-works) · [What is measured](#measured-not-implied) · [The API](#the-api) · [Read the design](docs/design.md)
+> **Start here:** [Run it](#quickstart) · [How a call works](#how-it-works) · [When a connection drops](#when-a-connection-drops) · [See it in HarnessRouter](#in-harnessrouter) · [What is measured](#measured-not-implied) · [The API](#the-api) · [Read the design](docs/design.md)
 
 ## Quickstart
 
@@ -101,6 +107,41 @@ result, the answer and the provider's usage.
 
 ## How it works
 
+The harness sits in the middle of the call. The person's device talks only to the harness, the harness holds
+the only connection to the model, and your backend makes the call and reads it back over UHP. The figure
+follows one call from the realtime checks: the caller asks about the weather in Paris, the model calls the
+`weather` tool on an MCP server, and answers from its result.
+
+<p align="center">
+  <img src="docs/images/fig-1-one-call.png" width="100%" alt="Figure 1, one call in seven steps. 1: the operator creates the call with POST /v1/realtime/sessions, bringing the harness's id, instructions, voice and MCP servers and an upstream URL and token, and gets back a session hsess_… and a connect URL and token. 2: the operator hands the connect token to the person's device. 3: the device connects to the Realtime Harness over WebSocket or WebRTC. 4: the harness gets a short-lived credential from the upstream URL on the operator's server, where the provider key stays, and opens the realtime model, gemini-3.8-live or gpt-realtime-2.1. 5: audio flows both ways, device to harness to model. 6: the model calls weather on the MCP server and the result goes back. 7: events and the record go to the operator. The record shows one model turn as one UHP response: the input message, the function_call weather with city Paris, the function_call_output with sky clear and 18 degrees Celsius, the model's answer, and the provider's usage.">
+</p>
+
+1. **Your backend makes the call.** `POST /v1/realtime/sessions` returns the session and a one-time `connect`
+   token. With an API key, the call runs a harness from the harness file. With an operator key, as in the
+   figure, the request also brings the call's configuration (`harness`) and its way to the provider (`upstream`)
+   ([below](#as-the-realtime-service-of-another-server)).
+2. **It hands the token to the device.** The token connects once, within a minute. The backend follows the call
+   on `GET /v1/sessions/{id}/events`.
+3. **The device connects.** It opens the connect URL with the token (a WebSocket, or a WebRTC offer). Its first
+   event is a resume token, its way back if the connection drops.
+4. **The harness opens the model.** For each provider connection it gets a short-lived credential from the
+   call's `upstream` or a HarnessRouter server's mint, or, standalone, uses the provider key in its environment.
+   It opens the provider the model names, with the harness's instructions, voice and tools.
+5. **Audio flows both ways.** The device's audio goes to the model, and the model's audio comes back. What each
+   side says is transcribed into the call's events.
+6. **Tools run in the harness.** Each function call goes to the harness's MCP server, and the result goes back
+   to the model. The model is told to say what it is checking first, because the caller waits in silence.
+7. **The record is written as the call happens.** Each model turn is a UHP response in the call's session: its
+   input transcript, its function calls and their results, its answer and its usage. Events stream to the
+   backend and to the device with one gapless `sequence_number`.
+
+**The call ends** when the device hangs up, the backend cancels, the call reaches `max_call_minutes`, the device
+does not come back within 20 seconds, or the provider cannot be reconnected. The terminal event,
+`realtime.session.ended`, says which. The session stays readable, and a text turn can continue from it.
+
+<details>
+<summary>The same, as text</summary>
+
 ```text
                   audio + events                                        UHP: HTTP + SSE
  ┌──────────┐  WebSocket or WebRTC   ┌───────────────────────────────┐ ◀────────────────── ┌──────────────┐
@@ -115,23 +156,71 @@ result, the answer and the provider's usage.
                                        your tools
 ```
 
-1. **Your backend makes the call.** `POST /v1/realtime/sessions` with its API key returns the session and a
-   one-time `connect` token. The backend hands the token to the device, and follows the call on
-   `GET /v1/sessions/{id}/events`.
-2. **The device connects.** It opens the connect URL with the token (a WebSocket, or a WebRTC offer). Its first
-   event is a resume token, its way back if the connection drops.
-3. **The harness opens the provider.** With the harness's instructions, voice and tools, on the provider the
-   model names. The device's audio goes to the model and the model's audio comes back.
-4. **Tools run in the harness.** Each function call goes to the harness's MCP server, and the result goes back
-   to the model. The model is told to say what it is checking first, because the caller waits in silence.
-5. **The record is written as the call happens.** Each model turn is a UHP response in the call's session: its
-   input transcript, its function calls and their results, its answer and its usage. Events stream to the
-   backend and to the device with one gapless `sequence_number`.
-6. **The call ends** when the device hangs up, the backend cancels, the call reaches `max_call_minutes`, the
-   device does not come back within 20 seconds, or the provider cannot be reconnected. The terminal event says
-   which. The session stays readable, and a text turn can continue from it.
+</details>
 
 The design of record, with the measurements it rests on, is [docs/design.md](docs/design.md).
+
+## When a connection drops
+
+A call outlives any one connection, on either side.
+
+<p align="center">
+  <img src="docs/images/fig-2-reconnect-and-resume.png" width="100%" alt="Figure 2, dropped, then back to the same call within 20 seconds, over WebSocket, with illustrative token names. 1, connected: the device connects with the connect token, which is then used up, and the harness's first message is resume_token T1. Tokens good: T1. 2, dropped: the socket closes with a code other than 1000; the harness emits realtime.session.paused with resume_within_seconds 20. The model's connection is held, and what it says is recorded, not heard. Tokens good: T1. 3, back with T1: the harness's first message is resume_token T2, and it emits realtime.session.resumed; T1 is held, not spent, until the device is heard. Tokens good: T1 held, and T2, two at most. 4, lost before T2 arrived: the call is paused again for 20 seconds; the device comes back with T1, which is still good, and gets T3; T2 is dropped. 5, heard: the device read T3 before it sent anything, so its first message spends T1. Tokens good: T3. After the return the model says: You asked about the weather in Paris. Ends: a hang-up, close code 1000 or realtime.session.end, ends the call with reason hangup; 20 seconds with no device ends it with reason device_lost; no token is good once a call ends. Over WebRTC, a new offer gets a 201 with the new token in UHP-Resume-Token, and the old token is spent when the new peer connection connects.">
+</p>
+
+**A dropped device comes back to the same call.** Over WebSocket, closing the socket with code 1000 hangs up,
+and any other drop pauses the call. Over WebRTC, a hang-up is `realtime.session.end` (or the backend's cancel),
+and a closed peer connection pauses the call. A paused call waits 20 seconds with the provider connection held,
+so the conversation is intact. The device comes back at the same URL with its newest resume token in place of
+the connect token (over WebRTC, with a new offer), and gets a new token. What the model said meanwhile is in the
+record, between `realtime.session.paused` and `realtime.session.resumed`.
+
+**A token is spent once the device is heard, not when it reconnects** (0.2.1). Over WebSocket that is the
+device's first message on the new connection, so a device reads its first message, the new token, before it
+sends anything. Over WebRTC it is the new peer connection connecting, and the `201` carries the new token in
+`UHP-Resume-Token`. So a reconnection lost before the new token arrived does not cost the call: the device comes
+back with the token it still holds. At most two tokens are good at once, and none once the call is ending. A
+device that does not come back within 20 seconds ends the call with `device_lost`.
+
+**A provider that drops is resumed or replaced.** Gemini Live closes a connection about every ten minutes; the
+harness resumes the session on the same credential, with nothing replayed. On the OpenAI wire, the harness
+releases the dropped connection at once, opens a new one from what was said so far, and records the seam as
+`realtime.session.provider_reconnected`. After two replacements the call ends with `provider_closed`.
+
+## In HarnessRouter
+
+[HarnessRouter](https://github.com/HarnessRouter/harnessrouter) runs the Realtime Harness as its `realtime`
+base, and its gateway is the harness's operator. For each call, the gateway hands the harness the setup's
+instructions, voice and MCP servers, and an `upstream` on the gateway that mints the provider credential for
+that call alone. The harness holds no provider key and no harness of its own.
+
+<p align="center">
+  <img src="docs/images/fig-3-in-harnessrouter.png" width="100%" alt="Figure 3, HarnessRouter places the call and the Realtime Harness carries it. In the console, the person's browser, a Realtime setup has a call row with a model picker and a call button. 2: the console asks the gateway to place the call, and the gateway hands back the connect URL and token. 3: the gateway, the operator, creates the call on the Realtime Harness with its operator key. 4: the browser's audio goes over a WebSocket to the harness, never through the gateway. 5: the harness gets its provider credential from the gateway's /v1/realtime/upstream and talks to the model, gpt-realtime-2.1 on Azure OpenAI or gemini-3.8-live on Google AI Studio. 6: the harness runs the call's tools on the gateway's MCP servers: skills, shell, plugs and the setup's own; shell runs run_command in the task's sandbox, with no network. The gateway follows the harness's events, keeps each turn and meters the call by its tokens. 7: the console's live thread shows what was said and each skill, tool and command, kept turn by turn.">
+</p>
+
+**Start a call.** A Realtime setup has a call row where other setups have a chat box. The model is picked per
+call: `gpt-realtime-2.1` on an Azure OpenAI connection, or `gemini-3.8-live` on a Google AI Studio key.
+
+<p align="center">
+  <img src="docs/images/harnessrouter-call-row.png" width="636" alt="The call row of a Realtime setup named Front desk demo in HarnessRouter's console: Call Front desk demo, with the green call button and an open model picker that searches the 2 models on the Realtime Harness: gpt-realtime-2.1, the default, and gemini-3.8-live, on your Google AI key.">
+</p>
+
+**Follow it live.** The browser's audio goes to the harness over a WebSocket. The gateway follows the call's
+events, and the console draws them as they happen, as in the recording at the top of this page: what the caller
+said, each skill, tool and command, and the model's answer.
+
+**Keep it.** Each exchange is kept as a turn of the task as it completes, so after the hang-up the call reads
+like any other task, and a later call on the task starts from what was said in it. The harness itself has no
+skills and no shell: the gateway serves both as MCP servers of the call (`skills` with `load_skill`, and `shell`
+with `run_command` in the task's sandbox, which has no network), so every skill, tool and command goes through
+the harness's tool executor.
+
+<p align="center">
+  <img src="docs/images/harnessrouter-finished-call.png" width="100%" alt="The finished call, kept as a task named Voice call. The caller asked: A visitor named Jordan Lee is here to see the design team, please make them a visitor badge. The turn's steps, expanded: Used skill visitor-badge; Used Read skill resource; Ran a command: cd .harness/skills/visitor-badge, then python3 scripts/make_badge.py with the name Jordan Lee, the team design and the colour blue; Used skill confirmation-style. The model's answer: Badge FD-7629 (blue) for Jordan Lee, visiting the design team. The turn is labelled Realtime Harness, gpt-realtime-2.1, done in 23.4 s.">
+</p>
+
+How to turn calls on, and what a call offers, is in HarnessRouter's
+[realtime base documentation](https://github.com/HarnessRouter/harnessrouter/blob/main/docs/realtime.md#voice-calls).
 
 ## Providers
 
@@ -270,6 +359,8 @@ POST /v1/realtime/sessions        Authorization: Bearer <operator key>
   the token and gets a short-lived credential back, so the provider key stays on the server.
 - From any caller without an operator key, both fields are ignored and named in `metadata.ignored_fields`.
 
+HarnessRouter's gateway places its calls this way ([In HarnessRouter](#in-harnessrouter)).
+
 ## The API
 
 Everything a UHP Core server serves: `/v1/uhp`, `/v1/harnesses`, `/v1/models`, `/v1/responses` in blocking,
@@ -296,17 +387,8 @@ played.
 **From the device**, four events are honoured: `realtime.input.mute`, `realtime.input.unmute`,
 `realtime.response.cancel` and `realtime.session.end`. Any other event is ignored and counted in the record.
 
-**A dropped device comes back to the same call.** Over WebSocket, closing the socket with code 1000 hangs up,
-and any other drop pauses the call. Over WebRTC, a hang-up is `realtime.session.end` (or the backend's cancel),
-and a closed peer connection pauses the call. A paused call waits 20 seconds with the provider connection held,
-so the conversation is intact. The device comes back at the same URL with its newest resume token in place of
-the connect token (over WebRTC, with a new offer), and gets a new token. What the model said meanwhile is in the
-record, between `realtime.session.paused` and `realtime.session.resumed`.
-
-**A provider that drops is resumed or replaced.** Gemini Live closes a connection about every ten minutes; the
-harness resumes the session on the same credential, with nothing replayed. On the OpenAI wire, the harness
-releases the dropped connection at once, opens a new one from what was said so far, and records the seam as
-`realtime.session.provider_reconnected`. After two replacements the call ends with `provider_closed`.
+**A dropped connection** pauses the call, and the device comes back with its resume token. A provider
+connection that drops is resumed or replaced. Both are in [When a connection drops](#when-a-connection-drops).
 
 **A call and the text around it are one session.** A text turn can continue from a call's turn, and a call can
 start from any turn, with what each side said as the model's context.
