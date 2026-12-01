@@ -1,0 +1,258 @@
+"""Whole calls on Gemini Live with no provider key: the server, a WebSocket device, the fixture MCP server, and the
+scripted Gemini Live provider (tests/fake_gemini.py), through Pipecat's Gemini Live service as the harness runs it
+(realtime_harness/gemini_call.py). The same record and events as a call on the OpenAI wire (tests/test_call_e2e.py):
+R-04, R-05, R-07, R-09, R-10, R-11, and a provider connection that ends: resumed on the same credential when the
+session can be, replaced from what was said when it cannot."""
+import asyncio
+import contextlib
+import json
+
+import pytest
+import uvicorn
+
+from conftest import free_port
+from fake_gemini import FakeGemini
+from realtime_harness.config import HarnessConfig, McpServer
+from realtime_harness.credentials import Connection, Credentials
+from realtime_harness import gemini
+from realtime_harness.uhp import Server, create_app
+from test_call_e2e import KEY, Phone
+
+pytest.importorskip("google.genai")
+MODEL = "gemini-3.8-live"
+
+
+@pytest.fixture(autouse=True)
+def loopback(monkeypatch):
+    """Google's client library dials wss:// whatever its base URL says; the scripted provider is plain ws:// on
+    loopback. Only a loopback address is rewritten."""
+    from google.genai import live
+    real = live.ws_connect
+
+    def plain(uri, *a, **kw):
+        if uri.startswith("wss://127.0.0.1:"):
+            uri = "ws://" + uri[len("wss://"):]
+            kw.pop("ssl", None)
+        return real(uri, *a, **kw)
+    monkeypatch.setattr(live, "ws_connect", plain)
+
+
+class MintedGemini(Credentials):
+    """A server's mint for Gemini, pointed at the scripted provider: one ephemeral token per connection."""
+
+    def __init__(self, base: str):
+        self.host, self.minted, self.released = base.split("://", 1)[1], 0, []
+
+    async def connect(self, model: str) -> Connection:
+        self.minted += 1
+        return Connection(url=gemini.live_url(True, self.host), headers={"Authorization": f"Token auth_tokens/t{self.minted}"},
+                          model=model, ref={"n": self.minted}, provider="gemini")
+
+    async def release(self, conn: Connection) -> None:
+        self.released.append(conn.ref["n"])
+
+
+@contextlib.asynccontextmanager
+async def serving(mcp_url: str, fake: FakeGemini, voice: str = "marin"):
+    creds = MintedGemini(await fake.start())
+    server = Server([HarnessConfig(id="desk", name="Desk", instructions="Answer in English.", voice=voice,
+                                   default_model=MODEL, mcp_servers=[McpServer("fx", mcp_url)])], creds, {KEY},
+                    models=[MODEL])
+    port = free_port()
+    uv = uvicorn.Server(uvicorn.Config(create_app(server), host="127.0.0.1", port=port, log_level="warning"))
+    task = asyncio.create_task(uv.serve())
+    while not uv.started:
+        await asyncio.sleep(0.05)
+    try:
+        yield f"http://127.0.0.1:{port}", server, creds
+    finally:
+        uv.should_exit = True
+        await task
+        await fake.stop()
+
+
+def test_a_gemini_call_records_the_question_the_tool_and_the_answer_and_the_device_cannot_widen_it(mcp_url):
+    async def go():
+        fake = FakeGemini(["What is the weather in Paris?"])
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.ws.send(json.dumps({"type": "session.update", "session": {"instructions": "Answer in French.", "tools": []}}))
+            await p.say()
+            await p.answers(1)
+            rec = await p.hang_up()
+        return fake, p, rec, creds
+    fake, p, rec, creds = asyncio.run(go())
+    t = rec["responses"][0]
+    # R-04: what the caller said is one input, however many pieces the provider transcribed it in
+    assert [i["content"][0]["text"] for i in t["input"]] == ["Hello there. What is the weather in Paris?"]
+    assert [i["type"] for i in t["output"]] == ["function_call", "function_call_output", "message"]      # R-05
+    assert t["output"][0]["call_id"] == t["output"][1]["call_id"] and "18" in p.said(t)
+    assert t["usage"]["output_tokens"] > 0 and t["usage"]["output_audio_tokens"] == 30                  # R-10
+    assert t["usage"]["input_tokens"] == 546 and t["usage"]["input_audio_tokens"] == 222
+    s = fake.connections[0]["setup"]                                                                     # R-07
+    assert s["systemInstruction"]["parts"][0]["text"].startswith("Answer in English.") and "French" not in json.dumps(s)
+    assert [d["name"] for tl in s["tools"] for d in tl["functionDeclarations"]] == ["weather", "order_status"] or \
+        "weather" in [d["name"] for tl in s["tools"] for d in tl["functionDeclarations"]]
+    assert all(d.get("behavior") == "BLOCKING" for tl in s["tools"] for d in tl["functionDeclarations"])
+    assert s["model"] == "models/gemini-3.8-live" and s["inputAudioTranscription"] == {} and s["outputAudioTranscription"] == {}
+    assert "contextWindowCompression" in s and "sessionResumption" in s
+    assert "voiceName" not in json.dumps(s)                    # an OpenAI voice is not sent: the model's own is used
+    assert fake.connections[0]["headers"]["authorization"] == "Token auth_tokens/t1"
+    assert fake.connections[0]["path"].endswith("BidiGenerateContentConstrained")
+    seqs = [e["sequence_number"] for e in p.events]
+    assert seqs == list(range(len(seqs))) and p.events[-1]["type"] == "realtime.session.ended"          # R-09
+    assert p.events[-1]["reason"] == "hangup" and p.events[-1]["ignored_device_events"] == 1
+    assert creds.minted == 1 and creds.released == [1]
+    added = [e["item"]["type"] for e in p.events if e["type"] == "response.output_item.added"]
+    assert added == ["function_call", "function_call_output", "message"]
+
+
+def test_a_gemini_voice_named_by_the_harness_is_the_calls_voice(mcp_url):
+    async def go():
+        fake = FakeGemini(["Hello?"])
+        async with serving(mcp_url, fake, voice="Kore") as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.hang_up()
+        return fake
+    fake = asyncio.run(go())
+    vc = fake.connections[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]
+    assert vc == {"prebuiltVoiceConfig": {"voiceName": "Kore"}}
+
+
+def test_a_device_that_drops_comes_back_to_the_same_gemini_session(mcp_url):
+    async def go():
+        fake = FakeGemini(["What is the weather in Lisbon?", "Which city did I just ask about?"])
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            p.ws.transport.abort()
+            await p.until("realtime.session.paused")
+            await p.connect(p.token)
+            await p.say()
+            await p.answers(2)
+            rec = await p.hang_up()
+        return fake, p, rec, creds
+    fake, p, rec, creds = asyncio.run(go())
+    assert len(fake.connections) == 1 and creds.minted == 1                            # R-11: one provider session
+    assert p.said(rec["responses"][-1]) == "You asked about Lisbon."
+
+
+def test_a_gemini_connection_that_drops_is_resumed_on_the_same_credential(mcp_url):
+    async def go():
+        fake = FakeGemini(["What is the weather in Tokyo?", "Which city did I just ask about?"], drop_after=1)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.until("realtime.session.provider_reconnected")
+            await p.say()
+            await p.answers(2)
+            rec = await p.hang_up()
+        return fake, p, rec, creds
+    fake, p, rec, creds = asyncio.run(go())
+    assert len(fake.connections) == 2 and creds.minted == 1                            # the same token, resumed
+    assert fake.connections[1].get("resumed") and fake.connections[1]["headers"]["authorization"] == "Token auth_tokens/t1"
+    seam = next(e for e in p.events if e["type"] == "realtime.session.provider_reconnected")
+    assert seam["resumed"] is True and seam["seeded_messages"] == 0
+    assert p.said(rec["responses"][-1]) == "You asked about Tokyo."                    # the provider kept the session
+    assert creds.released == [1] and p.events[-1]["reason"] == "hangup"
+
+
+def test_a_gemini_connection_that_cannot_be_resumed_is_replaced_from_what_was_said(mcp_url):
+    async def go():
+        fake = FakeGemini(["What is the weather in Tokyo?", "Which city did I just ask about?"], drop_after=1, resumable=False)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.until("realtime.session.provider_reconnected")
+            await p.say()
+            await p.answers(2)
+            rec = await p.hang_up()
+        return fake, p, rec, creds
+    fake, p, rec, creds = asyncio.run(go())
+    assert len(fake.connections) == 2 and creds.minted == 2 and creds.released == [1, 2]
+    assert not fake.connections[1].get("resumed")
+    seam = next(e for e in p.events if e["type"] == "realtime.session.provider_reconnected")
+    assert seam.get("resumed") is not True and seam["seeded_messages"] >= 2
+    seeded = " ".join(pt.get("text", "") for t in fake.connections[1]["turns"][:-2] for pt in t["parts"])
+    assert "Tokyo" in seeded                                                           # what was said, handed over
+    assert p.said(rec["responses"][-1]) == "You asked about Tokyo."
+
+
+def test_a_planned_end_of_a_gemini_connection_resumes_the_session_before_it_closes(mcp_url):
+    async def go():
+        fake = FakeGemini(["What is the weather in Paris?", "Which city did I just ask about?"], go_away_after=1)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.until("realtime.session.provider_reconnected")
+            await asyncio.sleep(1.3)                                  # past the old connection's close
+            await p.say()
+            await p.answers(2)
+            rec = await p.hang_up()
+        return fake, p, rec, creds
+    fake, p, rec, creds = asyncio.run(go())
+    assert fake.went_away == 1 and creds.minted == 1 and len(fake.connections) == 2
+    assert [e.get("resumed") for e in p.events if e["type"] == "realtime.session.provider_reconnected"] == [True]
+    assert [t["status"] for t in rec["responses"]] == ["completed", "completed"], [(t["status"], t["output"]) for t in rec["responses"]]
+    assert p.said(rec["responses"][-1]) == "You asked about Paris."
+
+
+def test_the_devices_cancel_interrupts_the_gemini_generation(mcp_url):
+    async def go():
+        fake = FakeGemini(["Hello?"])
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            for _ in range(500):
+                if fake.connections[0].get("generating"):
+                    break
+                await asyncio.sleep(0.005)
+            await p.ws.send(json.dumps({"type": "realtime.response.cancel"}))
+            await asyncio.sleep(0.5)
+            rec = await p.hang_up()
+        return fake, rec
+    fake, rec = asyncio.run(go())
+    assert fake.cancels == 1
+    assert rec["responses"][0]["status"] == "cancelled"
+
+
+def test_a_caller_who_speaks_before_the_session_is_ready_is_heard(mcp_url):
+    async def go():
+        fake = FakeGemini(["What is the weather in Lisbon?"], setup_delay=1.5)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()                                   # all of it before the provider's session is ready
+            await p.answers(1)
+            rec = await p.hang_up()
+        return p, rec
+    p, rec = asyncio.run(go())
+    t = rec["responses"][0]
+    assert [i["content"][0]["text"] for i in t["input"]] == ["Hello there. What is the weather in Lisbon?"]
+    assert "Lisbon" in p.said(t)
+
+
+def test_a_late_transcript_is_the_input_of_the_turn_a_barge_in_cut_off(mcp_url):
+    async def go():
+        fake = FakeGemini(["Where is order 4417?", "Hello?"], late_transcript=True, barge_in=True)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.until("response.output_item.added")             # the order lookup has started
+            await asyncio.sleep(0.4)                                 # its transcript has come, late
+            await p.say()                                            # spoken over the pending lookup
+            await p.until("response.completed", n=1, timeout=15)
+            await asyncio.sleep(1.5)
+            rec = await p.hang_up()
+        return fake, rec
+    fake, rec = asyncio.run(go())
+    assert fake.interruptions == 1
+    first = rec["responses"][0]
+    assert first["status"] == "cancelled"
+    assert [i["content"][0]["text"] for i in first["input"]] == ["Hello there. Where is order 4417?"]
+    assert first["output"][0]["type"] == "function_call" and first["output"][0]["name"] == "order_status"

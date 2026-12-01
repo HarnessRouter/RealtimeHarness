@@ -4,9 +4,14 @@
 - Behind a HarnessRouter server: the harness never holds a provider key. For each connection it asks the
   server for a short-lived credential scoped to one call; the server holds the key and meters the call.
 
-Either way the result is the same thing: a WebSocket URL on the OpenAI realtime wire and the headers to
-open it with. Measured on Azure OpenAI (design §1.7): a client secret minted by the server opens the
-WebSocket as a bearer token, not only WebRTC.
+Either way the result is the same thing: a WebSocket URL and the headers to open it with, on the wire the
+connection speaks (`provider`): the OpenAI realtime wire (OpenAI, Azure OpenAI), or Gemini Live. Measured on
+Azure OpenAI (design §1.7): a client secret minted by the server opens the WebSocket as a bearer token, not only
+WebRTC. Measured on Gemini (design §1.8): an ephemeral token minted with the key opens the Live API's
+constrained method, and a session it opened can be resumed on it.
+
+Which wire a session speaks follows its model: a `gemini-…` model is Gemini Live, any other the OpenAI
+realtime wire (`ByModel`). Behind a server, the server's answer says which (`provider: "gemini"`).
 """
 from __future__ import annotations
 
@@ -15,6 +20,8 @@ import urllib.parse
 from dataclasses import dataclass
 
 import httpx
+
+from . import gemini
 
 
 class CredentialError(RuntimeError):
@@ -27,6 +34,7 @@ class Connection:
     headers: dict[str, str]
     model: str                      # what the provider runs (a deployment name on Azure)
     ref: dict                       # ids the server gave the connection (for ending it), never a secret
+    provider: str = "openai"        # the wire: "openai" (OpenAI, Azure OpenAI) or "gemini" (Gemini Live)
 
 
 class Credentials:
@@ -69,6 +77,47 @@ class OpenAIKey(Credentials):
     async def connect(self, model: str) -> Connection:
         url = f"wss://api.openai.com/v1/realtime?model={urllib.parse.quote(model)}"
         return Connection(url=url, headers={"Authorization": f"Bearer {self._key}"}, model=model, ref={})
+
+
+class GeminiKey(Credentials):
+    """Gemini Live with a Gemini API key from the environment: GEMINI_API_KEY (or GOOGLE_API_KEY). The key opens
+    the Live API's WebSocket in the `x-goog-api-key` header, to Google's host only."""
+
+    def __init__(self, key: str | None = None):
+        self._key = (key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        if not self._key:
+            raise CredentialError("Gemini Live needs GEMINI_API_KEY")
+
+    async def connect(self, model: str) -> Connection:
+        return Connection(url=gemini.live_url(False), headers={"x-goog-api-key": self._key}, model=model, ref={},
+                          provider="gemini")
+
+
+class ByModel(Credentials):
+    """The credentials a session's model needs: Gemini Live for a `gemini-…` model, the OpenAI realtime wire
+    (Azure OpenAI or OpenAI) for any other. Either may be absent, and a model whose side has none is refused."""
+
+    def __init__(self, openai: Credentials | None = None, gemini_: Credentials | None = None):
+        if openai is None and gemini_ is None:
+            raise CredentialError("no provider credentials")
+        self.openai, self.gemini = openai, gemini_
+
+    def _for(self, model: str) -> Credentials:
+        if gemini.is_gemini(model):
+            if self.gemini is None:
+                raise CredentialError(f"{model} is a Gemini Live model, and this server has no GEMINI_API_KEY")
+            return self.gemini
+        if self.openai is None:
+            raise CredentialError(f"{model} is not a Gemini Live model, and this server has only GEMINI_API_KEY")
+        return self.openai
+
+    async def connect(self, model: str) -> Connection:
+        return await self._for(model).connect(model)
+
+    async def release(self, conn: Connection) -> None:
+        side = self.gemini if conn.provider == "gemini" else self.openai
+        if side is not None:
+            await side.release(conn)
 
 
 class HarnessRouterMint(Credentials):
@@ -122,8 +171,11 @@ class HarnessRouterMint(Credentials):
 
 def _minted(d, ref: dict) -> Connection:
     """A server's mint answer as a connection: the provider's host, the deployment, and the client secret as
-    the bearer that opens the socket."""
+    the bearer that opens the socket. An answer with `provider: "gemini"` is a Gemini Live ephemeral token
+    (gemini.minted_connection)."""
     d = d if isinstance(d, dict) else {}
+    if str(d.get("provider") or "").lower() == "gemini":
+        return gemini.minted_connection(d, ref)
     host = urllib.parse.urlsplit(str(d.get("webrtc_url") or "")).hostname or ""
     secret = str(d.get("client_secret") or "")
     deployment = str(d.get("deployment") or "")
@@ -174,12 +226,17 @@ class ServerCall(Credentials):
 
 
 def from_env() -> Credentials:
-    """The credentials this process was given: a server's mint, else Azure, else OpenAI."""
+    """The credentials this process was given: a server's mint; else Azure or OpenAI for the OpenAI realtime
+    wire, and GEMINI_API_KEY for Gemini Live, each session taking the one its model needs (ByModel)."""
     if os.environ.get("RTH_SERVER_URL"):
         return HarnessRouterMint()
+    openai: Credentials | None = None
     if os.environ.get("AZURE_OPENAI_ENDPOINT"):
-        return AzureKey()
-    if os.environ.get("OPENAI_API_KEY"):
-        return OpenAIKey()
-    raise CredentialError("no provider credentials: set RTH_SERVER_URL (a HarnessRouter server), "
-                          "AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY, or OPENAI_API_KEY")
+        openai = AzureKey()
+    elif os.environ.get("OPENAI_API_KEY"):
+        openai = OpenAIKey()
+    gem = GeminiKey() if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else None
+    if openai is None and gem is None:
+        raise CredentialError("no provider credentials: set RTH_SERVER_URL (a HarnessRouter server), "
+                              "AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY")
+    return ByModel(openai, gem)

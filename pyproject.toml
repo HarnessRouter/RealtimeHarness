@@ -19,6 +19,9 @@ dependencies = [
 test = ["pytest>=8", "pytest-asyncio>=0.23"]
 # calls over WebRTC (Opus audio, a data channel for events): Pipecat's SmallWebRTC transport, on aiortc
 webrtc = ["aiortc>=1.14,<2"]
+# calls on Gemini Live: Pipecat's Gemini Live service, on Google's client library (Apache-2.0), in the range
+# Pipecat 1.14.0 takes. A typed turn on Gemini Live needs nothing more than the core install.
+gemini = ["google-genai>=2.25,<3"]
 
 [project.scripts]
 rth = "realtime_harness.cli:main"

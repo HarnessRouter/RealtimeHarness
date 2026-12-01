@@ -17,6 +17,8 @@ What this module adds is what a harness owns (design §2):
 - The budget: a call ends at the harness's max_call_minutes, with reason `budget`.
 - A call that continues a session starts with what each side said before, as conversation items on the
   provider (measured on Azure gpt-realtime-2.1: the model answers in audio, from that context).
+- The provider follows the call's model: the OpenAI realtime wire (OpenAI, Azure OpenAI), or Gemini Live
+  (gemini_call.py). Both produce the same record and the same events, so nothing downstream knows which.
 
 The device protocol (design §6.2): over WebSocket, binary messages are PCM16 mono audio at 24 kHz, both
 ways, and text messages are JSON events; over WebRTC, the audio is Opus and the events go on a data channel.
@@ -47,6 +49,10 @@ ANSWER_WAIT_S = 20.0
 # A provider connection that drops mid-call is replaced this many times per call (design §9 item 2), each new
 # one seeded with what was said so far; after that the call ends with reason `provider_closed`.
 MAX_PROVIDER_RECONNECTS = 2
+# A provider that keeps the session across connections (Gemini Live: it closes a connection after about ten
+# minutes, and the session resumes on a new one) is resumed this many times per call at most: a 30-minute call
+# needs three, and the rest are for connections that drop early.
+MAX_PROVIDER_RESUMES = 8
 # Design §5.2: the provider waits on a tool in silence, so the caller hears why before the wait starts.
 SAY_BEFORE_A_TOOL = "Before you use a tool, tell the caller in a few words what you are about to check."
 DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end"}
@@ -310,15 +316,59 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             if not self._disconnecting and self._rth_dropped is not None:
                 # not from inside this task: reconnecting cancels it
                 asyncio.get_running_loop().create_task(self._rth_dropped())
+
+        def _rth_resumable(self) -> bool:
+            return False                      # the OpenAI wire has no session to resume: a drop is a replacement
+
+        async def _rth_replace(self, messages: list[dict]) -> bool:
+            """A new provider connection, on a fresh credential, seeded with `messages` (what each side said)."""
+            self._rth_seed = list(messages)
+            await self._disconnect()
+            self._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
+            await self._connect()
+            return self._websocket is not None
+
+        async def rth_cancel_response(self) -> None:
+            return None                       # the InterruptionFrame cancels the response on this wire
     return Seeded
 
 
-async def provider_service(credentials: Credentials, model: str, settings, tool_timeout_s: float,
-                           opened: list[Connection], earlier: list[dict] | None = None):
-    """The provider's realtime service for one call. Each connection uses a fresh credential from the
-    harness's credentials, and every one is recorded in `opened`, to be released."""
+def _openai_service(first: Connection, connections, harness, functions: list[dict], instructions: str | None,
+                    earlier: list[dict]):
+    """The OpenAI realtime wire's service (OpenAI, Azure OpenAI) and the context its aggregators share."""
+    from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+    from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+    from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.services.azure.realtime.llm import AzureRealtimeLLMService
-    from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+    from pipecat.services.openai.realtime import events as ev
+    from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService, OpenAIRealtimeLLMSettings
+    settings = OpenAIRealtimeLLMSettings(
+        system_instruction=instructions,
+        session_properties=ev.SessionProperties(
+            instructions=instructions,
+            audio=ev.AudioConfiguration(
+                input=ev.AudioInput(transcription=ev.InputAudioTranscription(model=harness.transcription_model))
+                if harness.transcription_model else None,
+                output=ev.AudioOutput(voice=harness.voice)),
+            tools=functions or None, tool_choice="auto" if functions else None))
+    base = first.url.split("?", 1)[0]
+    settings.model = first.model
+    timeout = harness.tool_timeout_seconds + 5      # the executor's own limit answers first; this is only a backstop
+    cls = AzureRealtimeLLMService if ".azure.com" in base else OpenAIRealtimeLLMService
+    # the key passed here is never sent: every connection authenticates through `connections`
+    llm = _seeded(cls, earlier, connections)(api_key="per-connection", base_url=base, settings=settings,
+                                             function_call_timeout_secs=timeout)
+    tools = ToolsSchema(standard_tools=[FunctionSchema(
+        name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
+        required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
+    return llm, (LLMContext([], tools) if tools else LLMContext([]))    # the earlier messages are seeded as items
+
+
+async def provider_service(credentials: Credentials, model: str, harness, functions: list[dict],
+                           instructions: str | None, opened: list[Connection], earlier: list[dict] | None = None):
+    """The provider's realtime service for one call, and the context its aggregators share: the OpenAI realtime
+    wire's, or Gemini Live's, as the first connection says. Each connection uses a fresh credential from the
+    harness's credentials, and every one is recorded in `opened`, to be released."""
     first = await credentials.connect(model)
     opened.append(first)
     ready = [first]
@@ -329,13 +379,10 @@ async def provider_service(credentials: Credentials, model: str, settings, tool_
         nxt = await credentials.connect(model)
         opened.append(nxt)
         return nxt
-    base = first.url.split("?", 1)[0]
-    settings.model = first.model
-    timeout = tool_timeout_s + 5          # the executor's own limit answers first; this is only a backstop
-    cls = AzureRealtimeLLMService if ".azure.com" in base else OpenAIRealtimeLLMService
-    # the key passed here is never sent: every connection authenticates through `connections`
-    return _seeded(cls, earlier or [], connections)(api_key="per-connection", base_url=base, settings=settings,
-                                                    function_call_timeout_secs=timeout)
+    if first.provider == "gemini":
+        from .gemini_call import gemini_service
+        return gemini_service(connections, first.model, harness, functions, instructions, earlier or [])
+    return _openai_service(first, connections, harness, functions, instructions, earlier or [])
 
 
 def _recorder_class():
@@ -431,15 +478,10 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
     """Serve one call on the device (a WebSocket `DeviceLink` or a `WebRTCDevice`) until the device hangs up or
     does not come back, the client cancels, the budget ends it, or the provider closes. `end_reason[0]` says
     which."""
-    from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
-    from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
     from pipecat.frames.frames import InterruptionFrame, OutputTransportMessageUrgentFrame
     from pipecat.pipeline.pipeline import Pipeline
     from pipecat.pipeline.worker import PipelineParams, PipelineWorker
-    from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
-    from pipecat.services.openai.realtime import events as ev
-    from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMSettings
     from pipecat.workers.runner import WorkerRunner
 
     executor = ToolExecutor(harness)
@@ -460,6 +502,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             loop.create_task(worker.cancel(reason=reason))
 
     gate = _gate_class()()
+    llm = None
 
     def on_device_event(e: dict) -> None:
         t = str(e.get("type") or "")
@@ -472,27 +515,17 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             gate.muted = False
         elif t == "realtime.response.cancel" and worker is not None:
             loop.create_task(worker.queue_frame(InterruptionFrame()))
+            if llm is not None:
+                loop.create_task(llm.rth_cancel_response())       # a wire with no cancel of its own (Gemini)
         elif t == "realtime.session.end":
             finish("hangup")
 
     try:
         await executor.open()
         functions = executor.functions()
-        tools = ToolsSchema(standard_tools=[FunctionSchema(
-            name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
-            required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
         instructions = call_instructions(harness.instructions, bool(functions))
-        settings = OpenAIRealtimeLLMSettings(
-            system_instruction=instructions,
-            session_properties=ev.SessionProperties(
-                instructions=instructions,
-                audio=ev.AudioConfiguration(
-                    input=ev.AudioInput(transcription=ev.InputAudioTranscription(model=harness.transcription_model))
-                    if harness.transcription_model else None,
-                    output=ev.AudioOutput(voice=harness.voice)),
-                tools=functions or None, tool_choice="auto" if functions else None))
-        llm = await provider_service(credentials, model, settings, harness.tool_timeout_seconds, opened,
-                                     earlier=context_messages(history or []))
+        llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
+                                              earlier=context_messages(history or []))
 
         async def run_tool(params) -> None:
             out = await executor.call(params.function_name, dict(params.arguments or {}))
@@ -502,33 +535,51 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         llm.register_function(None, run_tool, cancel_on_interruption=False)
 
         reconnects = 0
+        resumes = 0
+        switching = asyncio.Lock()
 
         async def provider_dropped() -> None:
             """The provider's connection ended without the harness ending it (design §9 item 2): what was being
-            said is cut off, the dropped connection is released at once (its meter stops), and a new one starts
-            from what was said so far. The record holds the seam."""
-            nonlocal reconnects
-            if end_reason:
-                return
-            record.provider_lost()
-            await release(opened[-1])
-            if reconnects >= MAX_PROVIDER_RECONNECTS:
-                finish("provider_closed")
-                return
-            reconnects += 1
-            said = list(history or []) + [dict(i) for t in record.turns for i in t.input + t.output]
-            llm._rth_seed = context_messages(said)
-            await llm._disconnect()
-            llm._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
-            await llm._connect()
-            if llm._websocket is None:
-                finish("provider_closed")
-                return
-            record.event({"type": "realtime.session.provider_reconnected", "seeded_messages": len(llm._rth_seed)})
+            said is cut off, and the call goes on on a new connection. The record holds the seam.
+
+            - A provider that keeps the session for a new connection (Gemini Live's session resumption) is
+              resumed on the same credential: the conversation is the provider's own, nothing is replayed, and
+              nothing is released. Gemini closes a connection every ten minutes or so, so this is also how a
+              long call goes on; it does not count as a replacement.
+            - Otherwise the dropped connection is released at once (its meter stops), and a new one starts, on a
+              fresh credential, from what was said so far. After MAX_PROVIDER_RECONNECTS replacements the call
+              ends with reason `provider_closed`."""
+            nonlocal reconnects, resumes
+            async with switching:
+                if end_reason:
+                    return
+                record.provider_lost()
+                if llm._rth_resumable() and resumes < MAX_PROVIDER_RESUMES:
+                    resumes += 1
+                    try:
+                        if await llm._rth_resume():
+                            record.event({"type": "realtime.session.provider_reconnected", "resumed": True,
+                                          "seeded_messages": 0})
+                            return
+                    except Exception:  # noqa: BLE001  # not resumed: replaced below, as any other drop
+                        pass
+                await release(opened[-1])
+                if reconnects >= MAX_PROVIDER_RECONNECTS:
+                    finish("provider_closed")
+                    return
+                reconnects += 1
+                said = context_messages(list(history or []) + [dict(i) for t in record.turns for i in t.input + t.output])
+                try:
+                    ok = await llm._rth_replace(said)
+                except Exception:  # noqa: BLE001  # no new connection (the mint refused): the call cannot go on
+                    ok = False
+                if not ok:
+                    finish("provider_closed")
+                    return
+                record.event({"type": "realtime.session.provider_reconnected", "seeded_messages": len(said)})
         llm._rth_dropped = provider_dropped
 
         transport = device.transport(on_device_event, finish)
-        context = LLMContext([], tools) if tools else LLMContext([])         # the earlier messages are seeded above
         user_agg, assistant_agg = LLMContextAggregatorPair(context)
         pipeline = Pipeline([transport.input(), gate, user_agg, llm, transport.output(), assistant_agg])
         recorder = _recorder_class()(record, interrupted=lambda: record.end_turn("cancelled") if record.current else None)

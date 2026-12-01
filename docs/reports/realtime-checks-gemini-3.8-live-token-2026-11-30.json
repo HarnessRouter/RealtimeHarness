@@ -1,0 +1,307 @@
+{
+  "suite": "tests/live/call_checks.py",
+  "label": "Realtime Harness (feat/gemini-live), Gemini Live gemini-3.8-live with an ephemeral token per connection, minted by a server",
+  "date": "2026-11-30",
+  "scenarios": {
+    "discovery": true,
+    "create": true,
+    "narrow": true,
+    "cancel": true,
+    "resume": true,
+    "continue": true,
+    "slow-tool": true,
+    "webrtc": true,
+    "webrtc-resume": true
+  },
+  "checks": {
+    "R-01": {
+      "pass": true,
+      "detail": [
+        {
+          "realtime": true,
+          "transports": [
+            "websocket",
+            "webrtc"
+          ]
+        }
+      ]
+    },
+    "R-02": {
+      "pass": true,
+      "detail": [
+        {
+          "created": 201,
+          "connect": [
+            "expires_at",
+            "token",
+            "transport",
+            "url"
+          ],
+          "unknown harness": 404
+        }
+      ]
+    },
+    "R-03": {
+      "pass": true,
+      "detail": [
+        {
+          "second use of the token": "InvalidStatus",
+          "expiry": "unit test tests/test_realtime_api.py"
+        }
+      ]
+    },
+    "R-04": {
+      "pass": true,
+      "detail": [
+        {
+          "scenario": "narrow",
+          "input": "What is the weather in Paris? Use the weather tool.",
+          "answer": "The weather in Paris is currently clear and 18 degrees Celsius."
+        },
+        {
+          "scenario": "resume (websocket)",
+          "input": "What is the weather in Paris? Use the weather tool.",
+          "answer": "It is currently 18 degrees Celsius with clear skies in Paris."
+        },
+        {
+          "scenario": "webrtc",
+          "input": "What is the weather in Paris? Use the weather tool.",
+          "answer": "The weather in Paris is currently clear and 18 degrees Celsius."
+        },
+        {
+          "scenario": "resume (webrtc)",
+          "input": "What is the weather in Paris? Use the weather tool.",
+          "answer": "It is currently clear and 18 degrees Celsius in Paris."
+        }
+      ]
+    },
+    "R-05": {
+      "pass": true,
+      "detail": [
+        {
+          "scenario": "narrow",
+          "call_id": "fc_4926615997331611095",
+          "answer": "The weather in Paris is currently clear and 18 degrees Celsius."
+        },
+        {
+          "scenario": "resume (websocket)",
+          "call_id": "fc_12959167496930797611",
+          "answer": "It is currently 18 degrees Celsius with clear skies in Paris."
+        },
+        {
+          "scenario": "webrtc",
+          "call_id": "fc_5870105248538323768",
+          "answer": "The weather in Paris is currently clear and 18 degrees Celsius."
+        },
+        {
+          "scenario": "resume (webrtc)",
+          "call_id": "fc_3205490488228548983",
+          "answer": "It is currently clear and 18 degrees Celsius in Paris."
+        }
+      ]
+    },
+    "R-06": {
+      "pass": true,
+      "detail": [
+        {
+          "offered": [
+            "weather",
+            "order_status",
+            "broken"
+          ],
+          "disabled server connections": 0
+        }
+      ]
+    },
+    "R-07": {
+      "pass": true,
+      "detail": [
+        {
+          "tool still called": true,
+          "answer": "The weather in Paris is currently clear and 18 degrees Celsius.",
+          "ignored device events": 2
+        }
+      ]
+    },
+    "R-08": {
+      "pass": true,
+      "detail": [
+        {
+          "cancel": 200,
+          "ended": "hangup",
+          "turn readable": 200
+        }
+      ]
+    },
+    "R-09": {
+      "pass": true,
+      "detail": [
+        {
+          "scenario": "narrow",
+          "events": 23
+        },
+        {
+          "scenario": "cancel",
+          "events": 22
+        },
+        {
+          "scenario": "resume (websocket)",
+          "events": 33
+        },
+        {
+          "scenario": "continue",
+          "events": 10
+        },
+        {
+          "scenario": "slow-tool",
+          "events": 38
+        },
+        {
+          "scenario": "webrtc",
+          "events": 23
+        },
+        {
+          "scenario": "resume (webrtc)",
+          "events": 32
+        }
+      ]
+    },
+    "R-10": {
+      "pass": true,
+      "detail": [
+        {
+          "scenario": "narrow",
+          "usage": [
+            {
+              "input_tokens": 1851,
+              "output_tokens": 284,
+              "total_tokens": 2135,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 671,
+              "output_audio_tokens": 165
+            }
+          ]
+        },
+        {
+          "scenario": "cancel",
+          "usage": [
+            {
+              "input_tokens": 1866,
+              "output_tokens": 287,
+              "total_tokens": 2153,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 676,
+              "output_audio_tokens": 178
+            }
+          ]
+        },
+        {
+          "scenario": "resume (websocket)",
+          "usage": [
+            {
+              "input_tokens": 1890,
+              "output_tokens": 338,
+              "total_tokens": 2228,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 660,
+              "output_audio_tokens": 162
+            },
+            {
+              "input_tokens": 1169,
+              "output_tokens": 101,
+              "total_tokens": 1270,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 529,
+              "output_audio_tokens": 68
+            }
+          ]
+        },
+        {
+          "scenario": "continue",
+          "usage": [
+            {
+              "input_tokens": 853,
+              "output_tokens": 109,
+              "total_tokens": 962,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 289,
+              "output_audio_tokens": 57
+            }
+          ]
+        },
+        {
+          "scenario": "slow-tool",
+          "usage": [
+            {
+              "input_tokens": 908,
+              "output_tokens": 166,
+              "total_tokens": 1074,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 375,
+              "output_audio_tokens": 56
+            },
+            {
+              "input_tokens": 2397,
+              "output_tokens": 322,
+              "total_tokens": 2719,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 1099,
+              "output_audio_tokens": 189
+            }
+          ]
+        },
+        {
+          "scenario": "webrtc",
+          "usage": [
+            {
+              "input_tokens": 1885,
+              "output_tokens": 305,
+              "total_tokens": 2190,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 686,
+              "output_audio_tokens": 196
+            }
+          ]
+        },
+        {
+          "scenario": "resume (webrtc)",
+          "usage": [
+            {
+              "input_tokens": 1906,
+              "output_tokens": 339,
+              "total_tokens": 2245,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 679,
+              "output_audio_tokens": 172
+            },
+            {
+              "input_tokens": 1181,
+              "output_tokens": 110,
+              "total_tokens": 1291,
+              "cache_read_tokens": 0,
+              "input_audio_tokens": 544,
+              "output_audio_tokens": 75
+            }
+          ]
+        }
+      ]
+    },
+    "R-11": {
+      "pass": true,
+      "detail": [
+        {
+          "transport": "websocket",
+          "after the return": "You just asked about the weather in Paris."
+        },
+        {
+          "transport": "webrtc",
+          "after the return": "You just asked about the weather in Paris."
+        }
+      ]
+    }
+  },
+  "summary": {
+    "pass": 11,
+    "fail": 0
+  }
+}

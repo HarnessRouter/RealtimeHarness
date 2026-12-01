@@ -84,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv /tmp/venv
-          /tmp/venv/bin/pip install --disable-pip-version-check "$(ls dist/*.whl)[test,webrtc]"
+          /tmp/venv/bin/pip install --disable-pip-version-check "$(ls dist/*.whl)[test,webrtc,gemini]"
           # python -I: the checkout's own realtime_harness/ is in the current directory, and must not be what imports.
           /tmp/venv/bin/python -I -c "import realtime_harness; v = realtime_harness.__version__; assert v == '$VERSION', v"
           PKG="$(/tmp/venv/bin/python -I -c 'import realtime_harness, pathlib; p = pathlib.Path(realtime_harness.__file__).parent; assert str(p).startswith("/tmp/venv/"), p; print(p)')"
