@@ -4,6 +4,7 @@ from what its session holds. Whole calls on Gemini are tests/test_gemini_call.py
 import asyncio
 import contextlib
 import json
+import urllib.parse
 
 import httpx
 import pytest
@@ -109,7 +110,9 @@ def test_standalone_a_sessions_model_picks_its_provider(monkeypatch):
     creds = creds_mod.from_env()
     conn = asyncio.run(creds.connect(MODEL))
     assert conn.provider == "gemini" and conn.headers == {"x-goog-api-key": "g-key"}
-    assert conn.url.endswith("GenerativeService.BidiGenerateContent") and conn.url.startswith("wss://generativelanguage.googleapis.com/")
+    u = urllib.parse.urlsplit(conn.url)
+    assert (u.scheme, u.hostname) == ("wss", "generativelanguage.googleapis.com")
+    assert u.path == "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     with pytest.raises(CredentialError) as e:
         asyncio.run(creds.connect("gpt-realtime-2.1"))
     assert "only GEMINI_API_KEY" in str(e.value)

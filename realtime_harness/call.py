@@ -32,6 +32,7 @@ import asyncio
 import json
 import secrets
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
@@ -354,7 +355,8 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
     base = first.url.split("?", 1)[0]
     settings.model = first.model
     timeout = harness.tool_timeout_seconds + 5      # the executor's own limit answers first; this is only a backstop
-    cls = AzureRealtimeLLMService if ".azure.com" in base else OpenAIRealtimeLLMService
+    host = (urllib.parse.urlsplit(base).hostname or "").lower()
+    cls = AzureRealtimeLLMService if host.endswith(".azure.com") else OpenAIRealtimeLLMService
     # the key passed here is never sent: every connection authenticates through `connections`
     llm = _seeded(cls, earlier, connections)(api_key="per-connection", base_url=base, settings=settings,
                                              function_call_timeout_secs=timeout)
