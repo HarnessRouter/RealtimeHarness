@@ -119,6 +119,11 @@ class FakeGemini:
                             await self._respond(conn, send)
                 elif "realtimeInput" in m:
                     conn["realtime_inputs"] = conn.get("realtime_inputs", 0) + 1
+                    typed = m["realtimeInput"].get("text")
+                    if typed:                          # realtime text input: the caller's turn, answered as speech is
+                        conn["typed"] = conn.get("typed", []) + [typed]
+                        conn["turns"].append({"role": "user", "parts": [{"text": typed}]})
+                        await self._respond(conn, send)
                     audio = (m["realtimeInput"].get("audio") or {}).get("data")
                     if audio:
                         await self._hear(conn, send, base64.b64decode(audio), m["realtimeInput"]["audio"].get("mimeType") or "")

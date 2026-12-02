@@ -23,7 +23,8 @@ What this module adds is what a harness owns (design §2):
 The device protocol (design §6.2): over WebSocket, binary messages are PCM16 mono audio at 24 kHz, both
 ways, and text messages are JSON events; over WebRTC, the audio is Opus and the events go on a data channel.
 From the device: `realtime.input.mute`, `realtime.input.unmute`, `realtime.response.cancel`,
-`realtime.session.end`. To the device: the session's events, the same ones `GET /v1/sessions/{id}/events`
+`realtime.session.end`, and `realtime.input.text` {text}: words the caller typed, taken as said (the model answers them
+aloud, and the record keeps them as the caller's message). To the device: the session's events, the same ones `GET /v1/sessions/{id}/events`
 streams.
 """
 from __future__ import annotations
@@ -57,7 +58,9 @@ MAX_PROVIDER_RECONNECTS = 2
 MAX_PROVIDER_RESUMES = 8
 # Design §5.2: the provider waits on a tool in silence, so the caller hears why before the wait starts.
 SAY_BEFORE_A_TOOL = "Before you use a tool, tell the caller in a few words what you are about to check."
-DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end"}
+DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end",
+                 "realtime.input.text"}
+TYPED_MAX = 4000                  # the most of one typed message the model is given; the rest is not sent
 # The image tokens in a usage, beside the audio ones: `input_image_tokens` (inside `input_tokens`, cached ones
 # included) and `cache_read_image_tokens` (inside `cache_read_tokens` and `input_image_tokens`). Each is there
 # only when the provider reported it.
@@ -126,6 +129,15 @@ class CallRecord:
             self.current = t
             self.event({"type": "response.created", "response": self.response_dict(t)})
         return self.current
+
+    def user_typed(self, text: str) -> None:
+        """Words the caller typed during the call: the caller's message, which the next turn (the model's answer to it)
+        takes as its input; on the stream as realtime.input_transcript.done, marked typed, so a client draws it as it
+        draws the caller's spoken words."""
+        item = {"id": _id("msg"), "type": "message", "role": "user", "status": "completed",
+                "content": [{"type": "input_text", "text": text}]}
+        self.pending_input.append(item)
+        self.event({"type": "realtime.input_transcript.done", "item_id": item["id"], "transcript": text, "typed": True})
 
     def user_saying(self, delta: str, source: str | None = None) -> None:
         """The caller's words as the provider transcribes them, before the transcript is final: each piece is a
@@ -443,6 +455,25 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
 
         async def rth_cancel_response(self) -> None:
             return None                       # the InterruptionFrame cancels the response on this wire
+
+        async def rth_send_text(self, text: str) -> None:
+            """Words the caller typed: a user message in the conversation, then the model's answer to it. Pipecat's own
+            message append sends a user's words as a system item, so the item is sent here."""
+            for _ in range(100):                 # typed before the provider's session is ready: wait for it, up to 10 s
+                if getattr(self, "_api_session_ready", False) and self._websocket is not None:
+                    break
+                if getattr(self, "_disconnecting", False):
+                    return
+                await asyncio.sleep(0.1)
+            else:
+                return
+            await self._send_message_item(text, role="user")
+            # then the answer, as Pipecat creates one (it holds it while a response is still being given). It needs the
+            # context the aggregators share, which Pipecat takes in only with their first frame: a call that begins
+            # with typed words has had none yet, and a tool's result would then have no answer after it
+            if self._context is None and getattr(self, "_rth_context", None) is not None:
+                self._context = self._rth_context
+            await self._create_response()
     return Seeded
 
 
@@ -475,7 +506,9 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
     tools = ToolsSchema(standard_tools=[FunctionSchema(
         name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
         required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
-    return llm, (LLMContext([], tools) if tools else LLMContext([]))    # the earlier messages are seeded as items
+    context = LLMContext([], tools) if tools else LLMContext([])          # the earlier messages are seeded as items
+    llm._rth_context = context            # the context the aggregators share: typed words may come before any of theirs
+    return llm, context
 
 
 async def provider_service(credentials: Credentials, model: str, harness, functions: list[dict],
@@ -645,6 +678,13 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                 loop.create_task(llm.rth_cancel_response())       # a wire with no cancel of its own (Gemini)
         elif t == "realtime.session.end":
             finish("hangup")
+        elif t == "realtime.input.text":
+            text = str(e.get("text") or "").strip()[:TYPED_MAX]
+            if not text or llm is None:
+                record.ignored_device_events += 1
+                return
+            record.user_typed(text)
+            loop.create_task(llm.rth_send_text(text))
 
     try:
         await executor.open()

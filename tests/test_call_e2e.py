@@ -277,3 +277,26 @@ def test_the_callers_words_reach_the_device_as_the_provider_streams_them_then_wh
     assert {d["item_id"] for d in deltas} == {done[0]["item_id"]}
     assert "".join(d["delta"] for d in deltas).strip() == done[0]["transcript"] == "What is the weather in Paris?"
     assert p.events.index(deltas[-1]) < p.events.index(done[0])
+
+
+def test_words_the_caller_types_are_answered_as_speech_is_and_kept_as_theirs(mcp_url):
+    async def go():
+        fake = FakeRealtime([])
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "  What is the weather in Paris?  "}))
+            await p.answers(1)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "   "}))      # nothing typed: ignored
+            rec = await p.hang_up()
+        return fake, p, rec
+    fake, p, rec = asyncio.run(go())
+    t = rec["responses"][0]
+    assert [i["content"][0]["text"] for i in t["input"]] == ["What is the weather in Paris?"]
+    assert [i["type"] for i in t["output"]] == ["function_call", "function_call_output", "message"] and "18" in p.said(t)
+    typed = [e for e in p.events if e["type"] == "realtime.input_transcript.done"]
+    assert len(typed) == 1 and typed[0]["typed"] is True and typed[0]["transcript"] == "What is the weather in Paris?"
+    # the provider was given a USER message (not a system one), then asked to answer
+    users = [it for it in fake.sessions[0]["items"] if it.get("type") == "message" and it.get("role") == "user"]
+    assert any(c.get("type") == "input_text" and c.get("text") == "What is the weather in Paris?" for it in users for c in it["content"])
+    assert not any(it.get("role") == "system" and "weather" in json.dumps(it) for it in fake.sessions[0]["items"])
+    assert p.events[-1]["ignored_device_events"] == 1

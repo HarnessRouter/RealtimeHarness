@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.3/realtime_harness-0.2.3-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.4/realtime_harness-0.2.4-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -386,8 +386,10 @@ words as the provider transcribes them, on the message `.done` then names) and `
 device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
 
-**From the device**, four events are honoured: `realtime.input.mute`, `realtime.input.unmute`,
-`realtime.response.cancel` and `realtime.session.end`. Any other event is ignored and counted in the record.
+**From the device**, five events are honoured: `realtime.input.mute`, `realtime.input.unmute`,
+`realtime.response.cancel`, `realtime.session.end`, and `realtime.input.text` {text}: words the caller typed during
+the call, answered aloud as their speech is and kept as their message (`realtime.input_transcript.done` with
+`typed: true`). Any other event is ignored and counted in the record.
 
 **A dropped connection** pauses the call, and the device comes back with its resume token. A provider
 connection that drops is resumed or replaced. Both are in [When a connection drops](#when-a-connection-drops).
