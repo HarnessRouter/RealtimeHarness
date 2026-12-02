@@ -258,3 +258,22 @@ def test_a_refused_request_does_not_end_the_providers_connection(mcp_url):
         assert not any(e["type"] == "realtime.session.provider_reconnected" for e in p.events)
         assert p.said(rec["responses"][-1]) == "You asked about Paris."
     asyncio.run(go())
+
+
+def test_the_callers_words_reach_the_device_as_the_provider_streams_them_then_whole(mcp_url):
+    async def go():
+        fake = FakeRealtime(["What is the weather in Paris?"])
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.hang_up()
+        return p
+    p = asyncio.run(go())
+    deltas = [e for e in p.events if e["type"] == "realtime.input_transcript.delta"]
+    done = [e for e in p.events if e["type"] == "realtime.input_transcript.done"]
+    # OpenAI's input_audio_transcription.delta (gpt-4o-transcribe) on the device as it comes, then the whole, on one message
+    assert len(deltas) == 6 and len(done) == 1
+    assert {d["item_id"] for d in deltas} == {done[0]["item_id"]}
+    assert "".join(d["delta"] for d in deltas).strip() == done[0]["transcript"] == "What is the weather in Paris?"
+    assert p.events.index(deltas[-1]) < p.events.index(done[0])

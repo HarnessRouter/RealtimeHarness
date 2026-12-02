@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.2/realtime_harness-0.2.2-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.3/realtime_harness-0.2.3-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -378,7 +378,8 @@ same realtime model, with the same tools. A call adds these endpoints (design §
 | `POST /v1/sessions/{id}/cancel` | Hangs up. The session and its turns stay readable. |
 
 **Events**, to the backend and to the device: `realtime.session.live`, `realtime.session.paused` and `.resumed`,
-`realtime.session.provider_reconnected`, `realtime.speech_started`, `realtime.input_transcript.done`,
+`realtime.session.provider_reconnected`, `realtime.speech_started`, `realtime.input_transcript.delta` (the caller's
+words as the provider transcribes them, on the message `.done` then names) and `.done`,
 `realtime.output_transcript.delta` and `.done`, per turn `response.created`, `response.output_item.added` and
 `.done`, `response.completed` (or `response.failed` with status `cancelled` after a barge-in), and
 `realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed` or `error`. The

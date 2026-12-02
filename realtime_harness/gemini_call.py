@@ -66,7 +66,7 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
     from loguru import logger
     from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
     from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-    from pipecat.frames.frames import TranscriptionFrame
+    from pipecat.frames.frames import InterimTranscriptionFrame, TranscriptionFrame
     from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.processors.frame_processor import FrameDirection
     from pipecat.services.google.gemini_live.llm import ContextWindowCompressionParams, GeminiLiveLLMService
@@ -279,6 +279,10 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             if text.startswith(" ") and not self._user_transcription_buffer:
                 text = text.lstrip()
             self._user_transcription_buffer += text
+            # each piece as it comes, so the caller's words show while they speak; the whole is pushed once quiet
+            if text:
+                await self.push_frame(InterimTranscriptionFrame(text=text, user_id="", timestamp=time_now_iso8601()),
+                                      FrameDirection.UPSTREAM)
             self._transcription_timeout_task = self.create_task(self._rth_flush_transcript(), "rth_transcript")
 
         async def _rth_flush_transcript(self) -> None:

@@ -227,3 +227,45 @@ def test_image_tokens_reach_the_turn_and_the_call_and_are_summed_like_the_audio_
     assert rec.turns[1].usage["input_image_tokens"] == 1000 and rec.turns[1].usage["cache_read_image_tokens"] == 512
     assert rec.call_usage["input_image_tokens"] == 2000 and rec.call_usage["cache_read_image_tokens"] == 1024
     assert rec.call_usage["input_tokens"] == 2800 and rec.call_usage["cache_read_tokens"] == 1280
+
+
+# ── the caller's words while they speak (design §6.2 item 4: realtime.input_transcript.delta / .done) ──────────────
+def test_the_callers_words_stream_as_deltas_on_the_message_the_final_words_are():
+    rec, events = _record()
+    for d in (" Hello,", " build a", " hello world.py file."):
+        rec.user_saying(d)
+    rec.user_said("Hello, build a hello world.py file.")
+    deltas = [e for e in events if e["type"] == "realtime.input_transcript.delta"]
+    done = [e for e in events if e["type"] == "realtime.input_transcript.done"]
+    assert [d["delta"] for d in deltas] == ["Hello,", " build a", " hello world.py file."]   # the first piece's leading space dropped
+    assert len(done) == 1 and {d["item_id"] for d in deltas} == {done[0]["item_id"]}
+    assert done[0]["transcript"] == "Hello, build a hello world.py file."
+    # the deltas come before the final words, and the recorded message is the one the deltas named
+    assert events.index(deltas[-1]) < events.index(done[0])
+    assert rec.pending_input[0]["id"] == done[0]["item_id"]
+    # the next utterance is a new message
+    rec.user_saying("And run it.")
+    rec.user_said("And run it.")
+    nxt = [e for e in events if e["type"] == "realtime.input_transcript.done"][1]
+    assert nxt["item_id"] != done[0]["item_id"]
+    assert [e["item_id"] for e in events if e["type"] == "realtime.input_transcript.delta"][-1] == nxt["item_id"]
+
+
+def test_two_utterances_the_provider_names_apart_keep_their_own_messages():
+    rec, events = _record()
+    rec.user_saying("First", "item_a")
+    rec.user_saying("Second", "item_b")          # OpenAI: the next utterance's pieces before the first's final words
+    rec.user_said("First thing.", "item_a")
+    rec.user_said("Second thing.", "item_b")
+    d = {e["delta"]: e["item_id"] for e in events if e["type"] == "realtime.input_transcript.delta"}
+    f = {e["transcript"]: e["item_id"] for e in events if e["type"] == "realtime.input_transcript.done"}
+    assert d["First"] == f["First thing."] and d["Second"] == f["Second thing."] and f["First thing."] != f["Second thing."]
+
+
+def test_a_final_transcript_with_no_pieces_before_it_is_as_before_and_empty_pieces_say_nothing():
+    rec, events = _record()
+    rec.user_saying("")
+    rec.user_saying("   ")
+    rec.user_said("Just this.")
+    assert [e["type"] for e in events] == ["realtime.input_transcript.done"]
+    assert rec.pending_input[0]["content"][0]["text"] == "Just this."
