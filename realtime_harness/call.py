@@ -97,6 +97,9 @@ class CallRecord:
         self.turns: list[Turn] = []
         self.current: Turn | None = None
         self.pending_input: list[dict] = []
+        # what the caller is saying now, as the provider transcribes it, before it is final: per utterance (the
+        # provider's own item id when it names one), its message id and the words so far
+        self._saying: dict[str, dict] = {}
         # every usage the provider reported on this call, whether or not a turn was open to take it: a caller
         # who cuts off every answer before its first word still had their speech transcribed and the model's
         # tokens spent, and a server that bills the call reads this total, not only the turns'
@@ -124,8 +127,25 @@ class CallRecord:
             self.event({"type": "response.created", "response": self.response_dict(t)})
         return self.current
 
-    def user_said(self, text: str) -> None:
-        item = {"id": _id("msg"), "type": "message", "role": "user", "status": "completed",
+    def user_saying(self, delta: str, source: str | None = None) -> None:
+        """The caller's words as the provider transcribes them, before the transcript is final: each piece is a
+        realtime.input_transcript.delta on the message the final words will be (user_said, same item_id), so a
+        client can show the caller's words while they speak, as it shows the model's."""
+        if not delta:
+            return
+        key = source or ""
+        live = self._saying.get(key)
+        if live is None:
+            delta = delta.lstrip()
+            if not delta:
+                return
+            live = self._saying[key] = {"id": _id("msg"), "text": ""}
+        live["text"] += delta
+        self.event({"type": "realtime.input_transcript.delta", "item_id": live["id"], "delta": delta})
+
+    def user_said(self, text: str, source: str | None = None) -> None:
+        live = self._saying.pop(source or "", None)
+        item = {"id": live["id"] if live else _id("msg"), "type": "message", "role": "user", "status": "completed",
                 "content": [{"type": "input_text", "text": text}]}
         # the provider transcribes the caller's speech after the model has started answering it, often:
         # the turn that answered it takes it as its input. Words after a barge-in are the interruption, and
@@ -479,10 +499,17 @@ async def provider_service(credentials: Credentials, model: str, harness, functi
     return _openai_service(first, connections, harness, functions, instructions, earlier or [])
 
 
+def _transcript_source(frame) -> str | None:
+    """The provider's own id for the utterance a transcript frame is part of (OpenAI's item_id on the event the frame
+    carries), so the pieces and the final words of one utterance meet; None where the provider names none."""
+    src = getattr(getattr(frame, "result", None), "item_id", None)
+    return src if isinstance(src, str) and src else None
+
+
 def _recorder_class():
     from pipecat.frames.frames import (FunctionCallCancelFrame, FunctionCallInProgressFrame, FunctionCallResultFrame,
-                                       InterruptionFrame, LLMFullResponseEndFrame, MetricsFrame, TranscriptionFrame,
-                                       TTSTextFrame)
+                                       InterimTranscriptionFrame, InterruptionFrame, LLMFullResponseEndFrame,
+                                       MetricsFrame, TranscriptionFrame, TTSTextFrame)
     from pipecat.metrics.metrics import LLMUsageMetricsData
     from pipecat.observers.base_observer import BaseObserver
 
@@ -503,9 +530,14 @@ def _recorder_class():
             self._seen.add(key)
             if len(self._seen) > 200000:
                 self._seen.clear()
-            if isinstance(f, TranscriptionFrame):
+            if isinstance(f, InterimTranscriptionFrame):
+                # the caller's words before they are final (OpenAI's input_audio_transcription.delta, Gemini Live's
+                # input_transcription pieces): shown live, recorded only once final
+                if f.text:
+                    self.record.user_saying(f.text, _transcript_source(f))
+            elif isinstance(f, TranscriptionFrame):
                 if f.text and f.text.strip():
-                    self.record.user_said(f.text.strip())
+                    self.record.user_said(f.text.strip(), _transcript_source(f))
             elif isinstance(f, TTSTextFrame):
                 if f.text:
                     self.record.model_said(f.text)

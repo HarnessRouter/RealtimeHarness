@@ -122,6 +122,11 @@ class FakeRealtime:
                 item = {"id": iid, "type": "message", "role": "user", "content": [{"type": "input_audio", "transcript": words}]}
                 s["items"].append(item)
                 await send({"type": "conversation.item.added", "item": item})
+                # gpt-4o-transcribe streams the transcript of the committed audio before it completes
+                pieces = [w + " " for w in words.split(" ")] if words else []
+                for piece in pieces:
+                    await send({"type": "conversation.item.input_audio_transcription.delta", "item_id": iid,
+                                "content_index": 0, "delta": piece})
                 await send({"type": "conversation.item.input_audio_transcription.completed", "item_id": iid,
                             "content_index": 0, "transcript": words})
                 await self._respond(s, send)            # server turn detection answers on its own

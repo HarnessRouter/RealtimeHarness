@@ -328,3 +328,23 @@ def test_a_late_transcript_is_the_input_of_the_turn_a_barge_in_cut_off(mcp_url):
     assert first["status"] == "cancelled"
     assert [i["content"][0]["text"] for i in first["input"]] == ["Hello there. Where is order 4417?"]
     assert first["output"][0]["type"] == "function_call" and first["output"][0]["name"] == "order_status"
+
+
+def test_the_callers_words_reach_the_device_as_they_are_transcribed_then_whole(mcp_url):
+    async def go():
+        fake = FakeGemini(["What is the weather in Paris?"])
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.hang_up()
+        return p
+    p = asyncio.run(go())
+    deltas = [e for e in p.events if e["type"] == "realtime.input_transcript.delta"]
+    done = [e for e in p.events if e["type"] == "realtime.input_transcript.done"]
+    # Gemini Live transcribes the caller in pieces: each piece is on the device as it comes, and the whole once quiet,
+    # on the same message, so the device can show the caller's words while they speak
+    assert len(deltas) >= 2 and len(done) == 1
+    assert {d["item_id"] for d in deltas} == {done[0]["item_id"]}
+    assert "".join(d["delta"] for d in deltas).strip() == done[0]["transcript"] == "Hello there. What is the weather in Paris?"
+    assert p.events.index(deltas[0]) < p.events.index(done[0])
