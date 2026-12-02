@@ -35,6 +35,34 @@ def test_usage_is_the_turns_tokens_in_the_harness_names_with_thinking_and_tool_p
     assert gemini.usage_of(None) is None and gemini.usage_of({}) is None              # never a made-up zero
     two = gemini.add_usage(gemini.usage_of(um), gemini.usage_of({"promptTokenCount": 10, "responseTokenCount": 2}))
     assert two["input_tokens"] == 1358 and two["output_tokens"] == 236 and two["input_audio_tokens"] == 444
+    assert not set(two) & {"input_image_tokens", "cache_read_image_tokens"}             # no image reported, no key
+
+
+def test_usage_counts_image_and_video_input_as_image_tokens_with_the_cached_ones_apart():
+    # a camera's frames (VIDEO) and a still (IMAGE) in the prompt, an image in a tool result, part of it cached
+    um = {"promptTokenCount": 2000, "responseTokenCount": 50, "toolUsePromptTokenCount": 300,
+          "cachedContentTokenCount": 800,
+          "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 400}, {"modality": "AUDIO", "tokenCount": 300},
+                                  {"modality": "IMAGE", "tokenCount": 258}, {"modality": "VIDEO", "tokenCount": 1042}],
+          "toolUsePromptTokensDetails": [{"modality": "TEXT", "tokenCount": 42}, {"modality": "IMAGE", "tokenCount": 258}],
+          "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 300}, {"modality": "IMAGE", "tokenCount": 258},
+                                 {"modality": "VIDEO", "tokenCount": 242}],
+          "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 50}]}
+    u = gemini.usage_of(um)
+    assert u["input_tokens"] == 2300 and u["cache_read_tokens"] == 800
+    assert u["input_image_tokens"] == 258 + 1042 + 258              # IMAGE and VIDEO, the prompt's and the tool's
+    assert u["cache_read_image_tokens"] == 258 + 242
+    assert u["cache_read_image_tokens"] <= u["cache_read_tokens"] and u["input_image_tokens"] <= u["input_tokens"]
+    assert gemini.image_usage(um) == {"input_image_tokens": 1558, "cache_read_image_tokens": 500}
+    # only images, none cached: one key; nothing but text: none
+    assert gemini.image_usage({"promptTokensDetails": [{"modality": "IMAGE", "tokenCount": 258}]}) == {"input_image_tokens": 258}
+    assert gemini.image_usage({"promptTokensDetails": [{"modality": "TEXT", "tokenCount": 9}]}) == {}
+    assert gemini.image_usage(None) == {}
+    # summed over a turn's generations like the audio counts
+    two = gemini.add_usage(gemini.add_usage(None, u), gemini.usage_of(
+        {"promptTokenCount": 300, "responseTokenCount": 5,
+         "promptTokensDetails": [{"modality": "VIDEO", "tokenCount": 100}, {"modality": "TEXT", "tokenCount": 200}]}))
+    assert two["input_image_tokens"] == 1658 and two["cache_read_image_tokens"] == 500 and two["input_tokens"] == 2600
 
 
 def test_a_tool_is_declared_blocking_where_the_model_takes_it_and_in_the_schema_gemini_accepts():

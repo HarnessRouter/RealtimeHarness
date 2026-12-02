@@ -3,7 +3,7 @@ what the model said, every tool call and its result; the stream is gapless; a ba
 import asyncio
 import json
 
-from realtime_harness.call import TURN_END_GRACE_S, CallRecord
+from realtime_harness.call import TURN_END_GRACE_S, CallRecord, openai_image_usage, with_images
 from realtime_harness.device import DeviceSerializer
 
 
@@ -181,3 +181,49 @@ def test_each_provider_response_is_its_own_message():
         texts = [i["content"][0]["text"] for i in rec.turns[0].output if i["type"] == "message"]
         assert texts == ["Checking both.", "Paris is clear.", "Your order has shipped."]
     asyncio.run(go())
+
+
+# A response.done's usage on the OpenAI realtime wire with an image in the input, part of it cached (GA shape).
+IMAGE_USAGE = {"total_tokens": 1330, "input_tokens": 1300, "output_tokens": 30,
+               "input_token_details": {"text_tokens": 200, "audio_tokens": 100, "image_tokens": 1000, "cached_tokens": 640,
+                                       "cached_tokens_details": {"text_tokens": 128, "audio_tokens": 0, "image_tokens": 512}},
+               "output_token_details": {"text_tokens": 10, "audio_tokens": 20}}
+
+
+def test_the_openai_usage_names_its_image_tokens_and_the_cached_ones():
+    assert openai_image_usage(IMAGE_USAGE) == {"input_image_tokens": 1000, "cache_read_image_tokens": 512}
+    # an image none of which was cached: one key; no image, or no details at all: no key, never a made-up zero
+    assert openai_image_usage({"input_token_details": {"image_tokens": 85, "cached_tokens": 0}}) == {"input_image_tokens": 85}
+    assert openai_image_usage({"input_token_details": {"text_tokens": 80, "audio_tokens": 20, "cached_tokens": 0}}) == {}
+    assert openai_image_usage({"input_tokens": 100}) == {} and openai_image_usage(None) == {}
+
+
+def test_image_tokens_reach_the_turn_and_the_call_and_are_summed_like_the_audio_ones():
+    from pipecat.metrics.metrics import LLMTokenUsage
+    rec, _ = _record()
+
+    def pipecat_usage(u: dict):
+        """What Pipecat 1.14.0's realtime service makes of a response.done usage: no image counts."""
+        d = u["input_token_details"]
+        return LLMTokenUsage(prompt_tokens=u["input_tokens"], completion_tokens=u["output_tokens"],
+                             total_tokens=u["total_tokens"], cache_read_input_tokens=d["cached_tokens"],
+                             input_audio_tokens=d["audio_tokens"], output_audio_tokens=u["output_token_details"]["audio_tokens"])
+    rec.open_turn()
+    rec.usage(with_images(pipecat_usage(IMAGE_USAGE), openai_image_usage(IMAGE_USAGE)))
+    first = rec.turns[0].usage
+    assert first["input_image_tokens"] == 1000 and first["cache_read_image_tokens"] == 512
+    assert first["input_tokens"] == 1300 and first["cache_read_tokens"] == 640 and first["input_audio_tokens"] == 100
+    # a response with no image: no key on its own, and the sum keeps the earlier ones
+    plain = {"total_tokens": 130, "input_tokens": 100, "output_tokens": 30, "output_token_details": {"audio_tokens": 20},
+             "input_token_details": {"text_tokens": 80, "audio_tokens": 20, "cached_tokens": 0}}
+    assert with_images(pipecat_usage(plain), openai_image_usage(plain)).__class__ is LLMTokenUsage
+    rec.usage(with_images(pipecat_usage(plain), openai_image_usage(plain)))
+    assert rec.turns[0].usage["input_image_tokens"] == 1000 and rec.turns[0].usage["input_tokens"] == 1400
+    rec.end_turn()
+    rec.open_turn()
+    rec.usage(with_images(pipecat_usage(plain), openai_image_usage(plain)))
+    assert not set(rec.turns[1].usage) & {"input_image_tokens", "cache_read_image_tokens"}
+    rec.usage(with_images(pipecat_usage(IMAGE_USAGE), openai_image_usage(IMAGE_USAGE)))
+    assert rec.turns[1].usage["input_image_tokens"] == 1000 and rec.turns[1].usage["cache_read_image_tokens"] == 512
+    assert rec.call_usage["input_image_tokens"] == 2000 and rec.call_usage["cache_read_image_tokens"] == 1024
+    assert rec.call_usage["input_tokens"] == 2800 and rec.call_usage["cache_read_tokens"] == 1280

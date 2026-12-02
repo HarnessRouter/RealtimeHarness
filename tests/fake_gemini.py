@@ -16,6 +16,7 @@ resumption handles, and a connection opened with one continues that session. `go
 that many answers and closes the connection a second later. `setup_delay` holds setupComplete that long.
 `late_transcript` sends what the caller said only after the response to it has begun (the Live API's transcript
 can lag the model), and `barge_in` sends `interrupted` when the caller speaks while a response is under way.
+`usage_extra` is merged into every usageMetadata (a modality list given there replaces the default one).
 """
 from __future__ import annotations
 
@@ -63,8 +64,9 @@ def _text(turn: dict) -> str:
 class FakeGemini:
     def __init__(self, utterances: list[str] | None = None, drop_after: int | None = None, resumable: bool = True,
                  go_away_after: int | None = None, setup_delay: float = 0.0, late_transcript: bool = False,
-                 barge_in: bool = False):
+                 barge_in: bool = False, usage_extra: dict | None = None):
         self.setup_delay, self.late_transcript, self.barge_in = setup_delay, late_transcript, barge_in
+        self.usage_extra = dict(usage_extra or {})
         self.interruptions = 0
         self.utterances = list(utterances or [])
         self.drop_after = drop_after
@@ -143,7 +145,8 @@ class FakeGemini:
     def _usage(self, out_audio: int) -> dict:
         return {"promptTokenCount": 546, "responseTokenCount": out_audio, "totalTokenCount": 546 + out_audio,
                 "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 304}, {"modality": "AUDIO", "tokenCount": 222}],
-                "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": out_audio}], "thoughtsTokenCount": 37}
+                "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": out_audio}], "thoughtsTokenCount": 37,
+                **self.usage_extra}
 
     async def _hear(self, conn: dict, send, pcm: bytes, mime: str) -> None:
         rate = int((re.search(r"rate=(\d+)", mime) or [0, 16000])[1])

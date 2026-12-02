@@ -108,6 +108,41 @@ def test_a_gemini_call_records_the_question_the_tool_and_the_answer_and_the_devi
     assert added == ["function_call", "function_call_output", "message"]
 
 
+def test_a_gemini_calls_usage_carries_its_image_and_video_tokens(mcp_url):
+    # Pipecat's Gemini usage keeps only the AUDIO entries of the modality lists; the harness reads IMAGE and VIDEO
+    # (one rate at Google) from the same usageMetadata. The prompt's 546 tokens: text, audio, an image, frames.
+    extra = {"promptTokensDetails": [{"modality": "TEXT", "tokenCount": 200}, {"modality": "AUDIO", "tokenCount": 222},
+                                     {"modality": "IMAGE", "tokenCount": 66}, {"modality": "VIDEO", "tokenCount": 58}],
+             "cachedContentTokenCount": 100,
+             "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 40}, {"modality": "IMAGE", "tokenCount": 40},
+                                    {"modality": "VIDEO", "tokenCount": 20}]}
+
+    async def go():
+        fake = FakeGemini(["What is the weather in Paris?"], usage_extra=extra)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            return await p.hang_up()
+    rec = asyncio.run(go())
+    u = rec["responses"][0]["usage"]
+    assert u["input_tokens"] == 546 and u["input_audio_tokens"] == 222 and u["cache_read_tokens"] == 100
+    assert u["input_image_tokens"] == 66 + 58 and u["cache_read_image_tokens"] == 40 + 20
+    assert rec["usage"]["input_image_tokens"] == 124 and rec["usage"]["cache_read_image_tokens"] == 60
+
+
+def test_a_gemini_call_with_no_image_reports_no_image_tokens(mcp_url):
+    async def go():
+        async with serving(mcp_url, FakeGemini(["Hi there."])) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            return await p.hang_up()
+    rec = asyncio.run(go())
+    for u in (rec["responses"][0]["usage"], rec["usage"]):
+        assert u["input_tokens"] == 546 and not set(u) & {"input_image_tokens", "cache_read_image_tokens"}
+
+
 def test_a_gemini_voice_named_by_the_harness_is_the_calls_voice(mcp_url):
     async def go():
         fake = FakeGemini(["Hello?"])

@@ -50,6 +50,16 @@ def test_a_turn_the_provider_fails_still_names_the_model():
     assert result.model == "gpt-realtime-2.1-2026-10-01"
 
 
+def test_a_typed_turns_usage_carries_the_image_tokens_the_provider_reported():
+    details = {"text_tokens": 40, "image_tokens": 60, "cached_tokens": 40,
+               "cached_tokens_details": {"text_tokens": 8, "image_tokens": 32}}
+    u = asyncio.run(_turn(FakeRealtime([], input_details=details))).usage
+    assert u["input_tokens"] == 100 and u["cache_read_tokens"] == 40
+    assert u["input_image_tokens"] == 60 and u["cache_read_image_tokens"] == 32
+    plain = asyncio.run(_turn(FakeRealtime([]))).usage                      # no image reported: no key
+    assert plain["input_tokens"] == 100 and not set(plain) & {"input_image_tokens", "cache_read_image_tokens"}
+
+
 # ── the step budget ─────────────────────────────────────────────────────────────────────────────
 CHAIN = "What is the weather in Paris, Lisbon and Tokyo?"          # three rounds: the provider asks one city a response
 

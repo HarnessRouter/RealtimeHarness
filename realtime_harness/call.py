@@ -29,6 +29,7 @@ streams.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import secrets
 import time
@@ -57,6 +58,10 @@ MAX_PROVIDER_RESUMES = 8
 # Design §5.2: the provider waits on a tool in silence, so the caller hears why before the wait starts.
 SAY_BEFORE_A_TOOL = "Before you use a tool, tell the caller in a few words what you are about to check."
 DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end"}
+# The image tokens in a usage, beside the audio ones: `input_image_tokens` (inside `input_tokens`, cached ones
+# included) and `cache_read_image_tokens` (inside `cache_read_tokens` and `input_image_tokens`). Each is there
+# only when the provider reported it.
+IMAGE_USAGE_KEYS = ("input_image_tokens", "cache_read_image_tokens")
 
 
 def _id(prefix: str) -> str:
@@ -196,7 +201,7 @@ class CallRecord:
         total["output_tokens"] += int(getattr(u, "completion_tokens", 0) or 0)
         total["total_tokens"] += int(getattr(u, "total_tokens", 0) or 0)
         total["cache_read_tokens"] += int(getattr(u, "cache_read_input_tokens", 0) or 0)
-        for k in ("input_audio_tokens", "output_audio_tokens"):
+        for k in ("input_audio_tokens", "output_audio_tokens") + IMAGE_USAGE_KEYS:
             v = getattr(u, k, None)
             if v:
                 total[k] = total.get(k, 0) + int(v)
@@ -259,6 +264,80 @@ class CallRecord:
         self.event({"type": terminal, "response": self.response_dict(t)})
 
 
+def _count(v) -> int:
+    try:
+        return max(int(v or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def openai_image_usage(usage) -> dict:
+    """The image tokens of one `response.done` usage on the OpenAI realtime wire, in the harness's names:
+    `input_token_details.image_tokens` is `input_image_tokens` (cached ones included) and
+    `input_token_details.cached_tokens_details.image_tokens` is `cache_read_image_tokens`. A count the provider
+    did not report is no key: never a made-up zero."""
+    d = usage.get("input_token_details") if isinstance(usage, dict) else None
+    if not isinstance(d, dict):
+        return {}
+    cached = d.get("cached_tokens_details")
+    u = {}
+    image_in = _count(d.get("image_tokens"))
+    image_cached = _count(cached.get("image_tokens")) if isinstance(cached, dict) else 0
+    if image_in:
+        u["input_image_tokens"] = image_in
+    if image_cached:
+        u["cache_read_image_tokens"] = image_cached
+    return u
+
+
+@functools.cache
+def _image_token_usage():
+    from pipecat.metrics.metrics import LLMTokenUsage
+
+    class ImageTokenUsage(LLMTokenUsage):
+        """Pipecat's usage with the image counts it has no field for (`CallRecord._add` reads them)."""
+        input_image_tokens: int | None = None
+        cache_read_image_tokens: int | None = None
+    return ImageTokenUsage
+
+
+def with_images(tokens, images: dict | None):
+    """A response's usage as Pipecat reported it, with the image tokens the provider reported for it. Pipecat
+    1.14.0's `LLMTokenUsage` has no image fields, so its realtime services leave them out; the harness reads them
+    from the provider's own usage (`_seeded`, gemini_call.py) and carries them on to the record here."""
+    if not images:
+        return tokens
+    return _image_token_usage()(**tokens.model_dump(), **images)
+
+
+class _ResponseUsageTap:
+    """The provider's connection as Pipecat reads it, with each `response.done`'s usage, as the provider sent it,
+    handed to `note` before Pipecat parses the event. Pipecat's parse drops `cached_tokens_details.image_tokens`
+    (its model of that object has no such field), and its usage metrics drop `image_tokens`."""
+
+    def __init__(self, ws, note: Callable[[dict | None], None]):
+        self._ws, self._note, self._it = ws, note, None
+
+    def __getattr__(self, name):
+        return getattr(self._ws, name)
+
+    def __aiter__(self):
+        self._it = self._ws.__aiter__()
+        return self
+
+    async def __anext__(self):
+        message = await self._it.__anext__()
+        if isinstance(message, str) and "response.done" in message:
+            try:
+                evt = json.loads(message)
+            except ValueError:
+                evt = None
+            if isinstance(evt, dict) and evt.get("type") == "response.done":
+                response = evt.get("response")
+                self._note(response.get("usage") if isinstance(response, dict) else None)
+        return message
+
+
 def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Connection]]"):
     """The provider's realtime service as this harness runs it:
 
@@ -269,12 +348,15 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
       harness's credentials (a server's mint gives one per connection).
     - A provider connection that ends without the harness ending it calls `_rth_dropped`.
     - A request the provider refuses (an `error` event) does not end the connection. Pipecat stops reading at
-      any error, so one refused request (a barge-in's truncate, measured on Azure) left the call deaf."""
+      any error, so one refused request (a barge-in's truncate, measured on Azure) left the call deaf.
+    - A response's usage carries its image tokens, read from the provider's own `response.done`
+      (`_ResponseUsageTap`): Pipecat drops them."""
     from pipecat.services.openai.realtime import events as ev
 
     class Seeded(cls):
         _rth_seed = list(earlier)
         _rth_dropped = None
+        _rth_images = None          # the image tokens of the `response.done` being handled, as the provider sent them
 
         async def _auth_headers(self) -> dict[str, str]:
             return dict((await connections()).headers)
@@ -309,7 +391,17 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             await self.push_error(error_msg=f"The provider refused a request ({getattr(err, 'code', None) or getattr(err, 'type', None)}).")
             return True
 
+        def _rth_note_usage(self, usage: dict | None) -> None:
+            self._rth_images = openai_image_usage(usage)
+
+        async def start_llm_usage_metrics(self, tokens):
+            # called once per `response.done`, from Pipecat's handler of the event the tap has just noted
+            images, self._rth_images = self._rth_images, None
+            await super().start_llm_usage_metrics(with_images(tokens, images))
+
         async def _receive_task_handler(self):
+            if self._websocket is not None and not isinstance(self._websocket, _ResponseUsageTap):
+                self._websocket = _ResponseUsageTap(self._websocket, self._rth_note_usage)
             try:
                 await super()._receive_task_handler()
             except Exception:  # noqa: BLE001  # the provider's connection failed: the same as it closing

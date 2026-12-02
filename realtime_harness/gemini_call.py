@@ -73,10 +73,13 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
     from pipecat.services.google.utils import update_google_client_http_options
     from pipecat.utils.time import time_now_iso8601
 
+    from .call import with_images
+
     async_calls = gemini.thinks_in_background(model)
 
     class GeminiCall(GeminiLiveLLMService):
         _rth_dropped = None
+        _rth_images = None          # the image tokens of the usageMetadata being handled (Pipecat drops them)
 
         def __init__(self, context, **kw):
             self._rth_conn = None                    # the connection's credential: kept to resume, renewed to replace
@@ -173,6 +176,17 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
                 self._transcription_timeout_task = None
             await self._rth_push_transcript()
             return await super().broadcast_interruption(*a, **kw)
+
+        async def _handle_msg_usage_metadata(self, message):
+            # Pipecat's usage takes the AUDIO entries of the modality lists and no others; the image tokens are
+            # read here from the same usageMetadata, in the wire's names, the way a typed turn reads them
+            um = message.usage_metadata
+            self._rth_images = gemini.image_usage(um.model_dump(by_alias=True, mode="json", exclude_none=True)) if um else None
+            await super()._handle_msg_usage_metadata(message)
+
+        async def start_llm_usage_metrics(self, tokens):
+            images, self._rth_images = self._rth_images, None
+            await super().start_llm_usage_metrics(with_images(tokens, images))
 
         async def _handle_server_message(self, message):
             await super()._handle_server_message(message)
