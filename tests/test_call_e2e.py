@@ -145,6 +145,31 @@ def test_a_call_records_the_question_the_tool_and_the_answer_and_the_device_cann
     asyncio.run(go())
 
 
+def test_a_calls_usage_carries_the_image_tokens_the_provider_reported(mcp_url):
+    # Pipecat's usage has no image counts, so the harness reads them from the provider's own response.done:
+    # image_tokens is inside input_tokens, and the cached ones inside cached_tokens too
+    details = {"text_tokens": 20, "audio_tokens": 20, "image_tokens": 60, "cached_tokens": 40,
+               "cached_tokens_details": {"text_tokens": 8, "audio_tokens": 0, "image_tokens": 32}}
+
+    async def go():
+        fake = FakeRealtime(["What is the weather in Paris?", "Thank you."], input_details=details)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.say()
+            await p.answers(2)
+            return await p.hang_up()
+    rec = asyncio.run(go())
+    first, second = rec["responses"][0]["usage"], rec["responses"][1]["usage"]
+    assert first["input_image_tokens"] == 60 and first["cache_read_image_tokens"] == 32
+    assert first["cache_read_tokens"] == 40 and first["input_audio_tokens"] == 20
+    assert second["input_image_tokens"] == 60 and second["cache_read_image_tokens"] == 32
+    # the call's usage also holds the tool call's response, whose usage names no image: three responses, two images
+    assert rec["usage"]["input_tokens"] == 300 and rec["usage"]["cache_read_tokens"] == 80
+    assert rec["usage"]["input_image_tokens"] == 120 and rec["usage"]["cache_read_image_tokens"] == 64
+
+
 def test_a_device_that_drops_comes_back_to_the_same_provider_conversation(mcp_url):
     async def go():
         fake = FakeRealtime(["What is the weather in Lisbon?", "Which city did I just ask about?"])

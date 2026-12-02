@@ -158,6 +158,28 @@ def _n(v) -> int:
         return 0
 
 
+def _image(details) -> int:
+    return _modality(details, "IMAGE") + _modality(details, "VIDEO")
+
+
+def image_usage(um) -> dict:
+    """The image tokens of one `usageMetadata`, in the harness's names: `input_image_tokens` (inside
+    `input_tokens`, cached ones included) and `cache_read_image_tokens` (inside `cache_read_tokens` and
+    `input_image_tokens`). A video's frames are images to Google, billed at the one rate, so IMAGE and VIDEO are
+    counted together, in the prompt and in a tool result fed back to it as audio is. A count the provider did
+    not report is no key: never a made-up zero."""
+    if not isinstance(um, dict):
+        return {}
+    u = {}
+    image_in = _image(um.get("promptTokensDetails")) + _image(um.get("toolUsePromptTokensDetails"))
+    image_cached = _image(um.get("cacheTokensDetails"))
+    if image_in:
+        u["input_image_tokens"] = image_in
+    if image_cached:
+        u["cache_read_image_tokens"] = image_cached
+    return u
+
+
 def usage_of(um) -> dict | None:
     """One turn's `usageMetadata` in the harness's names (the same ones the OpenAI path records). None when the
     provider reported none: a zero would read as a free turn.
@@ -165,7 +187,7 @@ def usage_of(um) -> dict | None:
     Gemini counts a tool result fed back to the model apart from the prompt (`toolUsePromptTokenCount`), and the
     thinking apart from the response (`thoughtsTokenCount`), and both are input and output it charges for; its
     `totalTokenCount` leaves the thinking out (measured), so the total here is the sum. Audio is the AUDIO entry
-    of each modality list."""
+    of each modality list, and images are `image_usage`."""
     if not isinstance(um, dict) or not um:
         return None
     inp = _n(um.get("promptTokenCount")) + _n(um.get("toolUsePromptTokenCount"))
@@ -178,6 +200,7 @@ def usage_of(um) -> dict | None:
         u["input_audio_tokens"] = audio_in
     if audio_out:
         u["output_audio_tokens"] = audio_out
+    u.update(image_usage(um))
     if _n(um.get("thoughtsTokenCount")):
         u["reasoning_tokens"] = _n(um.get("thoughtsTokenCount"))
     return u

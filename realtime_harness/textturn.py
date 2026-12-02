@@ -17,6 +17,7 @@ from typing import Awaitable, Callable
 
 import websockets
 
+from .call import openai_image_usage
 from .credentials import Connection
 from .tools import ToolExecutor
 
@@ -47,8 +48,9 @@ class Listener:
 
 
 def _add_usage(total: dict | None, u: dict | None) -> dict | None:
-    """The provider's usage, summed over the turn's model responses, in UHP's names. None when the provider
-    reported none: a fabricated zero would read as a free turn."""
+    """The provider's usage, summed over the turn's model responses, in UHP's names, with its image tokens as a
+    call records them (`openai_image_usage`). None when the provider reported none: a fabricated zero would read
+    as a free turn."""
     if not isinstance(u, dict):
         return total
     total = dict(total or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0})
@@ -56,6 +58,8 @@ def _add_usage(total: dict | None, u: dict | None) -> dict | None:
     total["output_tokens"] += int(u.get("output_tokens") or 0)
     total["total_tokens"] += int(u.get("total_tokens") or 0)
     total["cache_read_tokens"] += int(((u.get("input_token_details") or {}).get("cached_tokens")) or 0)
+    for k, v in openai_image_usage(u).items():
+        total[k] = total.get(k, 0) + v
     return total
 
 

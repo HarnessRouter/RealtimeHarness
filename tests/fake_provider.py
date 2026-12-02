@@ -9,6 +9,7 @@ order. It answers from what its conversation holds, so a test can tell whether t
 
 `drop_after` closes a connection, without a close frame, after that many answers on it: a provider that goes.
 `refuse_after` sends an `error` event (a refused request) after that many answers, and carries on.
+`input_details` is the `input_token_details` of each spoken answer's usage, in place of the default.
 """
 from __future__ import annotations
 
@@ -37,8 +38,9 @@ def _tone(seconds: float) -> bytes:
 
 class FakeRealtime:
     def __init__(self, utterances: list[str], drop_after: int | None = None, refuse_after: int | None = None,
-                 model: str = ""):
+                 model: str = "", input_details: dict | None = None):
         self.utterances = list(utterances)
+        self.input_details = input_details
         self.model = model                      # what session.created names as the model, when it names one
         self.drop_after = drop_after
         self.refuse_after = refuse_after
@@ -170,7 +172,7 @@ class FakeRealtime:
         await send({"type": "response.output_item.done", "response_id": rid, "output_index": 0, "item": done})
         await send({"type": "response.done", "response": {"id": rid, "status": "completed", "output": [done], "usage": {
             "total_tokens": 130, "input_tokens": 100, "output_tokens": 30,
-            "input_token_details": {"text_tokens": 80, "audio_tokens": 20, "cached_tokens": 0},
+            "input_token_details": self.input_details or {"text_tokens": 80, "audio_tokens": 20, "cached_tokens": 0},
             "output_token_details": {"text_tokens": 10, "audio_tokens": 20}}}})
         s["answers"] += 1
 

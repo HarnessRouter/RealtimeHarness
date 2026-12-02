@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-285AFF?style=flat&amp;labelColor=444c56" alt="License: Apache 2.0"></a>
   <a href="https://github.com/HarnessRouter/RealtimeHarness/releases/latest"><img src="https://img.shields.io/github/v/release/HarnessRouter/RealtimeHarness?style=flat&amp;label=Release&amp;labelColor=444c56&amp;color=285aff" alt="Latest release"></a>
   <a href="https://github.com/HarnessRouter/RealtimeHarness/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/HarnessRouter/RealtimeHarness/test.yml?branch=main&amp;style=flat&amp;label=CI&amp;labelColor=444c56" alt="CI status"></a>
-  <a href="docs/reports/uhp-conformance-core-2026-10-27.json"><img src="https://img.shields.io/badge/UHP-Core%2040%2F40-16824B?style=flat&amp;labelColor=444c56" alt="UHP conformance: Core, 40 of 40"></a>
+  <a href="docs/reports/uhp-conformance-full-in-harnessrouter-2026-12-02.json"><img src="https://img.shields.io/badge/UHP-Full%20111%2F111%20in%20HarnessRouter-16824B?style=flat&amp;labelColor=444c56" alt="UHP conformance: Full, 111 of 111, as HarnessRouter's Realtime base"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-285AFF?style=flat&amp;labelColor=444c56" alt="Python 3.11 or newer"></a>
 </p>
 
@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.1/realtime_harness-0.2.1-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.2/realtime_harness-0.2.2-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -264,6 +264,7 @@ and writes the report.
 | Gemini Live `gemini-3.8-live`, an ephemeral token per connection, WebSocket and WebRTC | the 0.2.0 branch | 2026-11-30 | **11/11** ([report](docs/reports/realtime-checks-gemini-3.8-live-token-2026-11-30.json)) |
 | Gemini Live `gemini-3.8-live`, a Gemini API key, WebSocket and WebRTC | 0.2.1 | 2026-11-30 | **11/11** ([report](docs/reports/realtime-checks-gemini-3.8-live-0.2.1-2026-11-30.json)) |
 | UHP `2026-10-04` conformance suite, class `core`, on text turns (Azure OpenAI `gpt-realtime-2.1`) | 0.1.0.dev0 | 2026-10-27 | **40/40** ([report](docs/reports/uhp-conformance-core-2026-10-27.json)) |
+| UHP `2026-10-19` conformance suite (`2026.10.19.post12`), class `full`, strict, as HarnessRouter Community Edition's Realtime base (Azure OpenAI `gpt-realtime-2.1`): the harness behind HarnessRouter, which serves the full class's files, branching and input requests around it | 0.2.1 | 2026-12-02 | **111/111** ([report](docs/reports/uhp-conformance-full-in-harnessrouter-2026-12-02.json)) |
 
 Azure OpenAI has not been measured again since 0.1.0.dev0.
 

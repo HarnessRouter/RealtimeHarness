@@ -282,6 +282,10 @@ What this means for the harness:
 - **Usage must be switched on.** Pipecat emits usage only with `enable_usage_metrics=True`
   (`pipeline/worker.py`), and four services report totals without the audio split. That is one
   more reason the server's upstream is the authoritative meter (§8).
+- **Pipecat's usage has no image counts** (1.14.0: `LLMTokenUsage` has no image field, and its OpenAI
+  realtime parse drops `cached_tokens_details.image_tokens`). The harness reads them from the provider's
+  own usage, the raw `response.done` on the OpenAI wire and `usageMetadata` on Gemini Live, and adds them
+  to the usage Pipecat reports for the same response.
 - **Pipecat never connects a device to a provider.** No service creates a client secret or an auth
   token, and every provider connection opens from the Pipecat process. That is the relay topology
   (§1.4), which the first release ships. Direct mode would be ours to build.
@@ -449,7 +453,7 @@ few event types. It reuses everything else:
 | Session (`hsess…`) | The call. Created by `POST /v1/realtime/sessions`, and listed, inspected, shared and deleted as any other session. |
 | Response (`resp_…`) | One model turn. `input` holds what the person said (transcribed), and `output` holds the turn's `function_call` and `function_call_output` items and a `message` with the transcript of what the model said. Turns are chained by `previous_response_id` as usual. |
 | `status` | `completed`, `incomplete` (a budget ended the turn), `failed`, and `cancelled` (barged in, or hung up mid-turn). |
-| `usage` | The provider's per-turn usage, with optional `input_tokens_details` / `output_tokens_details` (`audio_tokens`, `text_tokens`, `cached_tokens`). `null` when the provider reported none. |
+| `usage` | The provider's per-turn usage: `input_tokens`, `output_tokens`, `total_tokens` and `cache_read_tokens`, and each of these only when the provider reported it: `input_audio_tokens`, `output_audio_tokens`, `input_image_tokens` (image tokens in the input, Gemini's video frames among them, counted inside `input_tokens`, cached ones included), `cache_read_image_tokens` (the cached image tokens, inside both `cache_read_tokens` and `input_image_tokens`), and on a Gemini typed turn `reasoning_tokens`. The session's `usage` is the call's whole usage, summed the same way. `null` when the provider reported none. |
 | `POST /v1/sessions/{id}/cancel` | Hangs up. The session stays readable and continuable (as a new call, or as text turns). |
 | Streaming vocabulary | Unchanged per turn: `response.created` … `response.completed`, with output item and function-call events. |
 
