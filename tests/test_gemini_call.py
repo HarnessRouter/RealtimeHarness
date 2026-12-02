@@ -348,3 +348,21 @@ def test_the_callers_words_reach_the_device_as_they_are_transcribed_then_whole(m
     assert {d["item_id"] for d in deltas} == {done[0]["item_id"]}
     assert "".join(d["delta"] for d in deltas).strip() == done[0]["transcript"] == "Hello there. What is the weather in Paris?"
     assert p.events.index(deltas[0]) < p.events.index(done[0])
+
+
+def test_words_the_caller_types_on_a_gemini_call_are_answered_and_kept_as_theirs(mcp_url):
+    async def go():
+        fake = FakeGemini([])
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Paris?"}))
+            await p.answers(1)
+            rec = await p.hang_up()
+        return fake, p, rec
+    fake, p, rec = asyncio.run(go())
+    t = rec["responses"][0]
+    assert [i["content"][0]["text"] for i in t["input"]] == ["What is the weather in Paris?"]
+    assert [i["type"] for i in t["output"]] == ["function_call", "function_call_output", "message"] and "18" in p.said(t)
+    assert fake.connections[0].get("typed") == ["What is the weather in Paris?"]          # as realtime text input
+    done = [e for e in p.events if e["type"] == "realtime.input_transcript.done"]
+    assert len(done) == 1 and done[0]["typed"] is True

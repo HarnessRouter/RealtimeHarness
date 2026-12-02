@@ -267,6 +267,20 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             except Exception as e:  # noqa: BLE001  # a send that fails is a dropped connection, reported as one
                 await self._handle_send_error(e)
 
+        async def rth_send_text(self, text: str) -> None:
+            """Words the caller typed: realtime text input, which Gemini Live takes as the caller's turn and answers, as
+            it answers speech (a client turn would need turn_complete and, on Gemini 3, a realtime input as well)."""
+            for _ in range(100):                 # typed before the session is set up: wait for it, up to 10 s
+                if self._session is not None or self._disconnecting:
+                    break
+                await asyncio.sleep(0.1)
+            if self._session is None or self._disconnecting:
+                return
+            try:
+                await self._session.send_realtime_input(text=text)
+            except Exception as e:  # noqa: BLE001  # a send that fails is a dropped connection, reported as one
+                await self._handle_send_error(e)
+
         async def _handle_msg_input_transcription(self, message):
             """The caller's words, gathered into one transcript per thing said: it is pushed once the transcript
             has been quiet for TRANSCRIPT_QUIET_S (Pipecat's own pushes a sentence at a time)."""

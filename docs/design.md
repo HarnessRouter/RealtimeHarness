@@ -484,8 +484,12 @@ few event types. It reuses everything else:
    `realtime.session.ended` (the terminal event, with `reason`: `hangup`, `budget`, `idle`,
    `device_lost`, `provider_closed`, `error`).
 5. **Device events.** These narrow only: `realtime.input.mute`, `realtime.input.unmute`,
-   `realtime.response.cancel`, `realtime.session.end`. The server ignores any other event from the
-   device, and counts it in the record.
+   `realtime.response.cancel`, `realtime.session.end`; and one is the caller's own input, as their
+   speech is: `realtime.input.text` {text}, words the caller typed during the call, which the model
+   answers aloud and the record keeps as the caller's message (on the stream as
+   `realtime.input_transcript.done` with `typed: true`). It widens nothing: the same caller says the
+   same thing another way. The server ignores any other event from the device, and counts it in the
+   record.
 
 ### 6.3 Checked against VERSIONING
 
