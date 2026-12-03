@@ -124,6 +124,10 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             await super()._connect(session_resumption_handle)
 
         async def _connection_task_handler(self, config):
+            # the caller's words are transcribed in the harness's languages (Pipecat asks for the Live API's
+            # automatic detection), on every connection: a resumed or replaced one is set up the same way
+            if harness.languages and config.input_audio_transcription is not None:
+                config.input_audio_transcription.language_codes = list(harness.languages)
             try:
                 await super()._connection_task_handler(config)
             except Exception as e:  # noqa: BLE001  # the connection could not be opened, or failed outside the loop

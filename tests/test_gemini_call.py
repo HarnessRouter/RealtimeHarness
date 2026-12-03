@@ -54,10 +54,11 @@ class MintedGemini(Credentials):
 
 
 @contextlib.asynccontextmanager
-async def serving(mcp_url: str, fake: FakeGemini, voice: str = "marin"):
+async def serving(mcp_url: str, fake: FakeGemini, voice: str = "marin", languages: list[str] | None = None):
     creds = MintedGemini(await fake.start())
     server = Server([HarnessConfig(id="desk", name="Desk", instructions="Answer in English.", voice=voice,
-                                   default_model=MODEL, mcp_servers=[McpServer("fx", mcp_url)])], creds, {KEY},
+                                   default_model=MODEL, mcp_servers=[McpServer("fx", mcp_url)],
+                                   languages=list(languages or []))], creds, {KEY},
                     models=[MODEL])
     port = free_port()
     uv = uvicorn.Server(uvicorn.Config(create_app(server), host="127.0.0.1", port=port, log_level="warning"))
@@ -155,6 +156,26 @@ def test_a_gemini_voice_named_by_the_harness_is_the_calls_voice(mcp_url):
     fake = asyncio.run(go())
     vc = fake.connections[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]
     assert vc == {"prebuiltVoiceConfig": {"voiceName": "Kore"}}
+
+
+def test_the_callers_words_are_transcribed_in_the_harness_languages_on_every_connection(mcp_url):
+    async def go():
+        fake = FakeGemini(["What is the weather in Tokyo?", "Which city did I just ask about?"], drop_after=1)
+        async with serving(mcp_url, fake, languages=["en-US", "es-US"]) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.until("realtime.session.provider_reconnected")
+            await p.say()
+            await p.answers(2)
+            await p.hang_up()
+        return fake
+    fake = asyncio.run(go())
+    # the first connection and the one that resumed it: the Live API is told the languages, not left to detect them
+    assert len(fake.connections) == 2
+    for c in fake.connections:
+        assert c["setup"]["inputAudioTranscription"] == {"languageCodes": ["en-US", "es-US"]}
+        assert c["setup"]["outputAudioTranscription"] == {}
 
 
 def test_a_device_that_drops_comes_back_to_the_same_gemini_session(mcp_url):

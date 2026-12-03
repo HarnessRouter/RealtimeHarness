@@ -38,10 +38,10 @@ class FakeCredentials(Credentials):
 
 
 @contextlib.asynccontextmanager
-async def serving(mcp_url: str, fake: FakeRealtime):
+async def serving(mcp_url: str, fake: FakeRealtime, **harness):
     creds = FakeCredentials(await fake.start())
     server = Server([HarnessConfig(id="desk", name="Desk", instructions="Answer in English.",
-                                   mcp_servers=[McpServer("fx", mcp_url)])], creds, {KEY})
+                                   mcp_servers=[McpServer("fx", mcp_url)], **harness)], creds, {KEY})
     port = free_port()
     uv = uvicorn.Server(uvicorn.Config(create_app(server), host="127.0.0.1", port=port, log_level="warning"))
     task = asyncio.create_task(uv.serve())
@@ -277,6 +277,21 @@ def test_the_callers_words_reach_the_device_as_the_provider_streams_them_then_wh
     assert {d["item_id"] for d in deltas} == {done[0]["item_id"]}
     assert "".join(d["delta"] for d in deltas).strip() == done[0]["transcript"] == "What is the weather in Paris?"
     assert p.events.index(deltas[-1]) < p.events.index(done[0])
+
+
+def test_the_callers_words_are_transcribed_in_the_harness_language(mcp_url):
+    async def go():
+        fake = FakeRealtime(["What is the weather in Paris?"])
+        async with serving(mcp_url, fake, transcription_model="gpt-4o-transcribe",
+                           languages=["en-US", "es-US"]) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.hang_up()
+        return fake
+    fake = asyncio.run(go())
+    # OpenAI's transcription model takes one language, in its two-letter form: the harness's first
+    assert fake.sessions[0]["audio"]["input"]["transcription"] == {"model": "gpt-4o-transcribe", "language": "en"}
 
 
 def test_words_the_caller_types_are_answered_as_speech_is_and_kept_as_theirs(mcp_url):

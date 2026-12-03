@@ -38,6 +38,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
+from .config import transcription_language
 from .credentials import Connection, Credentials
 from .device import SAMPLE_RATE
 from .tools import ToolExecutor
@@ -491,7 +492,8 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
         session_properties=ev.SessionProperties(
             instructions=instructions,
             audio=ev.AudioConfiguration(
-                input=ev.AudioInput(transcription=ev.InputAudioTranscription(model=harness.transcription_model))
+                input=ev.AudioInput(transcription=ev.InputAudioTranscription(
+                    model=harness.transcription_model, language=transcription_language(harness.languages)))
                 if harness.transcription_model else None,
                 output=ev.AudioOutput(voice=harness.voice)),
             tools=functions or None, tool_choice="auto" if functions else None))

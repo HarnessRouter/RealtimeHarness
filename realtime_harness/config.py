@@ -6,6 +6,7 @@ A harness file (YAML) holds one harness or a list of them:
     name: Store support
     instructions: You answer questions about the store.
     voice: marin
+    languages: [en-US]             # what callers speak; left out, the provider detects it
     tool_timeout_seconds: 10
     max_call_minutes: 20
     mcp_servers:
@@ -90,6 +91,11 @@ class HarnessConfig:
     # the provider's model (on Azure, the deployment) that transcribes the caller's speech for the record;
     # empty leaves the provider session's own setting
     transcription_model: str = ""
+    # the languages callers speak, as BCP-47 codes (en-US, es-ES), the most likely first: the caller's words are
+    # transcribed as one of them. Empty, the provider detects the language of each thing said, and a short line can
+    # come out in another language (measured on gemini-3.8-live: an English caller's "Perfect, thanks for
+    # confirming everything" was transcribed "perfecto Gracias. Por confirmar todo.").
+    languages: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, d: dict, env: bool = True) -> "HarnessConfig":
@@ -106,7 +112,40 @@ class HarnessConfig:
                    disabled_tools=[str(t) for t in d.get("disabled_tools") or []],
                    tool_timeout_seconds=timeout, max_call_minutes=minutes,
                    default_model=str(d.get("default_model") or ""),
-                   transcription_model=str(d.get("transcription_model") or ""))
+                   transcription_model=str(d.get("transcription_model") or ""),
+                   languages=languages_of(d.get("languages"), hid))
+
+
+_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
+
+
+def languages_of(value, hid: str = "") -> list[str]:
+    """A harness's `languages`: a list of BCP-47 codes, or one string of them separated by commas. Each is kept as
+    written, once, in order; a code that is not one is refused, so a typo is not sent to the provider as a hint."""
+    items = value.split(",") if isinstance(value, str) else (value or [])
+    if not isinstance(items, (list, tuple)):
+        raise ConfigError(f"harness {hid!r}: languages is a list of language codes such as en-US")
+    out: list[str] = []
+    for item in items:
+        code = str(item or "").strip()
+        if not code:
+            continue
+        if not _LANGUAGE.fullmatch(code):
+            raise ConfigError(f"harness {hid!r}: {code[:40]!r} is not a language code such as en-US or es")
+        if code not in out:
+            out.append(code)
+    return out
+
+
+def transcription_language(languages: list[str]) -> str | None:
+    """The one language an OpenAI transcription model takes (ISO-639-1, `en`): the first code's language, when it
+    has a two-letter form. Mandarin and Cantonese (cmn, yue) are `zh`; another three-letter code has none."""
+    if not languages:
+        return None
+    primary = languages[0].split("-", 1)[0].lower()
+    if primary in ("cmn", "yue"):
+        return "zh"
+    return primary if len(primary) == 2 else None
 
 
 def load(path: str) -> list[HarnessConfig]:
