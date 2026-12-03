@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.6/realtime_harness-0.2.6-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.7/realtime_harness-0.2.7-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:

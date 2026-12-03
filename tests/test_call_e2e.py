@@ -315,3 +315,30 @@ def test_words_the_caller_types_are_answered_as_speech_is_and_kept_as_theirs(mcp
     assert any(c.get("type") == "input_text" and c.get("text") == "What is the weather in Paris?" for it in users for c in it["content"])
     assert not any(it.get("role") == "system" and "weather" in json.dumps(it) for it in fake.sessions[0]["items"])
     assert p.events[-1]["ignored_device_events"] == 1
+
+
+def test_words_typed_while_the_model_is_answering_are_answered_once_that_answer_ends(mcp_url):
+    """Typed while a response was still being given, the words were held by Pipecat and never answered (measured on
+    gpt-realtime-2.1, 2026-12-03): they are answered, once, when the answer in progress ends."""
+    async def go():
+        fake = FakeRealtime(["Hello there."], say_delay=0.8)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            for _ in range(200):                           # the model has begun answering the speech, and is still at it
+                if fake.speaking:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.2)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "In one word, what is two plus two?"}))
+            await p.answers(2)
+            await asyncio.sleep(1.5)                       # no third answer follows
+            rec = await p.hang_up()
+        return fake, p, rec
+    fake, p, rec = asyncio.run(go())
+    answered = [e for e in p.events if e["type"] == "response.completed" and e["response"]["output"][-1]["type"] == "message"]
+    assert len(answered) == 2
+    assert fake.sessions[0].get("creates", 0) == 1          # one create: the typed words' (the speech's came by itself)
+    typed = [e for e in p.events if e["type"] == "realtime.input_transcript.done" and e.get("typed")]
+    assert [e["transcript"] for e in typed] == ["In one word, what is two plus two?"]
+

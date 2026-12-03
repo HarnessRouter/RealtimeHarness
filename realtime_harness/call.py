@@ -475,6 +475,19 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             if self._context is None and getattr(self, "_rth_context", None) is not None:
                 self._context = self._rth_context
             await self._create_response()
+            # Pipecat holds a create while a response is still being given, and at that response's end makes the held
+            # one only for a tool's result: words typed while the model spoke were never answered (measured on
+            # gpt-realtime-2.1, 2026-12-03). Owed here, and made at the end of the response that held it
+            # (_handle_evt_response_done) unless a response begun after the words took them in.
+            self._rth_typed_owed = bool(getattr(self, "_response_create_owed", False))
+
+        async def _handle_evt_response_done(self, evt):
+            owed = getattr(self, "_rth_typed_owed", False)
+            await super()._handle_evt_response_done(evt)
+            if owed:
+                self._rth_typed_owed = False
+                if not getattr(self, "_response_active", False):     # Pipecat made none for a tool's result
+                    await self._create_response()
     return Seeded
 
 
