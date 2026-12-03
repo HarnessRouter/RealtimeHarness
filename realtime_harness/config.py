@@ -117,22 +117,43 @@ class HarnessConfig:
 
 
 _LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
+# What a harness may name at all, checked before any code is read: callers speak a handful of languages, so a list longer
+# than this, a string longer than this, or a code longer than any real one is refused whole. Without these bounds a
+# harness naming 100,000 distinct codes took seconds to read (its dedupe went over every code kept so far).
+MAX_LANGUAGE_ITEMS = 32
+MAX_LANGUAGES_TEXT = 512
+MAX_LANGUAGE_CODE = 35
 
 
 def languages_of(value, hid: str = "") -> list[str]:
     """A harness's `languages`: a list of BCP-47 codes, or one string of them separated by commas. Each is kept as
-    written, once, in order; a code that is not one is refused, so a typo is not sent to the provider as a hint."""
-    items = value.split(",") if isinstance(value, str) else (value or [])
+    written, once, in order; a code that is not one is refused, so a typo is not sent to the provider as a hint; so are
+    more than MAX_LANGUAGE_ITEMS of them, a string longer than MAX_LANGUAGES_TEXT and a code longer than
+    MAX_LANGUAGE_CODE."""
+    if isinstance(value, str):
+        if len(value) > MAX_LANGUAGES_TEXT:
+            raise ConfigError(f"harness {hid!r}: languages is at most {MAX_LANGUAGES_TEXT} characters")
+        items = value.split(",")
+    else:
+        items = value or []
     if not isinstance(items, (list, tuple)):
         raise ConfigError(f"harness {hid!r}: languages is a list of language codes such as en-US")
+    if len(items) > MAX_LANGUAGE_ITEMS:
+        raise ConfigError(f"harness {hid!r}: languages names at most {MAX_LANGUAGE_ITEMS} codes; this names {len(items)}")
     out: list[str] = []
+    seen: set[str] = set()
     for item in items:
-        code = str(item or "").strip()
+        if item is None:
+            continue
+        if not isinstance(item, str) or len(item) > MAX_LANGUAGE_CODE + 64:
+            raise ConfigError(f"harness {hid!r}: each language is a code such as en-US or es")
+        code = item.strip()
         if not code:
             continue
-        if not _LANGUAGE.fullmatch(code):
+        if len(code) > MAX_LANGUAGE_CODE or not _LANGUAGE.fullmatch(code):
             raise ConfigError(f"harness {hid!r}: {code[:40]!r} is not a language code such as en-US or es")
-        if code not in out:
+        if code not in seen:
+            seen.add(code)
             out.append(code)
     return out
 

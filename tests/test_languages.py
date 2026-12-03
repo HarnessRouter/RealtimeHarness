@@ -24,3 +24,25 @@ def test_the_openai_transcription_language_is_the_first_codes_two_letter_form():
     assert transcription_language(["cmn-CN"]) == "zh" and transcription_language(["yue-HK"]) == "zh"
     assert transcription_language(["fil-PH"]) is None
     assert transcription_language([]) is None
+
+
+def test_what_a_harness_may_name_is_bounded_before_any_code_is_read():
+    """A list of 100,000 distinct codes (or a long string, or a long code) is refused at once: reading each one, deduping
+    as it went, took seconds."""
+    import time
+    import pytest
+    many = [f"aa-{i:05d}" for i in range(100_000)]
+    t = time.perf_counter()
+    with pytest.raises(ConfigError, match="at most 32"):
+        languages_of(many)
+    with pytest.raises(ConfigError, match="at most 512"):
+        languages_of(",".join(many))
+    assert time.perf_counter() - t < 0.1
+    thirty_two = [f"aa-{i:04d}" for i in range(32)]
+    assert languages_of(thirty_two) == thirty_two
+    with pytest.raises(ConfigError, match="at most 32"):
+        languages_of(thirty_two + ["bb"])
+    for bad in (["en-" + "-".join(["abcdefgh"] * 4)], ["e" * 1_000_000], [{"a": 1}], [7]):
+        with pytest.raises(ConfigError):
+            languages_of(bad)
+
