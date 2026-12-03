@@ -1,6 +1,6 @@
 [project]
 name = "realtime-harness"
-version = "0.2.6"
+version = "0.2.7"
 description = "A harness for realtime speech models: the configuration, every tool call, the record and the meter, served over UHP."
 readme = "README.md"
 requires-python = ">=3.11"

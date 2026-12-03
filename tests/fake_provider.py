@@ -38,8 +38,10 @@ def _tone(seconds: float) -> bytes:
 
 class FakeRealtime:
     def __init__(self, utterances: list[str], drop_after: int | None = None, refuse_after: int | None = None,
-                 model: str = "", input_details: dict | None = None):
+                 model: str = "", input_details: dict | None = None, say_delay: float = 0.0):
         self.utterances = list(utterances)
+        self.say_delay = say_delay              # how long an answer stays in progress before its audio (a slow answer)
+        self.speaking = False                   # an answer is in progress, held by say_delay
         self.input_details = input_details
         self.model = model                      # what session.created names as the model, when it names one
         self.drop_after = drop_after
@@ -88,6 +90,7 @@ class FakeRealtime:
                 elif t == "input_audio_buffer.append":
                     await self._hear(s, send, base64.b64decode(m.get("audio") or ""))
                 elif t == "response.create":
+                    s["creates"] = s.get("creates", 0) + 1
                     await self._respond(s, send)
                 if self.refuse_after is not None and s["answers"] >= self.refuse_after and self.refused < 1:
                     self.refused += 1
@@ -164,6 +167,10 @@ class FakeRealtime:
     async def _say(self, s: dict, send, text: str) -> None:
         rid, iid = _id("resp"), _id("item")
         await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
+        if self.say_delay:                      # an answer still being given: the harness has seen it begin
+            self.speaking = True
+            await asyncio.sleep(self.say_delay)
+            self.speaking = False
         item = {"id": iid, "type": "message", "role": "assistant", "status": "in_progress", "content": []}
         await send({"type": "response.output_item.added", "response_id": rid, "output_index": 0, "item": item})
         await send({"type": "conversation.item.added", "item": item})
