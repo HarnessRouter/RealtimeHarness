@@ -77,6 +77,8 @@ class FakeRealtime:
                     s["instructions"] = sess.get("instructions") or s["instructions"]
                     if sess.get("tools") is not None:
                         s["tools"] = [x.get("name") for x in sess["tools"]]
+                    if sess.get("audio") is not None:
+                        s["audio"] = sess["audio"]
                     await send({"type": "session.updated", "session": {"type": "realtime"}})
                 elif t == "conversation.item.create":
                     item = {**m["item"], "id": m["item"].get("id") or _id("item")}

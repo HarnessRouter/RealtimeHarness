@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.4/realtime_harness-0.2.4-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.5/realtime_harness-0.2.5-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -296,6 +296,7 @@ default_model: gpt-realtime-2.1 # a call that names no model runs this one; the 
 tool_timeout_seconds: 10        # default 10
 max_call_minutes: 20            # default 30; the call ends with reason "budget"
 transcription_model: ""         # the provider's model that transcribes the caller; empty: the provider's default
+languages: [en-US]              # what callers speak (BCP-47), the most likely first; left out, detected per line
 disabled_tools: [delete_account]
 mcp_servers:
   - name: orders
