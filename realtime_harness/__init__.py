@@ -4,7 +4,7 @@ A realtime model already runs its own conversation loop. The harness owns what t
 configuration against the caller, every tool call, the record of the call as a UHP session, and the
 credential and the meter (docs/design.md §2).
 """
-__version__ = "0.2.7"
+__version__ = "0.2.8"
 
 from . import standins
 

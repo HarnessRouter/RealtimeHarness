@@ -17,6 +17,7 @@ that many answers and closes the connection a second later. `setup_delay` holds 
 `late_transcript` sends what the caller said only after the response to it has begun (the Live API's transcript
 can lag the model), and `barge_in` sends `interrupted` when the caller speaks while a response is under way.
 `usage_extra` is merged into every usageMetadata (a modality list given there replaces the default one).
+`call_ids` False sends each function call without an id, as Vertex AI does.
 """
 from __future__ import annotations
 
@@ -64,9 +65,10 @@ def _text(turn: dict) -> str:
 class FakeGemini:
     def __init__(self, utterances: list[str] | None = None, drop_after: int | None = None, resumable: bool = True,
                  go_away_after: int | None = None, setup_delay: float = 0.0, late_transcript: bool = False,
-                 barge_in: bool = False, usage_extra: dict | None = None):
+                 barge_in: bool = False, usage_extra: dict | None = None, call_ids: bool = True):
         self.setup_delay, self.late_transcript, self.barge_in = setup_delay, late_transcript, barge_in
         self.usage_extra = dict(usage_extra or {})
+        self.call_ids = call_ids
         self.interruptions = 0
         self.utterances = list(utterances or [])
         self.drop_after = drop_after
@@ -262,11 +264,12 @@ class FakeGemini:
         conn["generating"] = asyncio.ensure_future(guarded())       # the connection is read meanwhile
 
     async def _call(self, conn: dict, send, decl: dict, args: dict) -> None:
-        cid = f"fc_{secrets.token_hex(8)}"
-        conn["turns"].append({"role": "model", "parts": [{"functionCall": {"id": cid, "name": decl["name"], "args": args}}]})
+        cid = f"fc_{secrets.token_hex(8)}" if self.call_ids else ""
+        fc = {"name": decl["name"], "args": args, **({"id": cid} if cid else {})}
+        conn["turns"].append({"role": "model", "parts": [{"functionCall": dict(fc)}]})
         await send({"serverContent": {}})
-        await send({"toolCall": {"functionCalls": [{"name": decl["name"], "args": args, "id": cid}]}})
-        conn["pending_call"] = cid
+        await send({"toolCall": {"functionCalls": [fc]}})
+        conn["pending_call"] = cid or True
         if decl.get("behavior") != "BLOCKING" and self.nonblocking_default(conn):
             # NON_BLOCKING: the turn closes at once; the result is answered in a generation of its own
             await send({"serverContent": {"generationComplete": True}})

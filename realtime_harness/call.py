@@ -446,6 +446,10 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         def _rth_resumable(self) -> bool:
             return False                      # the OpenAI wire has no session to resume: a drop is a replacement
 
+        def rth_call_id(self, tool_call_id) -> str | None:
+            """The provider's id for a function call: on this wire Pipecat's id is the provider's own call_id."""
+            return tool_call_id or None
+
         async def _rth_replace(self, messages: list[dict]) -> bool:
             """A new provider connection, on a fresh credential, seeded with `messages` (what each side said)."""
             self._rth_seed = list(messages)
@@ -709,7 +713,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                                               earlier=context_messages(history or []))
 
         async def run_tool(params) -> None:
-            out = await executor.call(params.function_name, dict(params.arguments or {}))
+            out = await executor.call(params.function_name, dict(params.arguments or {}), llm.rth_call_id(params.tool_call_id))
             await params.result_callback(out)
         # a barge-in does not cancel a running tool (design §5.4): the provider answers the caller while the
         # call is open, and takes the late result afterwards; the result is always recorded

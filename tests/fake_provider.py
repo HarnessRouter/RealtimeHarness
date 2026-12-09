@@ -7,9 +7,16 @@ order. It answers from what its conversation holds, so a test can tell whether t
 - "which city": it names the last city its conversation mentions, or says it does not know
 - anything else: "Hello."
 
+It answers in the modality it is asked for: a response's own `output_modalities`, else the session's, which is
+audio until a `session.update` names another. A text answer is `response.output_text.*` events, and its usage counts
+no audio.
+
 `drop_after` closes a connection, without a close frame, after that many answers on it: a provider that goes.
 `refuse_after` sends an `error` event (a refused request) after that many answers, and carries on.
-`input_details` is the `input_token_details` of each spoken answer's usage, in place of the default.
+`input_details` is the `input_token_details` of each answer's usage, in place of the default.
+`minted_for_audio`: each session was set up for audio by whoever minted its credential, says so in
+`session.created`, and keeps it whatever a `session.update` asks: only a response's own `output_modalities` changes
+what that response answers in.
 """
 from __future__ import annotations
 
@@ -38,11 +45,13 @@ def _tone(seconds: float) -> bytes:
 
 class FakeRealtime:
     def __init__(self, utterances: list[str], drop_after: int | None = None, refuse_after: int | None = None,
-                 model: str = "", input_details: dict | None = None, say_delay: float = 0.0):
+                 model: str = "", input_details: dict | None = None, say_delay: float = 0.0,
+                 minted_for_audio: bool = False):
         self.utterances = list(utterances)
         self.say_delay = say_delay              # how long an answer stays in progress before its audio (a slow answer)
         self.speaking = False                   # an answer is in progress, held by say_delay
         self.input_details = input_details
+        self.minted_for_audio = minted_for_audio
         self.model = model                      # what session.created names as the model, when it names one
         self.drop_after = drop_after
         self.refuse_after = refuse_after
@@ -62,14 +71,16 @@ class FakeRealtime:
 
     async def _serve(self, ws) -> None:
         self.connections += 1
-        s = {"items": [], "tools": [], "instructions": "", "answers": 0, "loud": 0, "quiet": 0, "speaking": False}
+        s = {"items": [], "tools": [], "instructions": "", "answers": 0, "loud": 0, "quiet": 0, "speaking": False,
+             "modalities": ["audio"], "asked": [], "responses": []}
         self.sessions.append(s)
 
         async def send(ev: dict) -> None:
             await ws.send(json.dumps({"event_id": _id("event"), **ev}))
 
         await send({"type": "session.created", "session": {"type": "realtime", "id": _id("sess"),
-                                                            **({"model": self.model} if self.model else {})}})
+                                                            **({"model": self.model} if self.model else {}),
+                                                            **({"output_modalities": ["audio"]} if self.minted_for_audio else {})}})
         try:
             async for raw in ws:
                 m = json.loads(raw)
@@ -81,7 +92,11 @@ class FakeRealtime:
                         s["tools"] = [x.get("name") for x in sess["tools"]]
                     if sess.get("audio") is not None:
                         s["audio"] = sess["audio"]
-                    await send({"type": "session.updated", "session": {"type": "realtime"}})
+                    if sess.get("output_modalities") is not None:
+                        s["asked"].append(sess["output_modalities"])
+                        if not self.minted_for_audio:
+                            s["modalities"] = list(sess["output_modalities"])
+                    await send({"type": "session.updated", "session": {"type": "realtime", "output_modalities": s["modalities"]}})
                 elif t == "conversation.item.create":
                     item = {**m["item"], "id": m["item"].get("id") or _id("item")}
                     s["items"].append(item)
@@ -91,7 +106,9 @@ class FakeRealtime:
                     await self._hear(s, send, base64.b64decode(m.get("audio") or ""))
                 elif t == "response.create":
                     s["creates"] = s.get("creates", 0) + 1
-                    await self._respond(s, send)
+                    asked = (m.get("response") or {}).get("output_modalities")
+                    s["responses"].append(asked)
+                    await self._respond(s, send, asked or s["modalities"])
                 if self.refuse_after is not None and s["answers"] >= self.refuse_after and self.refused < 1:
                     self.refused += 1
                     await send({"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value",
@@ -134,12 +151,12 @@ class FakeRealtime:
                                 "content_index": 0, "delta": piece})
                 await send({"type": "conversation.item.input_audio_transcription.completed", "item_id": iid,
                             "content_index": 0, "transcript": words})
-                await self._respond(s, send)            # server turn detection answers on its own
+                await self._respond(s, send, s["modalities"])     # server turn detection answers on its own
 
     def _text(self, item: dict) -> str:
         return " ".join(str(p.get("text") or p.get("transcript") or "") for p in item.get("content") or [])
 
-    async def _respond(self, s: dict, send) -> None:
+    async def _respond(self, s: dict, send, modalities: list[str]) -> None:
         last = s["items"][-1] if s["items"] else {}
         if last.get("type") == "function_call_output":
             asked = next((self._text(it) for it in reversed(s["items"]) if it.get("role") == "user"), "")
@@ -151,7 +168,7 @@ class FakeRealtime:
             out = str(last.get("output") or "")
             city = next((c for c in CITIES if c in out), "the city")
             celsius = re.search(r'celsius\\?"?:\s*(\d+)', out)
-            await self._say(s, send, f"{city} is clear and {celsius.group(1) if celsius else 'mild'} degrees.")
+            await self._say(s, send, f"{city} is clear and {celsius.group(1) if celsius else 'mild'} degrees.", modalities)
             return
         heard = self._text(last) if last.get("role") == "user" else ""
         if "weather" in heard.lower() and "weather" in s["tools"]:
@@ -160,11 +177,11 @@ class FakeRealtime:
             return
         if "which city" in heard.lower():
             said = [c for it in s["items"][:-1] for c in CITIES if c in self._text(it) or c in str(it.get("arguments") or "")]
-            await self._say(s, send, f"You asked about {said[-1]}." if said else "I do not know which city.")
+            await self._say(s, send, f"You asked about {said[-1]}." if said else "I do not know which city.", modalities)
             return
-        await self._say(s, send, "Hello.")
+        await self._say(s, send, "Hello.", modalities)
 
-    async def _say(self, s: dict, send, text: str) -> None:
+    async def _say(self, s: dict, send, text: str, modalities: list[str]) -> None:
         rid, iid = _id("resp"), _id("item")
         await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
         if self.say_delay:                      # an answer still being given: the harness has seen it begin
@@ -174,20 +191,28 @@ class FakeRealtime:
         item = {"id": iid, "type": "message", "role": "assistant", "status": "in_progress", "content": []}
         await send({"type": "response.output_item.added", "response_id": rid, "output_index": 0, "item": item})
         await send({"type": "conversation.item.added", "item": item})
-        pcm = _tone(0.4)
         where = {"response_id": rid, "item_id": iid, "output_index": 0, "content_index": 0}
-        for i in range(0, len(pcm), 4800):
-            await send({"type": "response.output_audio.delta", **where, "delta": base64.b64encode(pcm[i:i + 4800]).decode()})
-        await send({"type": "response.output_audio_transcript.delta", **where, "delta": text})
-        await send({"type": "response.output_audio.done", **where})
-        await send({"type": "response.output_audio_transcript.done", **where, "transcript": text})
-        done = {**item, "status": "completed", "content": [{"type": "output_audio", "transcript": text}]}
+        if modalities == ["text"]:
+            await send({"type": "response.output_text.delta", **where, "delta": text})
+            await send({"type": "response.output_text.done", **where, "text": text})
+            done = {**item, "status": "completed", "content": [{"type": "output_text", "text": text}]}
+            details_in = {"text_tokens": 100, "audio_tokens": 0, "cached_tokens": 0}
+            details_out = {"text_tokens": 30, "audio_tokens": 0}
+        else:
+            pcm = _tone(0.4)
+            for i in range(0, len(pcm), 4800):
+                await send({"type": "response.output_audio.delta", **where, "delta": base64.b64encode(pcm[i:i + 4800]).decode()})
+            await send({"type": "response.output_audio_transcript.delta", **where, "delta": text})
+            await send({"type": "response.output_audio.done", **where})
+            await send({"type": "response.output_audio_transcript.done", **where, "transcript": text})
+            done = {**item, "status": "completed", "content": [{"type": "output_audio", "transcript": text}]}
+            details_in = {"text_tokens": 80, "audio_tokens": 20, "cached_tokens": 0}
+            details_out = {"text_tokens": 10, "audio_tokens": 20}
         s["items"].append(done)
         await send({"type": "response.output_item.done", "response_id": rid, "output_index": 0, "item": done})
         await send({"type": "response.done", "response": {"id": rid, "status": "completed", "output": [done], "usage": {
             "total_tokens": 130, "input_tokens": 100, "output_tokens": 30,
-            "input_token_details": self.input_details or {"text_tokens": 80, "audio_tokens": 20, "cached_tokens": 0},
-            "output_token_details": {"text_tokens": 10, "audio_tokens": 20}}}})
+            "input_token_details": self.input_details or details_in, "output_token_details": details_out}}})
         s["answers"] += 1
 
     async def _call(self, s: dict, send, name: str, args: dict) -> None:
