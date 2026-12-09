@@ -45,6 +45,11 @@ class Credentials:
         """Tell the server a connection is over (it stops the meter). Nothing to do standalone."""
         return None
 
+    def forget(self) -> None:
+        """The call or turn these were handed for is over: drop what was handed for it alone. A server's own
+        credentials keep theirs."""
+        return None
+
 
 class AzureKey(Credentials):
     """Azure OpenAI, the resource key from the environment: AZURE_OPENAI_ENDPOINT (https://<resource>.openai.azure.com)
@@ -204,6 +209,9 @@ class ServerCall(Credentials):
             raise CredentialError("a call's upstream needs a token")
         self.url = str(url)
         self._token = str(token).strip()
+
+    def forget(self) -> None:
+        self._token = ""
 
     async def connect(self, model: str) -> Connection:
         try:

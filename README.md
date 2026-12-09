@@ -363,6 +363,10 @@ POST /v1/realtime/sessions        Authorization: Bearer <operator key>
   and `upstream` runs one typed turn on that configuration, through that upstream, and answers in text whatever
   the credential was minted for. A turn or a call that continues a session (`previous_response_id`) keeps that
   session's harness, and may bring an `upstream` of its own.
+- What an operator hands is held only while it is used: when a turn or a call ends, however it ends, the upstream's
+  token and the handed MCP servers' headers are dropped. A session an operator's text turn placed stays readable
+  for 10 minutes after its last turn (at most 1,000 such sessions, the oldest dropped first), then reads as an id
+  the server never had; a session with a running turn or a call is kept.
 - From any caller without an operator key, both fields are ignored and named in `metadata.ignored_fields`.
 
 HarnessRouter's gateway places its calls this way ([In HarnessRouter](#in-harnessrouter)).

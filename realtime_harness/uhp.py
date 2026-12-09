@@ -15,6 +15,7 @@ import json
 import os
 import secrets
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import AsyncIterator
 
@@ -48,6 +49,12 @@ OPERATOR_FIELDS = {"harness", "upstream"}
 # is read, and its characters with the new message's.
 INPUT_ITEMS_MAX = 200
 INPUT_TEXT_MAX = 64000
+# A session an operator's text turn placed is not kept: FINISHED_TTL_S after its last turn ended, or sooner once more
+# than FINISHED_MAX such sessions are held (the oldest first), it is dropped with its responses, and a read of one
+# (GET /v1/responses/{id}) answers 404 response_not_found, as for an id this server never had. A session with a
+# running task or a call is never dropped.
+FINISHED_TTL_S = 600
+FINISHED_MAX = 1000
 STATUS_HTTP = {"invalid_request_error": 400, "authentication_error": 401, "permission_error": 403,
                "rate_limit_error": 429, "harness_error": 500, "server_error": 500}
 
@@ -80,6 +87,15 @@ class Session:
     last_response_id: str | None = None
     kind: str = "text"                                   # text | realtime
     created_at: int = field(default_factory=lambda: int(time.time()))
+    handed: bool = False        # its harness came from an operator's request: its secrets go when a turn or call ends
+    expires: bool = False       # an operator's text turn placed it: dropped a while after its last turn (Server._sweep)
+    task_ids: list[str] = field(default_factory=list)
+
+
+def _drop_secrets(h: HarnessConfig) -> None:
+    """An operator's harness once its turn or call is over: its MCP servers' headers (their tokens) are dropped."""
+    for s in h.mcp_servers:
+        s.headers = {}
 
 
 @dataclass
@@ -266,6 +282,9 @@ class Server:
         self.sessions: dict[str, Session] = {}
         self.calls: dict[str, Call] = {}                     # by session id
         self.tokens: dict[str, str] = {}                     # connect token -> session id
+        # expiring sessions with nothing running and no call, by when their last turn ended, the oldest first
+        self.finished: OrderedDict[str, float] = OrderedDict()
+        self.finished_ttl_s, self.finished_max, self.clock = FINISHED_TTL_S, FINISHED_MAX, time.monotonic
 
     # ── discovery ────────────────────────────────────────────────────────────────────────────
     def discovery(self) -> dict:
@@ -300,9 +319,10 @@ class Server:
 
     # ── what a call or a text turn runs with ─────────────────────────────────────────────────
     def _place(self, body: dict, operator: bool, what: str, busy: str) -> tuple[Session | None, HarnessConfig,
-                                                                                Credentials | None, str]:
-        """The session a request continues (None for a new one), and the harness, the provider connection and the
-        model it runs on: one rule for a call and a text turn (`what` names which, in a refusal).
+                                                                                Credentials | None, str, set[str]]:
+        """The session a request continues (None for a new one), the harness, the provider connection and the model
+        it runs on, and which of OPERATOR_FIELDS it acted on: one rule for a call and a text turn (`what` names
+        which, in a refusal).
 
         `operator`: the request carried an operator key. Only then are `harness` (the configuration) and
         `upstream` (the way to the provider) read; from any other caller they are fields this server does not act
@@ -333,7 +353,8 @@ class Server:
         elif model not in self.models:
             raise UhpError(422, "model_unavailable", f"This server does not run {model!r}.", param="model",
                            detail={"available": list(self.models)})
-        return session, h, credentials, model
+        handed = ({"harness"} if given is not None else set()) | ({"upstream"} if upstream is not None else set())
+        return session, h, credentials, model, handed
 
     def _handed_harness(self, given) -> HarnessConfig:
         """The configuration an operator hands one call or text turn: a harness file's fields, taken as written."""
@@ -363,12 +384,15 @@ class Server:
             raise UhpError(400, "invalid_input", "input has no text.", param="input")
         meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
         prev = body.get("previous_response_id")
-        session, h, credentials, model = self._place(body, operator, "turn", "This session is already running a task.")
+        self._sweep()
+        session, h, credentials, model, handed = self._place(body, operator, "turn", "This session is already running a task.")
         if credentials is None:
             raise UhpError(503, "server_unavailable", "This server has no model connection configured.", etype="server_error")
         if session is None:
-            session = Session(id=_rid("hsess"), harness=h)
+            session = Session(id=_rid("hsess"), harness=h, handed="harness" in handed)
             self.sessions[session.id] = session
+        session.expires = session.expires or bool(handed)
+        self.finished.pop(session.id, None)                 # running again: not finished
         ignored = sorted(k for k in body if k not in ACTED_ON | (OPERATOR_FIELDS if operator else set()))
         metadata = {**{k: v for k, v in meta.items() if k != "harness_id"}, "session_id": session.id,
                     "harness_id": harness_id(session.harness)}
@@ -377,6 +401,7 @@ class Server:
         task = Task(id=_rid("resp"), session=session, model=model, created_at=int(time.time()),
                     previous_response_id=str(prev) if prev else None, store=bool(body.get("store", True)), metadata=metadata)
         self.tasks[task.id] = task
+        session.task_ids.append(task.id)
         session.running = task.id
         queue: asyncio.Queue | None = None
         if subscribe:                                  # before the turn starts, so no event is missed
@@ -387,13 +412,15 @@ class Server:
         instructions = session.harness.instructions
         if isinstance(body.get("instructions"), str) and body["instructions"].strip():
             instructions = f"{instructions}\n\n{body['instructions']}".strip()
-        task.runner = asyncio.create_task(self._run(task, credentials, earlier, text, instructions, max_step, timeout))
+        task.runner = asyncio.create_task(self._run(task, credentials, "upstream" in handed, earlier, text, instructions,
+                                                    max_step, timeout))
         return task, queue
 
-    async def _run(self, task: Task, credentials: Credentials, earlier: list[dict], text: str, instructions: str,
-                   max_step: int | None, timeout: float | None) -> None:
-        """`credentials` are this turn's way to the provider: an operator's upstream, held for this turn only, or
-        this server's own. `earlier` is the conversation the request's input carried, after the session's own."""
+    async def _run(self, task: Task, credentials: Credentials, handed_upstream: bool, earlier: list[dict], text: str,
+                   instructions: str, max_step: int | None, timeout: float | None) -> None:
+        """`credentials` are this turn's way to the provider: an operator's upstream, held for this turn only and
+        forgotten when it ends (`handed_upstream`), or this server's own. `earlier` is the conversation the request's
+        input carried, after the session's own."""
         session = task.session
         executor = ToolExecutor(session.harness)
         conn = None
@@ -422,6 +449,11 @@ class Server:
             if conn is not None:
                 await credentials.release(conn)
             await executor.close()
+            # what an operator handed for this turn alone goes as soon as it is over, however it ended
+            if handed_upstream:
+                credentials.forget()
+            if session.handed:
+                _drop_secrets(session.harness)
         if task.cancelled.is_set() and result.status != "failed":
             result.status = "cancelled"
         if result.output and len(result.output) >= len(task.output):
@@ -438,6 +470,9 @@ class Server:
             session.items += earlier + [user_item] + [dict(i) for i in task.output]
         session.last_response_id = task.id
         session.running = None
+        if session.expires:
+            self.finished[session.id] = self.clock()
+            self._sweep()
         terminal = {"completed": "response.completed", "incomplete": "response.incomplete"}.get(task.status, "response.failed")
         task.publish({"type": terminal, "response": task.to_dict()})
         task.done.set()
@@ -468,8 +503,9 @@ class Server:
     def create_call(self, body: dict, base: str, operator: bool = False) -> dict:
         """`base` is the server's own URL as the client reached it (scheme and host). `operator`: the request
         carried an operator key, so it may bring this call's `harness` and `upstream` (`_place`)."""
-        session, h, credentials, model = self._place(body, operator, "call",
-                                                     "This session is already running a task or a call.")
+        self._sweep()
+        session, h, credentials, model, handed = self._place(body, operator, "call",
+                                                             "This session is already running a task or a call.")
         transport = str(body.get("transport") or "websocket")
         transports = ["websocket"] + (["webrtc"] if webrtc.available() else [])
         if transport not in transports:
@@ -477,10 +513,11 @@ class Server:
         if credentials is None:
             raise UhpError(503, "server_unavailable", "This server has no model connection configured.", etype="server_error")
         if session is None:
-            session = Session(id=_rid("hsess"), harness=h, kind="realtime")
+            session = Session(id=_rid("hsess"), harness=h, kind="realtime", handed="harness" in handed)
             self.sessions[session.id] = session
         else:
             session.kind = "realtime"
+            self.finished.pop(session.id, None)            # a session with a call is never dropped
         token = secrets.token_urlsafe(32)
         call = Call(session=session, model=model, token=token, token_expires=time.time() + CONNECT_TOKEN_TTL_S,
                     transport=transport, credentials=credentials)
@@ -602,6 +639,11 @@ class Server:
             call.session.items += [dict(i) for i in t.input] + [dict(i) for i in t.output]
         if call.record.turns:
             call.session.last_response_id = call.record.turns[-1].id
+        # what an operator handed for this call alone goes as soon as it is over; the record stays as it was
+        if call.credentials is not None and call.credentials is not self.credentials:
+            call.credentials.forget()
+        if call.session.handed:
+            _drop_secrets(call.session.harness)
         call.record.event({"type": "realtime.session.ended", "reason": reason,
                            "ignored_device_events": call.record.ignored_device_events})
         call.closed.set()
@@ -625,7 +667,25 @@ class Server:
             d["last_response_id"] = call.record.turns[-1].id if call.record.turns else None
         return d
 
+    def _sweep(self) -> None:
+        """Drop the expiring sessions whose last turn ended `finished_ttl_s` ago, and the oldest past `finished_max`,
+        with their responses. A session is in `finished` only while it has nothing running and no call: a turn
+        or a call that starts on it takes it out."""
+        now = self.clock()
+        while self.finished:
+            sid, ended = next(iter(self.finished.items()))
+            if len(self.finished) <= self.finished_max and now - ended < self.finished_ttl_s:
+                return
+            del self.finished[sid]
+            s = self.sessions.get(sid)
+            if s is None or s.running is not None or sid in self.calls:
+                continue
+            del self.sessions[sid]
+            for tid in s.task_ids:
+                self.tasks.pop(tid, None)
+
     def session(self, sid: str) -> Session:
+        self._sweep()
         s = self.sessions.get(sid)
         if s is None:
             raise UhpError(404, "session_not_found", "No session with that id.", param="session_id")
@@ -665,6 +725,7 @@ class Server:
         return None
 
     def get(self, rid: str) -> Task:
+        self._sweep()
         t = self.tasks.get(rid)
         if t is None:
             raise UhpError(404, "response_not_found", "No response with that id.", param="response_id")
