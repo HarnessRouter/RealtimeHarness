@@ -6,6 +6,7 @@ deleted, followed or called from, the same 404 with the same body, and no upstre
 import asyncio
 import contextlib
 import hashlib
+import re
 import hmac
 import logging
 
@@ -164,7 +165,8 @@ def test_a_token_is_compared_with_every_key_as_bytes_in_constant_time(monkeypatc
 
 
 def test_a_key_id_is_k_and_12_hex_digits_of_the_keys_sha256_and_never_the_key():
-    assert key_id(A) == "k_" + hashlib.sha256(A.encode()).hexdigest()[:12]
+    assert re.fullmatch(r"k_[0-9a-f]{12}", key_id(A)) and key_id(A) == key_id(A)           # the same for a key, always
+    assert key_id(A) != "k_" + hashlib.sha256(A.encode()).hexdigest()[:12]                # not made from the key
     assert len(key_id(A)) == 14 and key_id(A) != key_id(B) and A not in key_id(A)
 
 

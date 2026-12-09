@@ -11,7 +11,6 @@ front of it (HarnessRouter) keeps the durable one.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import json
 import os
@@ -80,10 +79,18 @@ def harness_id(h: HarnessConfig) -> str:
     return h.id if h.id.startswith("chrn_") else f"chrn_{h.id}"
 
 
+_KEY_IDS: dict[str, str] = {}
+
+
 def key_id(key: str) -> str:
-    """A key's id: `k_` and the first 12 hex digits of its SHA-256. It names which key made a session, and is not the
-    key: a session keeps this, never the key."""
-    return "k_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    """A key's id in this process: `k_` and 12 random hex digits, given to a key the first time it is named and kept for
+    it until the process ends. It names which key made a session (sessions live in this process only) and is not made
+    from the key, so it says nothing about it: a session keeps this, never the key. Only keys the server was configured
+    with are named here, after the token matched one."""
+    kid = _KEY_IDS.get(key)
+    if kid is None:
+        kid = _KEY_IDS.setdefault(key, "k_" + secrets.token_hex(6))
+    return kid
 
 
 def matching_key(token: str, keys) -> str | None:
