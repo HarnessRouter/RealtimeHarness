@@ -22,7 +22,7 @@ from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
-from .call import CallRecord, run_call
+from .call import TYPED_MAX, CallRecord, run_call
 from . import webrtc
 from .device import DeviceLink
 from .config import ConfigError, HarnessConfig
@@ -37,9 +37,17 @@ DEFAULT_MODEL = "gpt-realtime-2.1"
 TERMINAL = {"completed", "failed", "incomplete", "cancelled"}
 KEEPALIVE_S = 15
 # Request fields this server acts on; anything else a request carries is ignored and named in
-# metadata.ignored_fields (Tasks §1.1). `tools` and `include` are reserved and always ignored.
+# metadata.ignored_fields (Tasks §1.1). `tools` and `include` are reserved and always ignored. An operator's
+# request also acts on OPERATOR_FIELDS (Server._place).
 ACTED_ON = {"input", "model", "metadata", "stream", "previous_response_id", "instructions", "store",
             "background", "max_step", "timeout_seconds"}
+OPERATOR_FIELDS = {"harness", "upstream"}
+# What one text turn's input may hold. The new message is held to what a caller may type on a call (TYPED_MAX,
+# 4,000 characters); a call cuts a longer one, and a request is refused instead, as it can be told why. The
+# conversation an input carries before it (`_turn_input`) is bounded as a whole: its items are counted before any
+# is read, and its characters with the new message's.
+INPUT_ITEMS_MAX = 200
+INPUT_TEXT_MAX = 64000
 STATUS_HTTP = {"invalid_request_error": 400, "authentication_error": 401, "permission_error": 403,
                "rate_limit_error": 429, "harness_error": 500, "server_error": 500}
 
@@ -176,14 +184,10 @@ class StreamListener(Listener):
         self.task.publish({"type": "response.output_item.done", "output_index": idx, "item": dict(item)})
 
 
-def _input_text(inp) -> str:
-    """A request's input as the user's text: a string, or input items whose input_text parts are joined."""
-    if isinstance(inp, str):
-        return inp
-    if not isinstance(inp, list):
-        raise UhpError(400, "invalid_input", "input is a string or a list of input items.", param="input")
+def _input_text(items: list) -> str:
+    """Input items as the user's text: their input_text parts, joined."""
     parts: list[str] = []
-    for it in inp:
+    for it in items:
         if not isinstance(it, dict):
             continue
         content = it.get("content")
@@ -196,12 +200,60 @@ def _input_text(inp) -> str:
     return "\n".join(p for p in parts if p)
 
 
+def _message_text(it: dict) -> str:
+    content = it.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(str(p.get("text") or "") for p in content
+                       if isinstance(p, dict) and p.get("type") in ("input_text", "output_text", "text"))
+    return ""
+
+
+def _turn_input(inp) -> tuple[list[dict], str]:
+    """A request's input: the earlier conversation it carries, as the session's items, and the user's new text.
+
+    A string is the new text. In a list of input items, what follows the last assistant message is the new text,
+    read as before (its input_text parts, joined); the user and assistant messages up to that one are the
+    conversation so far, so a client that keeps its own transcript can continue a conversation this server no
+    longer holds, with no previous_response_id. A list with no assistant message is all new text, as it always
+    was. Items that are not messages (a tool call, its output) are not read, as before."""
+    if isinstance(inp, str):
+        text = inp
+        earlier: list[dict] = []
+    elif isinstance(inp, list):
+        if len(inp) > INPUT_ITEMS_MAX:
+            raise UhpError(400, "invalid_input", f"input holds at most {INPUT_ITEMS_MAX} items.", param="input")
+        cut = next((i + 1 for i in range(len(inp) - 1, -1, -1)
+                    if isinstance(inp[i], dict) and inp[i].get("role") == "assistant"), 0)
+        earlier = []
+        for it in inp[:cut]:
+            if not isinstance(it, dict) or it.get("type", "message") != "message":
+                continue
+            role = it.get("role") or "user"
+            if role not in ("user", "assistant"):
+                raise UhpError(400, "invalid_input", "The conversation in input holds user and assistant messages; "
+                               "a turn's own instructions go in instructions.", param="input")
+            said = _message_text(it)
+            if said:
+                earlier.append({"id": _rid("msg"), "type": "message", "role": role, "status": "completed",
+                                "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": said}]})
+        text = _input_text(inp[cut:])
+    else:
+        raise UhpError(400, "invalid_input", "input is a string or a list of input items.", param="input")
+    if len(text) > TYPED_MAX:
+        raise UhpError(400, "invalid_input", f"The new message in input is at most {TYPED_MAX} characters.", param="input")
+    if len(text) + sum(len(i["content"][0]["text"]) for i in earlier) > INPUT_TEXT_MAX:
+        raise UhpError(400, "invalid_input", f"input holds at most {INPUT_TEXT_MAX} characters in all.", param="input")
+    return earlier, text
+
+
 class Server:
     def __init__(self, harnesses: list[HarnessConfig], credentials: Credentials | None, api_keys: set[str],
                  models: list[str] | None = None, operator_keys: set[str] | None = None):
         # An operator key is the key of a server this harness works for (HarnessRouter). It is an API key
-        # that may also hand a call its configuration and its provider connection (create_call); a server
-        # with one needs no harness of its own.
+        # that may also hand a call or a text turn its configuration and its provider connection (_place); a
+        # server with one needs no harness of its own.
         self.operator_keys = set(operator_keys or ())
         if not harnesses and not self.operator_keys:
             raise ValueError("a server needs at least one harness")
@@ -246,29 +298,78 @@ class Server:
         ok = self.credentials is not None
         return [{"id": m, "available": ok, "backend": BASE} for m in self.models]
 
+    # ── what a call or a text turn runs with ─────────────────────────────────────────────────
+    def _place(self, body: dict, operator: bool, what: str, busy: str) -> tuple[Session | None, HarnessConfig,
+                                                                                Credentials | None, str]:
+        """The session a request continues (None for a new one), and the harness, the provider connection and the
+        model it runs on: one rule for a call and a text turn (`what` names which, in a refusal).
+
+        `operator`: the request carried an operator key. Only then are `harness` (the configuration) and
+        `upstream` (the way to the provider) read; from any other caller they are fields this server does not act
+        on, named in metadata.ignored_fields like any other. So the configuration stays its owner's: the server
+        the harness works for, never its caller (design §2.1)."""
+        meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+        prev = body.get("previous_response_id")
+        given = body.get("harness") if operator and body.get("harness") is not None else None
+        upstream = body.get("upstream") if operator and body.get("upstream") is not None else None
+        if given is not None and prev:
+            raise UhpError(400, "invalid_input", f"A {what} that continues a session keeps that session's harness.",
+                           param="harness")
+        session = self.continued(str(prev), meta) if prev else None
+        if session is not None and (session.running is not None or self.live_call(session)):
+            raise UhpError(409, "session_busy", busy)
+        if given is not None:
+            h = self._handed_harness(given)
+        else:
+            h = session.harness if session is not None else self.harness(str(meta.get("harness_id") or self.default_harness))
+        credentials = self._handed_upstream(upstream) if upstream is not None else self.credentials
+        model = str(body.get("model") or h.default_model or self.models[0])
+        if upstream is not None:
+            # The operator brings the way to the provider, so the model is the operator's to choose: this server's
+            # own list says what its own credentials run, and a model the operator's provider does not run is
+            # refused there, at the first connection.
+            if not model.strip() or len(model) > 200:
+                raise UhpError(400, "invalid_input", f"model names the {what}'s realtime model.", param="model")
+        elif model not in self.models:
+            raise UhpError(422, "model_unavailable", f"This server does not run {model!r}.", param="model",
+                           detail={"available": list(self.models)})
+        return session, h, credentials, model
+
+    def _handed_harness(self, given) -> HarnessConfig:
+        """The configuration an operator hands one call or text turn: a harness file's fields, taken as written."""
+        if not isinstance(given, dict):
+            raise UhpError(400, "invalid_input", "harness is an object: a harness file's fields.", param="harness")
+        try:
+            return HarnessConfig.from_dict(given, env=False)
+        except (ConfigError, TypeError, ValueError) as e:
+            raise UhpError(400, "invalid_input", f"harness: {e}", param="harness") from None
+
+    def _handed_upstream(self, given) -> Credentials:
+        if not isinstance(given, dict):
+            raise UhpError(400, "invalid_input", "upstream is an object: {url, token}.", param="upstream")
+        try:
+            return ServerCall(str(given.get("url") or ""), str(given.get("token") or ""))
+        except CredentialError as e:
+            raise UhpError(400, "invalid_input", f"upstream: {e}", param="upstream") from None
+
     # ── tasks ────────────────────────────────────────────────────────────────────────────────
-    async def create(self, body: dict, subscribe: bool = False) -> tuple[Task, asyncio.Queue | None]:
+    async def create(self, body: dict, subscribe: bool = False, operator: bool = False) -> tuple[Task, asyncio.Queue | None]:
+        """A text turn. `operator` as for a call (`_place`): an operator's request may bring the turn's `harness` and
+        `upstream`, and the turn then runs on them, on this server's own harness file and credentials otherwise."""
         if "input" not in body:
             raise UhpError(400, "invalid_input", "input is required.", param="input")
-        text = _input_text(body.get("input"))
+        earlier, text = _turn_input(body.get("input"))
         if not text.strip():
             raise UhpError(400, "invalid_input", "input has no text.", param="input")
         meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
         prev = body.get("previous_response_id")
-        session = self.continued(str(prev), meta) if prev else None
+        session, h, credentials, model = self._place(body, operator, "turn", "This session is already running a task.")
+        if credentials is None:
+            raise UhpError(503, "server_unavailable", "This server has no model connection configured.", etype="server_error")
         if session is None:
-            h = self.harness(str(meta.get("harness_id") or self.default_harness))
             session = Session(id=_rid("hsess"), harness=h)
             self.sessions[session.id] = session
-        if session.running is not None or self.live_call(session):
-            raise UhpError(409, "session_busy", "This session is already running a task.")
-        model = str(body.get("model") or session.harness.default_model or self.models[0])
-        if model not in self.models:
-            raise UhpError(422, "model_unavailable", f"This server does not run {model!r}.", param="model",
-                           detail={"available": list(self.models)})
-        if self.credentials is None:
-            raise UhpError(503, "server_unavailable", "This server has no model connection configured.", etype="server_error")
-        ignored = sorted(k for k in body if k not in ACTED_ON)
+        ignored = sorted(k for k in body if k not in ACTED_ON | (OPERATOR_FIELDS if operator else set()))
         metadata = {**{k: v for k, v in meta.items() if k != "harness_id"}, "session_id": session.id,
                     "harness_id": harness_id(session.harness)}
         if ignored:
@@ -286,10 +387,13 @@ class Server:
         instructions = session.harness.instructions
         if isinstance(body.get("instructions"), str) and body["instructions"].strip():
             instructions = f"{instructions}\n\n{body['instructions']}".strip()
-        task.runner = asyncio.create_task(self._run(task, text, instructions, max_step, timeout))
+        task.runner = asyncio.create_task(self._run(task, credentials, earlier, text, instructions, max_step, timeout))
         return task, queue
 
-    async def _run(self, task: Task, text: str, instructions: str, max_step: int | None, timeout: float | None) -> None:
+    async def _run(self, task: Task, credentials: Credentials, earlier: list[dict], text: str, instructions: str,
+                   max_step: int | None, timeout: float | None) -> None:
+        """`credentials` are this turn's way to the provider: an operator's upstream, held for this turn only, or
+        this server's own. `earlier` is the conversation the request's input carried, after the session's own."""
         session = task.session
         executor = ToolExecutor(session.harness)
         conn = None
@@ -298,8 +402,8 @@ class Server:
         result = TurnResult(status="failed", error={"code": "harness_error", "message": "The turn did not run."})
         try:
             await executor.open()
-            conn = await self.credentials.connect(task.model)
-            turn = run_text_turn(conn, instructions=instructions, executor=executor, history=list(session.items),
+            conn = await credentials.connect(task.model)
+            turn = run_text_turn(conn, instructions=instructions, executor=executor, history=list(session.items) + earlier,
                                  text=text, listener=StreamListener(task), cancelled=task.cancelled, max_step=max_step)
             if timeout:
                 try:
@@ -316,7 +420,7 @@ class Server:
             result = TurnResult(status="failed", error={"code": "harness_error", "message": f"The turn failed ({type(e).__name__})."})
         finally:
             if conn is not None:
-                await self.credentials.release(conn)
+                await credentials.release(conn)
             await executor.close()
         if task.cancelled.is_set() and result.status != "failed":
             result.status = "cancelled"
@@ -331,7 +435,7 @@ class Server:
         if result.status == "incomplete" and task.incomplete_details is None:
             task.incomplete_details = {"reason": "max_step"}
         if result.status in ("completed", "incomplete"):
-            session.items += [user_item] + [dict(i) for i in task.output]
+            session.items += earlier + [user_item] + [dict(i) for i in task.output]
         session.last_response_id = task.id
         session.running = None
         terminal = {"completed": "response.completed", "incomplete": "response.incomplete"}.get(task.status, "response.failed")
@@ -361,55 +465,11 @@ class Server:
         return call is not None and call.status in ("connecting", "live")
 
     # ── realtime calls (design §6.2) ─────────────────────────────────────────────────────────
-    def _call_harness(self, given) -> HarnessConfig:
-        """The configuration an operator hands one call: a harness file's fields, taken as written."""
-        if not isinstance(given, dict):
-            raise UhpError(400, "invalid_input", "harness is an object: a harness file's fields.", param="harness")
-        try:
-            return HarnessConfig.from_dict(given, env=False)
-        except (ConfigError, TypeError, ValueError) as e:
-            raise UhpError(400, "invalid_input", f"harness: {e}", param="harness") from None
-
-    def _call_upstream(self, given) -> Credentials:
-        if not isinstance(given, dict):
-            raise UhpError(400, "invalid_input", "upstream is an object: {url, token}.", param="upstream")
-        try:
-            return ServerCall(str(given.get("url") or ""), str(given.get("token") or ""))
-        except CredentialError as e:
-            raise UhpError(400, "invalid_input", f"upstream: {e}", param="upstream") from None
-
     def create_call(self, body: dict, base: str, operator: bool = False) -> dict:
-        """`base` is the server's own URL as the client reached it (scheme and host).
-
-        `operator`: the request carried an operator key. Only then are `harness` (this call's configuration)
-        and `upstream` (this call's way to the provider) read; from any other caller they are fields this
-        server does not act on, named in metadata.ignored_fields like any other. So the configuration stays
-        its owner's: the server the harness works for, never the caller of a call (design §2.1)."""
-        meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
-        prev = body.get("previous_response_id")
-        given = body.get("harness") if operator and body.get("harness") is not None else None
-        upstream = body.get("upstream") if operator and body.get("upstream") is not None else None
-        if given is not None and prev:
-            raise UhpError(400, "invalid_input", "A call that continues a session keeps that session's harness.",
-                           param="harness")
-        session = self.continued(str(prev), meta) if prev else None
-        if session is not None and (session.running is not None or self.live_call(session)):
-            raise UhpError(409, "session_busy", "This session is already running a task or a call.")
-        if given is not None:
-            h = self._call_harness(given)
-        else:
-            h = session.harness if session is not None else self.harness(str(meta.get("harness_id") or self.default_harness))
-        credentials = self._call_upstream(upstream) if upstream is not None else self.credentials
-        model = str(body.get("model") or h.default_model or self.models[0])
-        if upstream is not None:
-            # The operator brings the call's way to the provider, so the model is the operator's to choose: this
-            # server's own list says what its own credentials run, and a model the operator's provider does not
-            # run is refused there, at the first connection.
-            if not model.strip() or len(model) > 200:
-                raise UhpError(400, "invalid_input", "model names the call's realtime model.", param="model")
-        elif model not in self.models:
-            raise UhpError(422, "model_unavailable", f"This server does not run {model!r}.", param="model",
-                           detail={"available": list(self.models)})
+        """`base` is the server's own URL as the client reached it (scheme and host). `operator`: the request
+        carried an operator key, so it may bring this call's `harness` and `upstream` (`_place`)."""
+        session, h, credentials, model = self._place(body, operator, "call",
+                                                     "This session is already running a task or a call.")
         transport = str(body.get("transport") or "websocket")
         transports = ["websocket"] + (["webrtc"] if webrtc.available() else [])
         if transport not in transports:
@@ -427,7 +487,7 @@ class Server:
         call.record = CallRecord(session.id, harness_id(h), model, call.publish)
         self.calls[session.id] = call
         self.tokens[token] = session.id
-        acted_on = {"model", "metadata", "transport", "voice", "previous_response_id"} | ({"harness", "upstream"} if operator else set())
+        acted_on = {"model", "metadata", "transport", "voice", "previous_response_id"} | (OPERATOR_FIELDS if operator else set())
         ignored = sorted(k for k in body if k not in acted_on)
         if transport == "websocket":
             base = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
@@ -775,7 +835,7 @@ def create_app(server: Server) -> FastAPI:
     async def responses(request: Request):
         async def h():
             body = await json_body(request)
-            task, queue = await server.create(body, subscribe=bool(body.get("stream")))
+            task, queue = await server.create(body, subscribe=bool(body.get("stream")), operator=operator(request))
             if queue is not None:
                 return StreamingResponse(server.stream(task, queue), media_type="text/event-stream",
                                          headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

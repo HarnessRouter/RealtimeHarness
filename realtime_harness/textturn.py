@@ -6,6 +6,10 @@ other base. One turn is one WebSocket connection: the harness's configuration fi
 instructions, text output, the tools), then the session's earlier items, then the ask. Every function call
 the model makes is run by the tool executor and answered before the model continues, as on a call. The
 turn ends when the model answers without calling a tool.
+
+The answer is text whatever the connection was opened with: a credential a server mints for a call can carry a
+session set up for audio, so the turn asks for text on the session and again on every response it creates (the
+response's own `output_modalities`, which a call's responses carry too), and never relies on the credential.
 """
 from __future__ import annotations
 
@@ -23,6 +27,7 @@ from .tools import ToolExecutor
 
 OPEN_TIMEOUT_S = 15
 EVENT_TIMEOUT_S = 120           # no event from the provider for this long ends the turn as failed
+TEXT_OUT = ["text"]
 
 
 def item_id(prefix: str) -> str:
@@ -50,7 +55,11 @@ class Listener:
 def _add_usage(total: dict | None, u: dict | None) -> dict | None:
     """The provider's usage, summed over the turn's model responses, in UHP's names, with its image tokens as a
     call records them (`openai_image_usage`). None when the provider reported none: a fabricated zero would read
-    as a free turn."""
+    as a free turn.
+
+    A text turn's tokens are text, so its usage has no audio count. Audio the provider did count anyway (a
+    response that came back as speech) is `input_audio_tokens` and `output_audio_tokens`, as on a call, so it is
+    never billed as text; a count of zero is no key."""
     if not isinstance(u, dict):
         return total
     total = dict(total or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0})
@@ -60,6 +69,11 @@ def _add_usage(total: dict | None, u: dict | None) -> dict | None:
     total["cache_read_tokens"] += int(((u.get("input_token_details") or {}).get("cached_tokens")) or 0)
     for k, v in openai_image_usage(u).items():
         total[k] = total.get(k, 0) + v
+    for k, details in (("input_audio_tokens", "input_token_details"), ("output_audio_tokens", "output_token_details")):
+        d = u.get(details)
+        n = int((d.get("audio_tokens") if isinstance(d, dict) else 0) or 0)
+        if n:
+            total[k] = total.get(k, 0) + n
     return total
 
 
@@ -116,7 +130,7 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
         created = await until("session.created")
         result.model = str((created.get("session") or {}).get("model") or "")
         await send({"type": "session.update", "session": {
-            "type": "realtime", "instructions": instructions, "output_modalities": ["text"],
+            "type": "realtime", "instructions": instructions, "output_modalities": TEXT_OUT,
             "tools": executor.functions(), "tool_choice": "auto"}})
         await until("session.updated")
         for ev in history_events(history):
@@ -125,7 +139,7 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
                                                                   "content": [{"type": "input_text", "text": text}]}})
         steps = 0
         while True:
-            await send({"type": "response.create"})
+            await send({"type": "response.create", "response": {"output_modalities": TEXT_OUT}})
             outcome, calls = await _one_response(next_event, send, listener, result, cancelled)
             if outcome != "completed":
                 result.status = outcome

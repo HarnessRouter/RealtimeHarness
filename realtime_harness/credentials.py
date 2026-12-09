@@ -193,7 +193,8 @@ class ServerCall(Credentials):
     server's own doing, so there is nothing to release.
 
     The URL and the token arrive in the request that creates the call, from a caller this harness trusts
-    with its configuration (uhp.Server's operator keys). Neither is stored beyond the call or logged."""
+    with its configuration (uhp.Server's operator keys). Neither is stored beyond the call or logged. A text turn
+    an operator creates gets its connection the same way, for that turn alone."""
 
     def __init__(self, url: str, token: str):
         u = urllib.parse.urlsplit(str(url or ""))

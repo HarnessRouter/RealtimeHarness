@@ -6,8 +6,8 @@ The server's API keys come from RTH_API_KEYS or RTH_API_KEYS_FILE; the provider 
 environment (realtime_harness/credentials.py): a HarnessRouter server's mint, Azure OpenAI, or OpenAI.
 
 Behind a server that places the calls (HarnessRouter), RTH_OPERATOR_KEYS or RTH_OPERATOR_KEYS_FILE holds
-that server's key. Each call it creates brings its own configuration and its own provider connection, so
-such a harness needs neither a harness file nor provider credentials of its own:
+that server's key. Each call or text turn it creates brings its own configuration and its own provider
+connection, so such a harness needs neither a harness file nor provider credentials of its own:
 
     rth serve [--host 127.0.0.1] [--port 8790]
 """

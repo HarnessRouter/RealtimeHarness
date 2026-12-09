@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.7/realtime_harness-0.2.7-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.2.8/realtime_harness-0.2.8-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -359,6 +359,10 @@ POST /v1/realtime/sessions        Authorization: Bearer <operator key>
   read from the environment in a harness **file**, never in a request.
 - `upstream` is where this call gets its provider connection. Each connection the call opens POSTs there with
   the token and gets a short-lived credential back, so the provider key stays on the server.
+- A text turn takes the same two fields, by the same rules: `POST /v1/responses` with `input`, `model`, `harness`
+  and `upstream` runs one typed turn on that configuration, through that upstream, and answers in text whatever
+  the credential was minted for. A turn or a call that continues a session (`previous_response_id`) keeps that
+  session's harness, and may bring an `upstream` of its own.
 - From any caller without an operator key, both fields are ignored and named in `metadata.ignored_fields`.
 
 HarnessRouter's gateway places its calls this way ([In HarnessRouter](#in-harnessrouter)).
@@ -367,7 +371,10 @@ HarnessRouter's gateway places its calls this way ([In HarnessRouter](#in-harnes
 
 Everything a UHP Core server serves: `/v1/uhp`, `/v1/harnesses`, `/v1/models`, `/v1/responses` in blocking,
 streaming and background modes, sessions by `previous_response_id`, and cancellation. A text turn runs on the
-same realtime model, with the same tools. A call adds these endpoints (design §6.2):
+same realtime model, with the same tools. Its `input` is the new message (at most 4,000 characters, what a caller
+may type on a call), and in a list of input items the user and assistant messages up to the last assistant one
+are the conversation so far, so a client can continue a conversation the server no longer holds (at most 200
+items and 64,000 characters in all). A call adds these endpoints (design §6.2):
 
 | Endpoint | What it does |
 |---|---|
@@ -401,7 +408,8 @@ start from any turn, with what each side said as the model's context.
 ## Security model
 
 - **Two kinds of key.** An API key (`RTH_API_KEYS`) makes and follows calls and runs text turns. An operator key
-  (`RTH_OPERATOR_KEYS`) is an API key that may also hand a call its configuration and its way to the provider.
+  (`RTH_OPERATOR_KEYS`) is an API key that may also hand a call or a text turn its configuration and its way to
+  the provider.
   Give an operator key only to the server that places calls: whoever holds it decides what a call's model is told
   and which tool servers it reaches.
 - **The device holds no key.** It connects with a one-time connect token, good for one connection within a
