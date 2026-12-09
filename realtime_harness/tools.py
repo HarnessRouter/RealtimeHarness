@@ -31,7 +31,7 @@ _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DESCRIPTION_MAX = 1024          # characters of a tool description handed to a speech model
 OUTPUT_MAX = 16000              # characters of a tool result handed back for the model to speak from
 CONNECT_TIMEOUT_S = 10
-CALL_ID_META = "io.harnessrouter/tool_call_id"     # the `_meta` key of a tools/call's function call id
+CALL_ID_META = "ai.harnessrouter/tool_call_id"     # the `_meta` key of a tools/call's function call id
 
 
 @dataclass

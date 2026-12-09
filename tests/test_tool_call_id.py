@@ -1,5 +1,5 @@
 """A tool server is told which function call it runs: each tools/call carries the provider's id for that function
-call as `_meta["io.harnessrouter/tool_call_id"]`, on a call and in a text turn, on either wire. A call the provider
+call as `_meta["ai.harnessrouter/tool_call_id"]`, on a call and in a text turn, on either wire. A call the provider
 gave no id carries none, never one made up here; the same function call run again carries the same id."""
 import asyncio
 import contextlib
@@ -19,7 +19,7 @@ from realtime_harness.config import HarnessConfig, McpServer
 from realtime_harness.tools import ToolExecutor
 from test_gemini_call import loopback  # noqa: F401  # Google's client dials the scripted Gemini over plain ws://
 
-META = "io.harnessrouter/tool_call_id"
+META = "ai.harnessrouter/tool_call_id"
 
 
 class ToolServer:
