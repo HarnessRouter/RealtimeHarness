@@ -416,6 +416,9 @@ start from any turn, with what each side said as the model's context.
   the provider.
   Give an operator key only to the server that places calls: whoever holds it decides what a call's model is told
   and which tool servers it reaches.
+- **A session answers only the key that made it.** Only that key reads it, continues it, cancels it or follows its
+  events; any other key, an API key or an operator key, gets the same 404 as for an id the server never had, so on
+  a server with two API keys one cannot read or continue the other's sessions.
 - **The device holds no key.** It connects with a one-time connect token, good for one connection within a
   minute, then with resume tokens. A device can narrow a call (mute, cancel the answer, hang up) and nothing
   else.

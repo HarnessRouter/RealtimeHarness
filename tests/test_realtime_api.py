@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from realtime_harness.config import HarnessConfig
 from realtime_harness.credentials import Connection, Credentials
-from realtime_harness.uhp import Server, UhpError, create_app
+from realtime_harness.uhp import Server, UhpError, create_app, key_id
 
 KEY = "test-key"
 H = {"Authorization": f"Bearer {KEY}"}
@@ -88,7 +88,7 @@ def test_a_call_and_the_text_around_it_are_one_session():
     assert r.status_code == 409 and r.json()["error"]["code"] == "session_busy"
     # hung up: a text turn continues the call's session, and the call's turn is readable as a response
     c.post(f"/v1/sessions/{s['id']}/cancel", headers=H)
-    assert server.continued(turn_id, {}) is call.session
+    assert server.continued(turn_id, {}, key_id(KEY)) is call.session
     assert [i["type"] for i in call.session.items] == ["message", "message"]          # the call joined the history
     assert c.get(f"/v1/responses/{turn_id}", headers=H).json()["output"][0]["content"][0]["text"] == "It is clear."
     # a new call can start from the same turn, in the same session

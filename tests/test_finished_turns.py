@@ -144,14 +144,14 @@ def test_finished_operator_turns_are_dropped_by_count_the_oldest_first_and_by_ag
             ids = [(await c.post("/v1/responses", headers=HOP, json=op())).json()["id"] for _ in range(3)]
             mine = (await c.post("/v1/responses", headers=H, json={"input": "Hello"})).json()["id"]   # not an operator's
 
-            async def read(rids):
-                return [(await c.get(f"/v1/responses/{r}", headers=H)).status_code for r in rids]
+            async def read(rids, headers=HOP):                    # each read with the key that made it
+                return [(await c.get(f"/v1/responses/{r}", headers=headers)).status_code for r in rids]
             by_count = await read(ids)
             now[0] += TTL - 1
             young = await read(ids[1:])
             now[0] += 1
             old = await read(ids[1:])
-            return server, by_count, young, old, await read([mine])
+            return server, by_count, young, old, await read([mine], H)
     server, by_count, young, old, mine = asyncio.run(go())
     assert by_count == [404, 200, 200]                   # a third finished session: the oldest goes
     assert young == [200, 200] and old == [404, 404]     # the rest go FINISHED_TTL_S after their turn ended
@@ -171,13 +171,13 @@ def test_a_session_with_a_running_turn_or_a_call_is_never_dropped(monkeypatch):
                 await asyncio.sleep(0.01)
             now[0] += 10 * TTL
             server.finished_max = 0                          # past every bound
-            while_running = [(await c.get(f"/v1/responses/{r['id']}", headers=H)).status_code for r in (first, again)]
+            while_running = [(await c.get(f"/v1/responses/{r['id']}", headers=HOP)).status_code for r in (first, again)]
             while True:
-                r = await c.get(f"/v1/responses/{again['id']}", headers=H)
+                r = await c.get(f"/v1/responses/{again['id']}", headers=HOP)
                 if r.status_code != 200 or r.json()["status"] != "in_progress":
                     break
                 await asyncio.sleep(0.05)
-            once_over = (await c.get(f"/v1/responses/{again['id']}", headers=H)).status_code
+            once_over = (await c.get(f"/v1/responses/{again['id']}", headers=HOP)).status_code
 
             server.finished_max = uhp.FINISHED_MAX
             third = (await c.post("/v1/responses", headers=HOP, json=op())).json()
@@ -185,10 +185,10 @@ def test_a_session_with_a_running_turn_or_a_call_is_never_dropped(monkeypatch):
                                 json={"previous_response_id": third["id"], "upstream": UPSTREAM})
             now[0] += 10 * TTL
             server.finished_max = 0
-            with_a_call = (await c.get(f"/v1/responses/{third['id']}", headers=H)).status_code
+            with_a_call = (await c.get(f"/v1/responses/{third['id']}", headers=HOP)).status_code
             await c.post(f"/v1/sessions/{call.json()['id']}/cancel", headers=HOP)
             now[0] += 10 * TTL
-            after_the_call = (await c.get(f"/v1/responses/{third['id']}", headers=H)).status_code
+            after_the_call = (await c.get(f"/v1/responses/{third['id']}", headers=HOP)).status_code
             return while_running, once_over, call.status_code, with_a_call, after_the_call
     while_running, once_over, created, with_a_call, after_the_call = asyncio.run(go())
     assert while_running == [200, 200]                   # past every bound, and running: kept
@@ -201,13 +201,13 @@ def test_a_dropped_response_reads_as_one_this_server_never_had(monkeypatch):
         async with serving(FakeRealtime([]), monkeypatch) as (c, server, now):
             t = (await c.post("/v1/responses", headers=HOP, json=op())).json()
             sid = t["metadata"]["session_id"]
-            kept = (await c.get(f"/v1/responses/{t['id']}", headers=H)).status_code
+            kept = (await c.get(f"/v1/responses/{t['id']}", headers=HOP)).status_code
             now[0] += TTL
             unknown_rid, unknown_sid = "resp_" + "0" * 32, "hsess_" + "0" * 32
             pairs = []
             for path in ("/v1/responses/{}", "/v1/sessions/{}"):
                 ids = (t["id"], unknown_rid) if "responses" in path else (sid, unknown_sid)
-                pairs.append([await c.get(path.format(i), headers=H) for i in ids])
+                pairs.append([await c.get(path.format(i), headers=HOP) for i in ids])
             pairs.append([await c.post("/v1/responses", headers=HOP, json={
                 "input": "Hello", "model": MODEL, "upstream": UPSTREAM, "previous_response_id": i}) for i in (t["id"], unknown_rid)])
             return kept, pairs

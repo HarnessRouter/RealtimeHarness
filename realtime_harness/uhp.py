@@ -11,6 +11,8 @@ front of it (HarnessRouter) keeps the durable one.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -78,10 +80,30 @@ def harness_id(h: HarnessConfig) -> str:
     return h.id if h.id.startswith("chrn_") else f"chrn_{h.id}"
 
 
+def key_id(key: str) -> str:
+    """A key's id: `k_` and the first 12 hex digits of its SHA-256. It names which key made a session, and is not the
+    key: a session keeps this, never the key."""
+    return "k_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
+def matching_key(token: str, keys) -> str | None:
+    """The configured key a bearer token is, or None. The token is compared with every key, as bytes, in constant
+    time and with no early exit on a match, so how long the check takes does not tell which key, or how much of
+    one, a token matched."""
+    if not token:
+        return None
+    given, found = token.encode("utf-8"), None
+    for k in keys:
+        if hmac.compare_digest(given, k.encode("utf-8")):
+            found = k
+    return found
+
+
 @dataclass
 class Session:
     id: str
     harness: HarnessConfig
+    key_id: str                 # the id of the key that made it (key_id): only that key reads, continues or cancels it
     items: list[dict] = field(default_factory=list)      # the conversation so far, as UHP items
     running: str | None = None                           # the response in flight
     last_response_id: str | None = None
@@ -318,8 +340,8 @@ class Server:
         return [{"id": m, "available": ok, "backend": BASE} for m in self.models]
 
     # ── what a call or a text turn runs with ─────────────────────────────────────────────────
-    def _place(self, body: dict, operator: bool, what: str, busy: str) -> tuple[Session | None, HarnessConfig,
-                                                                                Credentials | None, str, set[str]]:
+    def _place(self, body: dict, operator: bool, what: str, busy: str, kid: str) -> tuple[Session | None, HarnessConfig,
+                                                                                         Credentials | None, str, set[str]]:
         """The session a request continues (None for a new one), the harness, the provider connection and the model
         it runs on, and which of OPERATOR_FIELDS it acted on: one rule for a call and a text turn (`what` names
         which, in a refusal).
@@ -327,7 +349,10 @@ class Server:
         `operator`: the request carried an operator key. Only then are `harness` (the configuration) and
         `upstream` (the way to the provider) read; from any other caller they are fields this server does not act
         on, named in metadata.ignored_fields like any other. So the configuration stays its owner's: the server
-        the harness works for, never its caller (design §2.1)."""
+        the harness works for, never its caller (design §2.1).
+
+        `kid`: the id of the key the request carried. A session it continues is that key's own, or it is not found
+        (`continued`), so no other key brings an upstream to it."""
         meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
         prev = body.get("previous_response_id")
         given = body.get("harness") if operator and body.get("harness") is not None else None
@@ -335,7 +360,7 @@ class Server:
         if given is not None and prev:
             raise UhpError(400, "invalid_input", f"A {what} that continues a session keeps that session's harness.",
                            param="harness")
-        session = self.continued(str(prev), meta) if prev else None
+        session = self.continued(str(prev), meta, kid) if prev else None
         if session is not None and (session.running is not None or self.live_call(session)):
             raise UhpError(409, "session_busy", busy)
         if given is not None:
@@ -374,9 +399,11 @@ class Server:
             raise UhpError(400, "invalid_input", f"upstream: {e}", param="upstream") from None
 
     # ── tasks ────────────────────────────────────────────────────────────────────────────────
-    async def create(self, body: dict, subscribe: bool = False, operator: bool = False) -> tuple[Task, asyncio.Queue | None]:
+    async def create(self, body: dict, kid: str, subscribe: bool = False,
+                     operator: bool = False) -> tuple[Task, asyncio.Queue | None]:
         """A text turn. `operator` as for a call (`_place`): an operator's request may bring the turn's `harness` and
-        `upstream`, and the turn then runs on them, on this server's own harness file and credentials otherwise."""
+        `upstream`, and the turn then runs on them, on this server's own harness file and credentials otherwise.
+        `kid` is the id of the key the request carried, kept on a session the turn makes."""
         if "input" not in body:
             raise UhpError(400, "invalid_input", "input is required.", param="input")
         earlier, text = _turn_input(body.get("input"))
@@ -385,11 +412,12 @@ class Server:
         meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
         prev = body.get("previous_response_id")
         self._sweep()
-        session, h, credentials, model, handed = self._place(body, operator, "turn", "This session is already running a task.")
+        session, h, credentials, model, handed = self._place(body, operator, "turn",
+                                                             "This session is already running a task.", kid)
         if credentials is None:
             raise UhpError(503, "server_unavailable", "This server has no model connection configured.", etype="server_error")
         if session is None:
-            session = Session(id=_rid("hsess"), harness=h, handed="harness" in handed)
+            session = Session(id=_rid("hsess"), harness=h, key_id=kid, handed="harness" in handed)
             self.sessions[session.id] = session
         session.expires = session.expires or bool(handed)
         self.finished.pop(session.id, None)                 # running again: not finished
@@ -479,9 +507,10 @@ class Server:
         for q in list(task.subscribers):
             q.put_nowait(None)
 
-    def continued(self, prev: str, meta: dict) -> Session:
+    def continued(self, prev: str, meta: dict, kid: str) -> Session:
         """The session a `previous_response_id` continues: a text turn's, or a call's turn's. A call and the text
-        turns around it are one session, so a call can be followed in text and text by a call (design §6.1)."""
+        turns around it are one session, so a call can be followed in text and text by a call (design §6.1).
+        Another key's session is not found, as an id this server never had (`own`)."""
         prior = self.tasks.get(prev)
         session = prior.session if prior is not None else None
         if session is None:
@@ -489,23 +518,31 @@ class Server:
                 if any(t.id == prev for t in call.record.turns):
                     session = call.session
                     break
+        session = self.own(session, kid)
         if session is None:
             raise UhpError(404, "response_not_found", "No response with that id.", param="previous_response_id")
         if meta.get("harness_id") and str(meta["harness_id"]) != harness_id(session.harness):
             raise UhpError(409, "harness_mismatch", "That response belongs to another harness.", param="metadata.harness_id")
         return session
 
+    @staticmethod
+    def own(session: Session | None, kid: str) -> Session | None:
+        """A session as the key `kid` sees it: the key's own session, or none at all. To any other key, an operator
+        key included, a session and its responses answer as an id this server never had: the same 404, the same body."""
+        return session if session is not None and session.key_id and session.key_id == kid else None
+
     def live_call(self, session: Session) -> bool:
         call = self.calls.get(session.id)
         return call is not None and call.status in ("connecting", "live")
 
     # ── realtime calls (design §6.2) ─────────────────────────────────────────────────────────
-    def create_call(self, body: dict, base: str, operator: bool = False) -> dict:
+    def create_call(self, body: dict, base: str, kid: str, operator: bool = False) -> dict:
         """`base` is the server's own URL as the client reached it (scheme and host). `operator`: the request
-        carried an operator key, so it may bring this call's `harness` and `upstream` (`_place`)."""
+        carried an operator key, so it may bring this call's `harness` and `upstream` (`_place`). `kid` is the id of
+        the key the request carried, kept on a session the call makes."""
         self._sweep()
         session, h, credentials, model, handed = self._place(body, operator, "call",
-                                                             "This session is already running a task or a call.")
+                                                             "This session is already running a task or a call.", kid)
         transport = str(body.get("transport") or "websocket")
         transports = ["websocket"] + (["webrtc"] if webrtc.available() else [])
         if transport not in transports:
@@ -513,7 +550,7 @@ class Server:
         if credentials is None:
             raise UhpError(503, "server_unavailable", "This server has no model connection configured.", etype="server_error")
         if session is None:
-            session = Session(id=_rid("hsess"), harness=h, kind="realtime", handed="harness" in handed)
+            session = Session(id=_rid("hsess"), harness=h, key_id=kid, kind="realtime", handed="harness" in handed)
             self.sessions[session.id] = session
         else:
             session.kind = "realtime"
@@ -684,9 +721,9 @@ class Server:
             for tid in s.task_ids:
                 self.tasks.pop(tid, None)
 
-    def session(self, sid: str) -> Session:
+    def session(self, sid: str, kid: str) -> Session:
         self._sweep()
-        s = self.sessions.get(sid)
+        s = self.own(self.sessions.get(sid), kid)
         if s is None:
             raise UhpError(404, "session_not_found", "No session with that id.", param="session_id")
         return s
@@ -717,22 +754,24 @@ class Server:
             if q in call.subscribers:
                 call.subscribers.remove(q)
 
-    def response_of_call(self, rid: str) -> dict | None:
+    def response_of_call(self, rid: str, kid: str) -> dict | None:
         for call in self.calls.values():
+            if self.own(call.session, kid) is None:
+                continue
             for t in call.record.turns:
                 if t.id == rid:
                     return call.record.response_dict(t)
         return None
 
-    def get(self, rid: str) -> Task:
+    def get(self, rid: str, kid: str) -> Task:
         self._sweep()
         t = self.tasks.get(rid)
-        if t is None:
+        if t is None or self.own(t.session, kid) is None:
             raise UhpError(404, "response_not_found", "No response with that id.", param="response_id")
         return t
 
-    async def cancel(self, rid: str) -> Task:
-        t = self.get(rid)
+    async def cancel(self, rid: str, kid: str) -> Task:
+        t = self.get(rid, kid)
         if t.status in TERMINAL:
             return t                    # cancelling a finished task succeeds and changes nothing
         t.cancelled.set()
@@ -742,8 +781,8 @@ class Server:
             pass
         return t
 
-    async def cancel_session(self, sid: str) -> dict:
-        s = self.session(sid)
+    async def cancel_session(self, sid: str, kid: str) -> dict:
+        s = self.session(sid, kid)
         call = self.calls.get(sid)
         if call is not None:                         # hangs up; the record stays readable
             if call.status in ("live", "paused"):
@@ -758,11 +797,11 @@ class Server:
                 self._close_call(call, "hangup")
             return self.session_dict(s)
         if s.running:
-            await self.cancel(s.running)
+            await self.cancel(s.running, kid)
         return {"id": s.id, "object": "session", "status": "idle"}
 
-    def delete(self, rid: str) -> dict:
-        t = self.get(rid)
+    def delete(self, rid: str, kid: str) -> dict:
+        t = self.get(rid, kid)
         if t.status not in TERMINAL:
             raise UhpError(409, "session_busy", "A running task is cancelled, not deleted.")
         self.tasks.pop(rid, None)
@@ -816,16 +855,20 @@ def create_app(server: Server) -> FastAPI:
         return answer(e.envelope(), e.status, version)
 
     def auth(request: Request) -> None:
+        """The request's key is one of the server's (`matching_key`); its id goes on the request, for the sessions
+        the request makes or reads (`Server.own`). The key itself is kept nowhere."""
         header = request.headers.get("authorization") or ""
         if not header:
             raise UhpError(401, "missing_credential", "A bearer token is required.", etype="authentication_error")
         scheme, _, token = header.partition(" ")
-        if scheme.lower() != "bearer" or not token or token.strip() not in server.api_keys:
+        key = matching_key(token.strip(), server.api_keys) if scheme.lower() == "bearer" else None
+        if key is None:
             raise UhpError(401, "invalid_credential", "The bearer token is not valid.", etype="authentication_error")
+        request.state.key_id = key_id(key)
 
     def operator(request: Request) -> bool:
         scheme, _, token = (request.headers.get("authorization") or "").partition(" ")
-        return scheme.lower() == "bearer" and bool(token.strip()) and token.strip() in server.operator_keys
+        return scheme.lower() == "bearer" and matching_key(token.strip(), server.operator_keys) is not None
 
     @app.exception_handler(UhpError)
     async def _uhp_error(request: Request, e: UhpError):
@@ -896,7 +939,8 @@ def create_app(server: Server) -> FastAPI:
     async def responses(request: Request):
         async def h():
             body = await json_body(request)
-            task, queue = await server.create(body, subscribe=bool(body.get("stream")), operator=operator(request))
+            task, queue = await server.create(body, request.state.key_id, subscribe=bool(body.get("stream")),
+                                              operator=operator(request))
             if queue is not None:
                 return StreamingResponse(server.stream(task, queue), media_type="text/event-stream",
                                          headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -909,8 +953,8 @@ def create_app(server: Server) -> FastAPI:
     @app.get("/v1/responses/{rid}")
     async def get_response(request: Request, rid: str):
         async def h():
-            in_call = server.response_of_call(rid)
-            return in_call if in_call is not None else server.get(rid).to_dict()
+            in_call = server.response_of_call(rid, request.state.key_id)
+            return in_call if in_call is not None else server.get(rid, request.state.key_id).to_dict()
         return await guarded(request, h)
 
     @app.post("/v1/realtime/sessions")
@@ -919,7 +963,8 @@ def create_app(server: Server) -> FastAPI:
             body = await json_body(request)
             scheme = "https" if (request.headers.get("x-forwarded-proto") or request.url.scheme) in ("https", "wss") else "http"
             host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
-            return JSONResponse(server.create_call(body, f"{scheme}://{host}", operator=operator(request)), status_code=201)
+            return JSONResponse(server.create_call(body, f"{scheme}://{host}", request.state.key_id,
+                                                   operator=operator(request)), status_code=201)
         return await guarded(request, h)
 
     @app.websocket("/v1/realtime/connect")
@@ -956,13 +1001,13 @@ def create_app(server: Server) -> FastAPI:
     @app.get("/v1/sessions/{sid}")
     async def get_session(request: Request, sid: str):
         async def h():
-            return server.session_dict(server.session(sid))
+            return server.session_dict(server.session(sid, request.state.key_id))
         return await guarded(request, h)
 
     @app.get("/v1/sessions/{sid}/events")
     async def session_events(request: Request, sid: str):
         async def h():
-            server.session(sid)
+            server.session(sid, request.state.key_id)
             call = server.calls.get(sid)
             if call is None:
                 raise UhpError(404, "session_not_found", "That session is not a realtime call.", param="session_id")
@@ -973,19 +1018,19 @@ def create_app(server: Server) -> FastAPI:
     @app.post("/v1/responses/{rid}/cancel")
     async def cancel_response(request: Request, rid: str):
         async def h():
-            return (await server.cancel(rid)).to_dict()
+            return (await server.cancel(rid, request.state.key_id)).to_dict()
         return await guarded(request, h)
 
     @app.delete("/v1/responses/{rid}")
     async def delete_response(request: Request, rid: str):
         async def h():
-            return server.delete(rid)
+            return server.delete(rid, request.state.key_id)
         return await guarded(request, h)
 
     @app.post("/v1/sessions/{sid}/cancel")
     async def cancel_session(request: Request, sid: str):
         async def h():
-            return await server.cancel_session(sid)
+            return await server.cancel_session(sid, request.state.key_id)
         return await guarded(request, h)
 
     return app
