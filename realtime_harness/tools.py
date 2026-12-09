@@ -12,6 +12,9 @@ The rules (UHP Harnesses §4.1 and §4.3, design §5):
 - Every call is answered: a result, a refusal, a timeout or an error, each as the call's output. A call
   left unanswered stalls some providers outright (design §5.3).
 - A call is bounded by the harness's tool_timeout_seconds.
+- A call tells the tool server which function call it runs: the provider's id for that call, as the request's
+  `_meta` (CALL_ID_META), so a server can tell a call run again from a new one. A call the provider gave no id
+  carries none: an id made up here would differ each time and tell the server nothing.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DESCRIPTION_MAX = 1024          # characters of a tool description handed to a speech model
 OUTPUT_MAX = 16000              # characters of a tool result handed back for the model to speak from
 CONNECT_TIMEOUT_S = 10
+CALL_ID_META = "io.harnessrouter/tool_call_id"     # the `_meta` key of a tools/call's function call id
 
 
 @dataclass
@@ -150,8 +154,9 @@ class ToolExecutor:
     def functions(self) -> list[dict]:
         return [t.function() for t in self.tools.values()]
 
-    async def call(self, name: str, arguments: str | dict) -> dict:
-        """Run one call and return its output object, which is also what the record keeps."""
+    async def call(self, name: str, arguments: str | dict, call_id: str | None = None) -> dict:
+        """Run one call and return its output object, which is also what the record keeps. `call_id` is the
+        provider's id for the function call, sent with it as CALL_ID_META; None when the provider gave none."""
         tool = self.tools.get(name)
         if tool is None:
             why = self.left_out.get(name)
@@ -165,8 +170,9 @@ class ToolExecutor:
             return {"error": "refused", "detail": "the arguments are not a JSON object"}
         session = self.servers[tool.server].session
         timeout = self.harness.tool_timeout_seconds
+        meta = {CALL_ID_META: str(call_id)} if call_id else None
         try:
-            result = await asyncio.wait_for(session.call_tool(tool.remote_name, arguments), timeout)
+            result = await asyncio.wait_for(session.call_tool(tool.remote_name, arguments, meta=meta), timeout)
         except asyncio.TimeoutError:
             return {"error": "timeout", "detail": f"the tool did not answer within {timeout:g} second{'' if timeout == 1 else 's'}"}
         except Exception as e:  # noqa: BLE001  # the model is told, and the record keeps it

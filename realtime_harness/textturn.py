@@ -154,7 +154,7 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
             if max_step is not None and steps > max_step:
                 result.status = "incomplete"          # the step budget ended the turn (Tasks §1.4)
                 return result
-            outputs = await asyncio.gather(*(executor.call(c["name"], c["arguments"]) for c in calls))
+            outputs = await asyncio.gather(*(executor.call(c["name"], c["arguments"], c["call_id"] or None) for c in calls))
             for call, out in zip(calls, outputs):
                 item = {"id": item_id("fco"), "type": "function_call_output", "call_id": call["call_id"],
                         "output": json.dumps(out, ensure_ascii=False)}

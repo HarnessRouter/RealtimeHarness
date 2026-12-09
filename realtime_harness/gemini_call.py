@@ -90,6 +90,7 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             self._rth_leaving = False
             self._rth_held: list = []                # the caller's audio before the session was ready
             self._rth_held_bytes = 0
+            self._rth_call_ids: set[str] = set()     # the function call ids the provider gave
             super().__init__(**kw)
             # Pipecat warns once when a model that runs calls only synchronously is given an asynchronous one. The
             # harness's handler is registered so a barge-in does not cancel a call, and every result is sent as
@@ -98,6 +99,17 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
 
         def create_client(self):
             self._client = None                      # made for each connection, from its own credential (_connect)
+
+        async def _handle_msg_tool_call(self, message):
+            # Pipecat makes up an id (a uuid4) for a call that came without one; only the provider's own are kept
+            for f in (message.tool_call.function_calls or []) if message.tool_call is not None else []:
+                if f.id:
+                    self._rth_call_ids.add(f.id)
+            await super()._handle_msg_tool_call(message)
+
+        def rth_call_id(self, tool_call_id) -> str | None:
+            """The provider's id for a function call, never one Pipecat made up."""
+            return tool_call_id if tool_call_id in self._rth_call_ids else None
 
         def _function_is_async(self, function_name: str) -> bool:
             # NON_BLOCKING only where the model takes nothing else; otherwise BLOCKING, and a result carries no
