@@ -1,5 +1,6 @@
 """The tool executor against a real MCP server (tests/fixture_mcp.py over Streamable HTTP): what is offered,
 what is never contacted, and that every call is answered (design §5, UHP Harnesses §4.1 and §4.3)."""
+import json
 import asyncio
 import socket
 
@@ -53,7 +54,8 @@ def test_every_call_is_answered(mcp_url):
         await ex.open()
         try:
             done = await ex.call("weather", '{"city": "Paris"}')
-            assert done["status"] == "done" and '"celsius": 18' in done["output"]
+            # the fixture server's structured answer, as JSON however the MCP package spaces it (compact since 12-2026)
+            assert done["status"] == "done" and json.loads(done["output"])["celsius"] == 18
             assert await ex.call("order_status", {"order": "1", "delay_s": 3}) == {
                 "error": "timeout", "detail": "the tool did not answer within 1 second"}
             failed = await ex.call("broken", {})
