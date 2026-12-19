@@ -137,6 +137,7 @@ class CallRecord:
         self.ignored_device_events = 0
         # the tasks' results the operator put into the call (tool_result): which tool, under which call_id, how long
         self.tool_results: list[dict] = []
+        self.greeted = False        # the model was asked to speak first (the operator placed the call with greet)
         self._publish = publish
         self._ending: asyncio.TimerHandle | None = None
 
@@ -167,6 +168,9 @@ class CallRecord:
                 "content": [{"type": "input_text", "text": text}]}
         self.pending_input.append(item)
         self.event({"type": "realtime.input_transcript.done", "item_id": item["id"], "transcript": text, "typed": True})
+
+    def note_greeted(self) -> None:
+        self.greeted = True
 
     def tool_result(self, name: str, call_id: str, chars: int) -> None:
         """A task's result the operator put into the call: a tool's data, never the caller's words, so no turn takes it as
@@ -408,12 +412,16 @@ class _ResponseUsageTap:
         return message
 
 
-def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Connection]]"):
+def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Connection]]", greet: bool = False):
     """The provider's realtime service as this harness runs it:
 
     - It starts from the session's earlier messages: each is a conversation item, sent once the provider
       session is configured and before anything is said. Pipecat's own way packs a history into one user
       message and asks the model to answer it, which speaks first and races the caller.
+    - The model does not speak first, unless the operator placed the call with `greet` (`greet`): then, once the
+      first provider session is configured and seeded, one response is asked for, with no item added, so what the
+      model says comes from its instructions and the earlier messages. Once per call: a connection that replaces a
+      dropped one does not greet again.
     - Every connection, the first and any after a drop, authenticates with a fresh credential from the
       harness's credentials (a server's mint gives one per connection).
     - A provider connection that ends without the harness ending it calls `_rth_dropped`.
@@ -427,7 +435,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_seed = list(earlier)
         _rth_dropped = None
         _rth_images = None          # the image tokens of the `response.done` being handled, as the provider sent them
-        _rth_result_owed = False    # a task's result came while a response was being given: its answer is owed
+        _rth_answer_owed = False    # a response the harness asked for (a task's result, the greeting) is owed
+        _rth_greet = greet          # the model speaks first on this call, once (cleared when it is asked to)
+        _rth_on_greet = None        # told when the greeting is asked for (the record's `greeted`)
 
         async def _auth_headers(self) -> dict[str, str]:
             return dict((await connections()).headers)
@@ -440,6 +450,14 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
                 await self.send_client_event(ev.ConversationItemCreateEvent(item=item))
             await super()._handle_evt_session_updated(evt)
+            if self._rth_greet:
+                # configured and seeded: the model speaks first, from its instructions and the earlier messages, with
+                # nothing added for it to answer. Cleared first: the session update the first response sends comes back
+                # here, and so does a replacement connection's, and neither greets again.
+                self._rth_greet = False
+                await self._rth_ask_answer()
+                if self._rth_on_greet is not None:
+                    self._rth_on_greet()
 
         async def _handle_context(self, context, direction):
             if not self._context:
@@ -491,7 +509,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         async def _rth_replace(self, messages: list[dict]) -> bool:
             """A new provider connection, on a fresh credential, seeded with `messages` (what each side said)."""
             self._rth_seed = list(messages)
-            self._rth_result_owed = False       # the new connection has no response for it to follow
+            self._rth_answer_owed = False       # the new connection has no response for it to follow
             await self._disconnect()
             self._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
             await self._connect()
@@ -541,14 +559,19 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                          ev.ConversationItem(type="function_call_output", call_id=call_id, output=text)):
                 self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
                 await self.send_client_event(ev.ConversationItemCreateEvent(item=item))
+            await self._rth_ask_answer()
+            return call_id
+
+        async def _rth_ask_answer(self) -> None:
+            """The model's answer, asked for as Pipecat creates one (rth_send_text's way): with the context the
+            aggregators share, which Pipecat takes in only with their first frame. Pipecat holds a create while a
+            response is being given, and at its end makes it only for a result of the model's own calls: owed here,
+            and made at that end unless a response begun meanwhile took in what it was for (_handle_evt_response_done)."""
             if self._context is None and getattr(self, "_rth_context", None) is not None:
                 self._context = self._rth_context
             await self._create_response()
-            # held by Pipecat while a response is being given, and at its end made only for a result of the model's
-            # own calls: owed here, and made at that end unless a response begun after the result took it in
             if getattr(self, "_response_create_owed", False):
-                self._rth_result_owed = True
-            return call_id
+                self._rth_answer_owed = True
 
         async def _handle_evt_conversation_item_added(self, evt):
             # A function call the harness put in to carry a task's result: no model asked for it and nothing runs for
@@ -558,18 +581,19 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             await super()._handle_evt_conversation_item_added(evt)
 
         async def _handle_evt_response_done(self, evt):
-            owed = getattr(self, "_rth_typed_owed", False) or self._rth_result_owed
+            owed = getattr(self, "_rth_typed_owed", False) or self._rth_answer_owed
             await super()._handle_evt_response_done(evt)
             if owed:
-                self._rth_typed_owed = self._rth_result_owed = False
+                self._rth_typed_owed = self._rth_answer_owed = False
                 if not getattr(self, "_response_active", False):     # Pipecat made none for a tool's result
                     await self._create_response()
     return Seeded
 
 
 def _openai_service(first: Connection, connections, harness, functions: list[dict], instructions: str | None,
-                    earlier: list[dict]):
-    """The OpenAI realtime wire's service (OpenAI, Azure OpenAI) and the context its aggregators share."""
+                    earlier: list[dict], greet: bool = False):
+    """The OpenAI realtime wire's service (OpenAI, Azure OpenAI) and the context its aggregators share. `greet`: the
+    model speaks first (`_seeded`)."""
     from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
     from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
     from pipecat.processors.aggregators.llm_context import LLMContext
@@ -592,8 +616,8 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
     host = (urllib.parse.urlsplit(base).hostname or "").lower()
     cls = AzureRealtimeLLMService if host.endswith(".azure.com") else OpenAIRealtimeLLMService
     # the key passed here is never sent: every connection authenticates through `connections`
-    llm = _seeded(cls, earlier, connections)(api_key="per-connection", base_url=base, settings=settings,
-                                             function_call_timeout_secs=timeout)
+    llm = _seeded(cls, earlier, connections, greet)(api_key="per-connection", base_url=base, settings=settings,
+                                                    function_call_timeout_secs=timeout)
     tools = ToolsSchema(standard_tools=[FunctionSchema(
         name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
         required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
@@ -603,10 +627,15 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
 
 
 async def provider_service(credentials: Credentials, model: str, harness, functions: list[dict],
-                           instructions: str | None, opened: list[Connection], earlier: list[dict] | None = None):
+                           instructions: str | None, opened: list[Connection], earlier: list[dict] | None = None,
+                           greet: bool = False):
     """The provider's realtime service for one call, and the context its aggregators share: the OpenAI realtime
     wire's, or Gemini Live's, as the first connection says. Each connection uses a fresh credential from the
-    harness's credentials, and every one is recorded in `opened`, to be released."""
+    harness's credentials, and every one is recorded in `opened`, to be released.
+
+    `greet`: the model speaks first, on the OpenAI wire. Gemini Live starts a turn only from the caller's input, so a
+    call there does not greet (the server refuses `greet` for a Gemini model; this covers an upstream that answers
+    with Gemini for another model's name), and the record says it did not."""
     first = await credentials.connect(model)
     opened.append(first)
     ready = [first]
@@ -620,7 +649,7 @@ async def provider_service(credentials: Credentials, model: str, harness, functi
     if first.provider == "gemini":
         from .gemini_call import gemini_service
         return gemini_service(connections, first.model, harness, functions, instructions, earlier or [])
-    return _openai_service(first, connections, harness, functions, instructions, earlier or [])
+    return _openai_service(first, connections, harness, functions, instructions, earlier or [], greet)
 
 
 def _transcript_source(frame) -> str | None:
@@ -725,13 +754,15 @@ def _gate_class():
 
 async def run_call(device, *, harness, credentials: Credentials, model: str, record: CallRecord,
                    ended: asyncio.Event, end_reason: list[str], history: list[dict] | None = None,
-                   attach: Callable[[Callable[[str, str, str], Awaitable[str]] | None], None] | None = None) -> None:
+                   attach: Callable[[Callable[[str, str, str], Awaitable[str]] | None], None] | None = None,
+                   greet: bool = False) -> None:
     """Serve one call on the device (a WebSocket `DeviceLink` or a `WebRTCDevice`) until the device hangs up or
     does not come back, the client cancels, the budget ends it, or the provider closes. `end_reason[0]` says
     which.
 
     `attach` is handed the call's way in for a task's result, `deliver(name, text, arguments) -> call_id`, once the
-    call runs, and None once it is over (uhp.py's `POST /v1/sessions/{id}/items`)."""
+    call runs, and None once it is over (uhp.py's `POST /v1/sessions/{id}/items`). `greet`: the model speaks first,
+    once, when the provider session is set up (`_seeded`); the record's `greeted` says whether it was asked to."""
     from pipecat.frames.frames import InterruptionFrame, OutputTransportMessageUrgentFrame
     from pipecat.pipeline.pipeline import Pipeline
     from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -786,7 +817,8 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         functions = executor.functions()
         instructions = call_instructions(harness.instructions, bool(functions))
         llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
-                                              earlier=context_messages(history or []))
+                                              earlier=context_messages(history or []), greet=greet)
+        llm._rth_on_greet = record.note_greeted
 
         async def run_tool(params) -> None:
             out = await executor.call(params.function_name, dict(params.arguments or {}), llm.rth_call_id(params.tool_call_id))

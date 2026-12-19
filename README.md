@@ -359,6 +359,14 @@ POST /v1/realtime/sessions        Authorization: Bearer <operator key>
   read from the environment in a harness **file**, never in a request.
 - `upstream` is where this call gets its provider connection. Each connection the call opens POSTs there with
   the token and gets a short-lived credential back, so the provider key stays on the server.
+- `"greet": true` has the model speak first. Without it (the default) the model never does: it waits for the caller.
+  With it, once the provider session is set up and the earlier conversation is in it, the model is asked for one
+  answer, with nothing added for it to answer, so what it says comes from its instructions (which carry whatever
+  the operator placed there) and the earlier messages. Once per call: a provider connection that replaces a dropped
+  one does not greet again. The session says `greeted`. Only `true` or `false` are taken (`422 invalid_input`
+  otherwise). Gemini Live starts a turn only from the caller's input, so `greet: true` on a Gemini model is refused
+  (`422 greet_unsupported`) rather than made up as a line from the caller; a call whose upstream answers with Gemini
+  for another model's name does not greet, and says `greeted: false`.
 - A text turn takes the same two fields, by the same rules: `POST /v1/responses` with `input`, `model`, `harness`
   and `upstream` runs one typed turn on that configuration, through that upstream, and answers in text whatever
   the credential was minted for. A turn or a call that continues a session (`previous_response_id`) keeps that
@@ -367,7 +375,8 @@ POST /v1/realtime/sessions        Authorization: Bearer <operator key>
   token and the handed MCP servers' headers are dropped. A session an operator's text turn placed stays readable
   for 10 minutes after its last turn (at most 1,000 such sessions, the oldest dropped first), then reads as an id
   the server never had; a session with a running turn or a call is kept.
-- From any caller without an operator key, both fields are ignored and named in `metadata.ignored_fields`.
+- From any caller without an operator key, these fields (`harness`, `upstream`, `greet`) are ignored and named in
+  `metadata.ignored_fields`.
 
 HarnessRouter's gateway places its calls this way ([In HarnessRouter](#in-harnessrouter)).
 

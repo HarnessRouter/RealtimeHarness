@@ -25,6 +25,7 @@ from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
+from . import gemini
 from .call import TOOL_RESULT_MAX, TYPED_MAX, CallRecord, NotReady, run_call
 from . import webrtc
 from .device import DeviceLink
@@ -163,6 +164,7 @@ class Call:
     # the running call's way in for a task's result (run_call's `attach`): set while it runs, None before and after
     deliver: Callable[[str, str, str], Awaitable[str]] | None = None
     items_at: list[float] = field(default_factory=list)   # when each task's result was taken for it (Server.clock)
+    greet: bool = False                           # the model speaks first (an operator's `greet`)
 
     def publish(self, ev: dict) -> None:
         ev = {**ev, "sequence_number": len(self.events)}     # one gapless sequence across the whole call
@@ -589,6 +591,7 @@ class Server:
         self._sweep()
         session, h, credentials, model, handed = self._place(body, operator, "call",
                                                              "This session is already running a task or a call.", kid)
+        greet = self._greet(body, model) if operator else False
         transport = str(body.get("transport") or "websocket")
         transports = ["websocket"] + (["webrtc"] if webrtc.available() else [])
         if transport not in transports:
@@ -603,11 +606,12 @@ class Server:
             self.finished.pop(session.id, None)            # a session with a call is never dropped
         token = secrets.token_urlsafe(32)
         call = Call(session=session, model=model, token=token, token_expires=time.time() + CONNECT_TOKEN_TTL_S,
-                    transport=transport, credentials=credentials)
+                    transport=transport, credentials=credentials, greet=greet)
         call.record = CallRecord(session.id, harness_id(h), model, call.publish)
         self.calls[session.id] = call
         self.tokens[token] = session.id
-        acted_on = {"model", "metadata", "transport", "voice", "previous_response_id"} | (OPERATOR_FIELDS if operator else set())
+        acted_on = {"model", "metadata", "transport", "voice", "previous_response_id"} | (
+            (OPERATOR_FIELDS | {"greet"}) if operator else set())
         ignored = sorted(k for k in body if k not in acted_on)
         if transport == "websocket":
             base = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
@@ -615,6 +619,20 @@ class Server:
             "transport": transport, "url": f"{base}/v1/realtime/connect", "token": token,
             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(call.token_expires))},
             **({"metadata": {"ignored_fields": ignored}} if ignored else {})}
+
+    @staticmethod
+    def _greet(body: dict, model: str) -> bool:
+        """An operator's `greet`: the model speaks first on the call, once, from its instructions (call._seeded). A
+        boolean, false when left out. Refused for a Gemini Live model, which starts a turn only from the caller's
+        input: the harness does not make up a caller's line for it. From any other caller it is a field this server
+        does not act on, named in metadata.ignored_fields."""
+        greet = body.get("greet", False)
+        if not isinstance(greet, bool):
+            raise UhpError(422, "invalid_input", "greet is true or false.", param="greet")
+        if greet and gemini.is_gemini(model):
+            raise UhpError(422, "greet_unsupported", "On Gemini Live the model speaks only after the caller; a call "
+                           "there cannot greet.", param="greet")
+        return greet
 
     def claim(self, token: str) -> Call:
         """A connect token is good for one connection, within its minute (design §6.2). A resume token is good
@@ -678,7 +696,7 @@ class Server:
             call.deliver = deliver
         await run_call(call.device, harness=call.session.harness, credentials=call.credentials or self.credentials, model=call.model,
                        record=call.record, ended=call.ended, end_reason=call.end_reason, history=list(call.session.items),
-                       attach=attach)
+                       attach=attach, greet=call.greet)
         await call.device.close()
         self._close_call(call, call.end_reason[0] if call.end_reason else "hangup")
 
@@ -751,6 +769,7 @@ class Server:
             d["unanswered_input"] = list(call.record.pending_input)
             # the tasks' results the operator put into the call: tool data, kept apart from what the caller said
             d["tool_results"] = [dict(r) for r in call.record.tool_results]
+            d["greeted"] = call.record.greeted          # the model was asked to speak first
             if call.reason:
                 d["ended_reason"] = call.reason
             d["last_response_id"] = call.record.turns[-1].id if call.record.turns else None
