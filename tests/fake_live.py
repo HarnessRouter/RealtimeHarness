@@ -38,8 +38,9 @@ def _id(prefix: str) -> str:
 
 
 class FakeLive:
-    def __init__(self, utterances: list[str], drop_after: int | None = None):
+    def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0):
         self.utterances = list(utterances)
+        self.word_s = word_s                 # seconds between the words it says: a voice slow enough to be stopped
         self.drop_after = drop_after
         self.sessions: list[dict] = []
         self.dropped = False
@@ -123,10 +124,13 @@ class FakeLive:
         for w in text.split(" "):
             await send({"type": "session.output_transcript.delta", "delta": " " + w})
             await send({"type": "session.output_audio.delta", "delta": base64.b64encode(bytes(960)).decode()})
+            if self.word_s:
+                await asyncio.sleep(self.word_s)
 
 
 class FakeBrain:
-    def __init__(self):
+    def __init__(self, think_s: float = 0.0):
+        self.think_s = think_s               # seconds before each answer: a brain slower than the voice's sentence
         self.requests: list[dict] = []
         self.auth: list[str | None] = []
         self._task = self._uv = None
@@ -144,13 +148,80 @@ class FakeBrain:
             except (ValueError, KeyError, TypeError):
                 return {"text": f"{SPOKEN} The tool did not answer."}
         text = json.dumps(last.get("content") or "")
+        if "story" in text.lower():
+            return {"text": f"{SPOKEN} " + " ".join(f"word{i}" for i in range(40))}
         if "weather" in text.lower() and "weather" in tools:
             city = next((c for c in CITIES if c in text), "Paris")
             return {"call": ("weather", {"city": city})}
         return {"text": f"{SPOKEN} Hello."}
 
+    @staticmethod
+    def _as_chat(body: dict) -> dict:
+        """A Responses API request read as the chat completions one _answer reads: its input items as messages, its
+        function tools in the chat shape."""
+        msgs = []
+        for it in body.get("input") or []:
+            if it.get("type") == "function_call_output":
+                msgs.append({"role": "tool", "content": it.get("output") or ""})
+            elif it.get("type") == "function_call":
+                msgs.append({"role": "assistant", "tool_calls": [it]})
+            elif it.get("role"):
+                content = it.get("content")
+                if isinstance(content, list):
+                    content = " ".join(str(c.get("text") or "") for c in content if isinstance(c, dict))
+                msgs.append({"role": it["role"], "content": content})
+        tools = [{"type": "function", "function": {"name": t.get("name")}} for t in body.get("tools") or []
+                 if t.get("type") == "function"]
+        return {"messages": msgs, "tools": tools}
+
     def app(self) -> FastAPI:
         app = FastAPI()
+
+        @app.post("/v1/responses")
+        async def responses(request: Request):
+            body = await request.json()
+            self.requests.append(body)
+            self.auth.append(request.headers.get("api-key") or request.headers.get("authorization"))
+            if self.think_s:
+                await asyncio.sleep(self.think_s)
+            a = self._answer(self._as_chat(body))
+            rid, model, n = _id("resp"), body.get("model"), [0]
+
+            def ev(e: dict) -> str:
+                n[0] += 1
+                return f"event: {e['type']}\ndata: " + json.dumps({**e, "sequence_number": n[0]}) + "\n\n"
+
+            def response(status: str, output: list) -> dict:
+                return {"id": rid, "object": "response", "created_at": 0, "model": model, "status": status,
+                        "output": output, "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+                        "usage": {"input_tokens": 40, "output_tokens": 10, "total_tokens": 50,
+                                  "input_tokens_details": {"cached_tokens": 0},
+                                  "output_tokens_details": {"reasoning_tokens": 0}}}
+
+            async def stream():
+                yield ev({"type": "response.created", "response": response("in_progress", [])})
+                if "call" in a:
+                    name, args = a["call"]
+                    item = {"type": "function_call", "id": _id("fc"), "call_id": _id("call"), "name": name,
+                            "arguments": "", "status": "in_progress"}
+                    yield ev({"type": "response.output_item.added", "output_index": 0, "item": item})
+                    done = {**item, "arguments": json.dumps(args), "status": "completed"}
+                    yield ev({"type": "response.function_call_arguments.done", "output_index": 0,
+                              "item_id": item["id"], "arguments": done["arguments"]})
+                    yield ev({"type": "response.output_item.done", "output_index": 0, "item": done})
+                    out = [done]
+                else:
+                    mid = _id("msg")
+                    item = {"type": "message", "id": mid, "role": "assistant", "status": "in_progress", "content": []}
+                    yield ev({"type": "response.output_item.added", "output_index": 0, "item": item})
+                    yield ev({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+                              "item_id": mid, "delta": a["text"], "logprobs": []})
+                    done = {**item, "status": "completed",
+                            "content": [{"type": "output_text", "text": a["text"], "annotations": []}]}
+                    yield ev({"type": "response.output_item.done", "output_index": 0, "item": done})
+                    out = [done]
+                yield ev({"type": "response.completed", "response": response("completed", out)})
+            return StreamingResponse(stream(), media_type="text/event-stream")
 
         @app.post("/v1/chat/completions")
         async def completions(request: Request):

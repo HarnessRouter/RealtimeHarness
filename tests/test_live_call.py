@@ -95,14 +95,16 @@ def test_the_voice_hands_the_question_to_the_brain_which_runs_the_tool_and_the_v
     # the brain: the model the harness names, its key, the owner's instructions and the harness's tools
     first = brain.requests[0]
     assert first["model"] == "gpt-5.5" and set(brain.auth) == {"Bearer brain-key"}
-    assert {t["function"]["name"] for t in first["tools"]} >= {"weather", "order_status"}
-    assert "Answer in English." in first["messages"][0]["content"]
-    assert "What is the weather in Paris?" in json.dumps(first["messages"][-1])
+    # on the Responses API: the tools, the owner's instructions, the reasoning effort, and nothing stored at the provider
+    assert {t["name"] for t in first["tools"]} >= {"weather", "order_status"}
+    assert "Answer in English." in str(first.get("instructions") or "") + json.dumps(first["input"][:1])
+    assert "What is the weather in Paris?" in json.dumps(first["input"][-1])
+    assert first["reasoning"] == {"effort": "low"} and first["store"] is False
     assert rec["status"] == "completed" or rec["responses"][0]["status"] == "completed"
     assert sorted(creds.released) == list(range(1, creds.minted + 1))
 
 
-def test_a_gpt_live_call_needs_the_harness_to_name_a_brain_and_a_text_turn_cannot_run_on_it(mcp_url):
+def test_a_gpt_live_call_or_typed_turn_needs_the_harness_to_name_a_brain(mcp_url):
     fake, brain = FakeLive([]), FakeBrain()
 
     async def go():
@@ -113,7 +115,7 @@ def test_a_gpt_live_call_needs_the_harness_to_name_a_brain_and_a_text_turn_canno
             return call, turn, creds
     call, turn, creds = asyncio.run(go())
     assert call.status_code == 422 and call.json()["error"]["code"] == "brain_model_required"
-    assert turn.status_code == 422 and turn.json()["error"]["code"] == "text_turn_unsupported"
+    assert turn.status_code == 422 and turn.json()["error"]["code"] == "brain_model_required"
     assert creds.minted == 0 and fake.sessions == []                 # refused before any connection
 
 
@@ -131,7 +133,7 @@ def test_typed_words_go_to_the_brain_and_the_voice_says_its_answer(mcp_url):
     assert t["input"][0]["content"][0]["text"] == "What is the weather in Tokyo?"
     assert [i["type"] for i in t["output"]] == ["function_call", "function_call_output", "message"]
     assert _messages(t) == ["The weather in Tokyo: clear, 18 degrees."]
-    assert any("The caller typed: What is the weather in Tokyo?" in json.dumps(r["messages"]) for r in brain.requests)
+    assert any("The caller typed: What is the weather in Tokyo?" in json.dumps(r["input"]) for r in brain.requests)
     # the answer answers no hand-over, so the voice was told to say it (live.SAY_NOW)
     said = [e for e in fake.sessions[0]["sent"] if e["type"] == "session.instructions.append"]
     assert said and said[0]["delegation_id"] is None and said[0]["content"].startswith(live.SAY_NOW)
@@ -244,3 +246,119 @@ def test_what_the_voice_is_told_to_say_goes_in_pieces_under_the_wires_limit():
     assert len(pieces) == 3 and all(len(p) <= live.CHUNK_CHARS for p in pieces)
     assert " ".join(pieces).split() == ["word"] * 700
     assert live.chunks("Order 1042 has shipped.") == ["Order 1042 has shipped."] and live.chunks("  ") == []
+
+
+def test_a_brain_on_chat_completions_still_runs_the_tool_with_no_reasoning_effort(mcp_url):
+    """`brain_api: chat`, for an endpoint that serves only chat completions: the same hand-over, tool and answer, and no
+    reasoning effort sent (chat completions refuses one beside tools on a reasoning model)."""
+    async def go():
+        fake, brain = FakeLive(["What is the weather in Paris?"]), FakeBrain()
+        async with brain.serving() as brain_url:
+            async with serving(mcp_url, fake, brain, brain_api="chat", brain_reasoning_effort="") as (base, server, creds):
+                p = await Phone(base).call({"model": MODEL})
+                await p.say()
+                await p.until("realtime.output_transcript.done", n=2, timeout=20)
+                return await p.hang_up(), brain
+    rec, brain = asyncio.run(go())
+    first = brain.requests[0]
+    assert "messages" in first and "input" not in first and "reasoning_effort" not in first
+    assert {t["function"]["name"] for t in first["tools"]} >= {"weather"}
+
+
+@pytest.mark.parametrize("given,effort", [({}, "low"), ({"brain_reasoning_effort": "MEDIUM"}, "medium"),
+                                          ({"brain_reasoning_effort": ""}, ""), ({"brain_reasoning_effort": None}, "")])
+def test_the_brain_reasons_at_low_unless_the_harness_says(given, effort):
+    h = HarnessConfig.from_dict({"id": "h", "brain_model": "gpt-5.5", **given})
+    assert h.brain_reasoning_effort == effort and h.brain_api == "responses"
+
+
+@pytest.mark.parametrize("bad", [{"brain_reasoning_effort": "extreme"}, {"brain_api": "completions"}])
+def test_a_brain_setting_the_harness_cannot_have_is_refused(bad):
+    with pytest.raises(ConfigError):
+        HarnessConfig.from_dict({"id": "h", "brain_model": "gpt-5.5", **bad})
+
+
+def test_stop_silences_the_voice_and_what_the_caller_types_next_is_heard(mcp_url):
+    """The GPT-Live wire has no cancel: the device's Stop drops the voice's words from then on, and closes its turn where
+    it was stopped. The caller types at once, while the voice is still saying the stopped answer (as on Azure, where its
+    last word came 4 s after Stop): none of the rest of it is heard, and the answer to the typed words is, once the brain
+    has it."""
+    fake, brain = FakeLive(["Tell me a story."], word_s=0.05), FakeBrain(think_s=1.2)
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.say()
+
+            def said() -> str:
+                return "".join(e.get("delta", "") for e in p.events if e["type"] == "realtime.output_transcript.delta")
+
+            async def until_said(word):
+                while word not in said():
+                    await asyncio.sleep(0.02)
+            await asyncio.wait_for(until_said("word3"), 20)
+            await p.ws.send(json.dumps({"type": "realtime.response.cancel"}))
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Lisbon?"}))
+            await asyncio.wait_for(until_said("Lisbon"), 20)
+            return said()
+    heard = asyncio.run(go())
+    assert "word3" in heard and "word39" not in heard                 # the rest of the story is never heard
+    assert "Lisbon" in heard
+
+
+def test_an_answer_the_caller_stopped_is_not_said_when_it_comes_late(mcp_url):
+    """Stop while the brain is still working on a request: its answer, when it comes, is not said. The caller's next words
+    are answered aloud as usual."""
+    fake, brain = FakeLive(["What is the weather in Paris?", "What is the weather in Tokyo?"]), FakeBrain(think_s=1.0)
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.say()
+
+            def said() -> str:
+                return "".join(e.get("delta", "") for e in p.events if e["type"] == "realtime.output_transcript.delta")
+
+            async def until(cond):
+                while not cond():
+                    await asyncio.sleep(0.02)
+            await asyncio.wait_for(until(lambda: "check." in said()), 20)
+            await p.ws.send(json.dumps({"type": "realtime.response.cancel"}))
+            await asyncio.wait_for(until(lambda: len(brain.requests) >= 2), 20)    # the brain answered Paris
+            await asyncio.sleep(1.5)
+            before = said()
+            await p.say()
+            await asyncio.wait_for(until(lambda: "Tokyo" in said()), 20)
+            return before, said()
+    before, after = asyncio.run(go())
+    assert "Paris" not in before and "Paris" not in after
+    assert "Tokyo" in after
+
+
+def test_a_typed_turn_on_a_gpt_live_harness_runs_on_its_brain_with_the_tools_and_no_voice(mcp_url):
+    """One harness for calls and typed messages: a typed turn on a GPT-Live harness is the brain's alone, on the Responses
+    API at the harness's effort, with the harness's tools, and no voice connection is opened."""
+    fake, brain = FakeLive([]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            async with httpx.AsyncClient(timeout=30) as c:
+                r = await c.post(f"{base}/v1/responses", headers=H,
+                                 json={"model": MODEL, "input": "What is the weather in Tokyo?"})
+                first = r.json()
+                again = await c.post(f"{base}/v1/responses", headers=H,
+                                     json={"model": MODEL, "input": "Thanks.", "previous_response_id": first["id"]})
+            return first, again.json(), creds
+    first, again, creds = asyncio.run(go())
+    assert first["status"] == "completed", first
+    assert [i["type"] for i in first["output"]] == ["function_call", "function_call_output", "message"]
+    assert first["output"][0]["name"] == "weather" and "Tokyo" in first["output"][2]["content"][0]["text"]
+    assert first["usage"]["input_tokens"] == 80 and first["usage"]["output_tokens"] == 20      # two brain requests
+    assert creds.minted == 0 and fake.sessions == []                  # no voice
+    req = brain.requests[0]
+    assert req["model"] == "gpt-5.5" and req["reasoning"] == {"effort": "low"} and req["store"] is False
+    assert {t["name"] for t in req["tools"]} >= {"weather"} and "Answer in English." in req["instructions"]
+    # the next turn carries the conversation, the tool's call and result included
+    assert again["status"] == "completed"
+    carried = json.dumps(brain.requests[-1]["input"])
+    assert "What is the weather in Tokyo?" in carried and '"function_call_output"' in carried

@@ -108,6 +108,12 @@ class HarnessConfig:
     # whether the model may put a question on the caller's screen during a call (realtime_harness/ask.py); false: no such
     # tool, and the call is a conversation only
     ask_user: bool = True
+    # how the brain is asked: the OpenAI Responses API (`responses`, the default: a reasoning model takes tools and a
+    # reasoning effort together only there), or chat completions (`chat`) for an endpoint that serves nothing else
+    brain_api: str = "responses"
+    # how much the brain reasons before it answers (Responses API only): one of BRAIN_EFFORTS, or "" for the model's own
+    # default. Low by default: the caller is waiting on the line
+    brain_reasoning_effort: str = "low"
 
     @classmethod
     def from_dict(cls, d: dict, env: bool = True) -> "HarnessConfig":
@@ -117,6 +123,12 @@ class HarnessConfig:
         brain = str(d.get("brain_model") or "").strip()
         if len(brain) > 200:
             raise ConfigError(f"harness {hid!r}: brain_model names one model")
+        api = str(d.get("brain_api") or "responses").strip().lower()
+        if api not in BRAIN_APIS:
+            raise ConfigError(f"harness {hid!r}: brain_api is one of {', '.join(BRAIN_APIS)}")
+        effort = str(d.get("brain_reasoning_effort", "low") or "").strip().lower()
+        if effort and effort not in BRAIN_EFFORTS:
+            raise ConfigError(f"harness {hid!r}: brain_reasoning_effort is one of {', '.join(BRAIN_EFFORTS)}, or empty")
         timeout = float(d.get("tool_timeout_seconds") or DEFAULT_TOOL_TIMEOUT_S)
         minutes = float(d.get("max_call_minutes") or DEFAULT_MAX_CALL_MINUTES)
         if timeout <= 0 or minutes <= 0:
@@ -128,10 +140,13 @@ class HarnessConfig:
                    tool_timeout_seconds=timeout, max_call_minutes=minutes,
                    default_model=str(d.get("default_model") or ""),
                    transcription_model=str(d.get("transcription_model") or ""),
-                   languages=languages_of(d.get("languages"), hid), brain_model=brain,
+                   languages=languages_of(d.get("languages"), hid), brain_model=brain, brain_api=api,
+                   brain_reasoning_effort=effort,
                    ask_user=str(d.get("ask_user", True)).strip().lower() not in ("false", "0", "no", "off"))
 
 
+BRAIN_APIS = ("responses", "chat")
+BRAIN_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
 # What a harness may name at all, checked before any code is read: callers speak a handful of languages, so a list longer
 # than this, a string longer than this, or a code longer than any real one is refused whole. Without these bounds a
