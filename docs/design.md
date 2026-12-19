@@ -489,7 +489,10 @@ few event types. It reuses everything else:
    speech is: `realtime.input.text` {text}, words the caller typed during the call, which the model
    answers aloud and the record keeps as the caller's message (on the stream as
    `realtime.input_transcript.done` with `typed: true`). It widens nothing: the same caller says the
-   same thing another way. The server ignores any other event from the device, and counts it in the
+   same thing another way. So does `realtime.input_response` {input_request_id, answer | answers}, the
+   caller's tap on a question the model put on their screen (README, "A question on the caller's
+   screen"). It answers only the question standing, is checked against it, and reaches the model as
+   the caller's words. The server ignores any other event from the device, and counts it in the
    record.
 
 ### 6.3 Checked against VERSIONING

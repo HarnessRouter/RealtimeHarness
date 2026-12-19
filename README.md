@@ -335,6 +335,7 @@ max_call_minutes: 20            # default 30; the call ends with reason "budget"
 transcription_model: ""         # the provider's model that transcribes the caller; empty: the provider's default
 languages: [en-US]              # what callers speak (BCP-47), the most likely first; left out, detected per line
 brain_model: gpt-5.5            # GPT-Live only: the model it hands the reasoning to, with the tools
+ask_user: true                  # default true: the model may put a question on the caller's screen; false: none
 disabled_tools: [delete_account]
 mcp_servers:
   - name: orders
@@ -486,10 +487,34 @@ words as the provider transcribes them, on the message `.done` then names) and `
 device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
 
-**From the device**, five events are honoured: `realtime.input.mute`, `realtime.input.unmute`,
-`realtime.response.cancel`, `realtime.session.end`, and `realtime.input.text` {text}: words the caller typed during
-the call, answered aloud as their speech is and kept as their message (`realtime.input_transcript.done` with
-`typed: true`). Any other event is ignored and counted in the record.
+**From the device**, six events are honoured:
+- `realtime.input.mute` and `realtime.input.unmute`;
+- `realtime.response.cancel` and `realtime.session.end`;
+- `realtime.input.text` {text}: words the caller typed during the call. They are answered aloud, as speech is, and
+  kept as the caller's message (`realtime.input_transcript.done` with `typed: true`).
+- `realtime.input_response`: the caller's answer to a question on their screen (below).
+
+Any other event is ignored and counted in the record.
+
+**A question on the caller's screen.** A typed task ends its turn on a question and waits for the answer (UHP Tasks
+§3.2). A call cannot do that, because ending the turn would hang up on the caller. So on a call the model's
+`ask_user` tool puts the question on the caller's screen and returns at once, and the voice asks it aloud as well.
+The caller taps the answer or says it.
+- The tool takes what a task's `ask_user` takes:
+  - a `choice` (several options with `multiple`, the caller's own words unless `allow_other` is false);
+  - a `confirm`, a `number` (`min`, `max`, `step`) or `free_text`;
+  - or `title` and up to 8 `questions`, asked as one set.
+  - Never a `secret`: what the caller types would reach the model as their words.
+- The question is `realtime.input_request` {item} on the stream, in a task's `input_request` shape, with its `id`.
+- The device answers with `realtime.input_response`:
+  - for one question, {input_request_id, answer}, where `null` skips it;
+  - for a set, {input_request_id, answers: {q1: …}}, where a question left out is skipped.
+- The answer is checked as a task's is:
+  - One that fits reaches the model as the caller's words: `realtime.input_response.done` {input_request_id, told}.
+  - One that does not is `realtime.input_response.refused` {input_request_id, code, param, message}, and the
+    question still stands.
+- The model's next question replaces the standing one (`realtime.input_request.closed`, reason `replaced`).
+- The harness's `ask_user: false` takes the tool away, and the call is a conversation only.
 
 **A dropped connection** pauses the call, and the device comes back with its resume token. A provider
 connection that drops is resumed or replaced. Both are in [When a connection drops](#when-a-connection-drops).

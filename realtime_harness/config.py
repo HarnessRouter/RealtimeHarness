@@ -19,6 +19,7 @@ A harness file (YAML) holds one harness or a list of them:
         url: https://weather.example/mcp
         enabled: false             # never contacted
     disabled_tools: [delete_account]
+    ask_user: true                 # questions on the caller's screen during a call; false: none
 
 `${NAME}` in a header value reads the environment when the file is loaded, so a secret is never
 written in the file. Everything here holds for every call on the harness (design §2.1): the person on
@@ -100,6 +101,9 @@ class HarnessConfig:
     # caller asks, and the voice speaks its answer (realtime_harness/live.py). Any model an OpenAI-compatible endpoint
     # serves; a GPT-Live call needs one, other models do not use it
     brain_model: str = ""
+    # whether the model may put a question on the caller's screen during a call (realtime_harness/ask.py); false: no such
+    # tool, and the call is a conversation only
+    ask_user: bool = True
 
     @classmethod
     def from_dict(cls, d: dict, env: bool = True) -> "HarnessConfig":
@@ -120,7 +124,8 @@ class HarnessConfig:
                    tool_timeout_seconds=timeout, max_call_minutes=minutes,
                    default_model=str(d.get("default_model") or ""),
                    transcription_model=str(d.get("transcription_model") or ""),
-                   languages=languages_of(d.get("languages"), hid), brain_model=brain)
+                   languages=languages_of(d.get("languages"), hid), brain_model=brain,
+                   ask_user=str(d.get("ask_user", True)).strip().lower() not in ("false", "0", "no", "off"))
 
 
 _LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
