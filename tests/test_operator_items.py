@@ -119,6 +119,30 @@ def test_a_tool_result_goes_into_the_live_call_as_a_function_call_and_its_output
     assert p.events[-1]["ignored_device_events"] == 1
 
 
+def test_a_result_that_names_its_task_says_so_on_the_stream_and_in_the_record(mcp_url):
+    async def go():
+        async with serving(mcp_url, FakeRealtime([])) as (base, server, c):
+            p = await Phone(base).call()
+            r = await _put(c, p.id, tool="research", text=RESULT, task={"id": "resp_fx1", "status": "completed"})
+            await p.answers(1)
+            return p, r, await p.hang_up()
+    p, r, rec = asyncio.run(go())
+    assert r.status_code == 200, r.text
+    (ev,) = [e for e in p.events if e["type"] == "realtime.tool_result.delivered"]
+    assert (ev["name"], ev["task_id"], ev["status"]) == ("research", "resp_fx1", "completed")
+    assert (rec["tool_results"][0]["task_id"], rec["tool_results"][0]["status"]) == ("resp_fx1", "completed")
+    assert RESULT not in json.dumps(p.events)
+
+
+def test_a_task_started_in_a_call_is_one_event_with_ids_only():
+    said = []
+    rec = call_mod.CallRecord.__new__(call_mod.CallRecord)
+    rec.tasks, rec._publish = [], said.append
+    rec.task_started("work", "resp_1", "call_1")
+    rec.task_started("work", "resp_1", "call_1")
+    assert said == [{"type": "realtime.task.started", "task_id": "resp_1", "name": "work", "call_id": "call_1"}]
+
+
 def test_a_result_that_comes_while_the_model_is_answering_is_answered_once_when_that_answer_ends(mcp_url):
     """Pipecat holds a response create while a response is being given, and at its end makes it only for a result of
     the model's own calls: without the harness the result would never be answered. It is answered, once."""
@@ -226,8 +250,12 @@ def test_a_session_with_no_live_call_answers_409_call_ended():
     ({"tool": "research", "text": RESULT, "arguments": '"a string"'}, "arguments"),
     ({"tool": "research", "text": RESULT, "arguments": {"topic": "lisbon"}}, "arguments"),
     ({"tool": "research", "text": RESULT, "arguments": json.dumps({"q": "x" * 504})}, "arguments"),
+    ({"tool": "research", "text": RESULT, "task": "resp_1"}, "task"),
+    ({"tool": "research", "text": RESULT, "task": {"id": "../x", "status": "completed"}}, "task"),
+    ({"tool": "research", "text": RESULT, "task": {"id": "resp_1", "status": "started"}}, "task"),
 ], ids=["no-tool", "upper", "digit-first", "dash", "33-chars", "newline", "not-a-string", "no-text", "blank-text",
-        "text-object", "args-not-json", "args-list", "args-string", "args-object", "args-513-chars"])
+        "text-object", "args-not-json", "args-list", "args-string", "args-object", "args-513-chars",
+        "task-string", "task-id", "task-not-ended"])
 def test_a_result_that_cannot_be_used_is_refused_with_422_by_name(body, param):
     server, c = _app()
     sid = _connecting_call(c)
