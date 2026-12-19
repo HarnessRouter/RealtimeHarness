@@ -3,9 +3,12 @@ what is never contacted, and that every call is answered (design §5, UHP Harnes
 import json
 import asyncio
 import socket
+import types
+
+import pytest
 
 from realtime_harness.config import HarnessConfig, McpServer
-from realtime_harness.tools import ToolExecutor
+from realtime_harness.tools import ToolExecutor, started_task
 
 
 def _run(coro):
@@ -18,7 +21,7 @@ def test_tools_are_offered_from_enabled_servers_and_a_disabled_tool_is_not(mcp_u
         await ex.open()
         try:
             names = sorted(f["name"] for f in ex.functions())
-            assert names == ["broken", "order_status", "weather"]
+            assert names == ["broken", "order_status", "research", "weather"]
             weather = next(f for f in ex.functions() if f["name"] == "weather")
             assert weather["type"] == "function" and weather["parameters"]["properties"]["city"]["type"] == "string"
             assert "$schema" not in weather["parameters"]
@@ -46,6 +49,34 @@ def test_a_disabled_server_is_never_contacted_and_an_unreachable_one_fails_nothi
         finally:
             await ex.close()
     _run(go())
+
+
+def test_a_tool_that_starts_a_task_is_told_of_once_by_its_metadata_alone(mcp_url):
+    told = []
+
+    async def go():
+        ex = ToolExecutor(HarnessConfig(id="h", name="h", mcp_servers=[McpServer("fx", mcp_url)]),
+                          on_task=lambda *a: told.append(a))
+        await ex.open()
+        try:
+            out = await ex.call("research", {"topic": "lisbon"}, "call_7")
+            await ex.call("weather", {"city": "Paris"}, "call_8")
+            return out
+        finally:
+            await ex.close()
+    out = _run(go())
+    assert told == [("research", "resp_fx1", "call_7")]
+    assert out == {"status": "done", "output": '{"status": "started", "task_id": "resp_fx1"}'}      # the model's, as before
+
+
+@pytest.mark.parametrize("meta", [None, {}, {"harnessrouter/task": "resp_1"}, {"harnessrouter/task": {"id": "resp_1"}},
+                                  {"harnessrouter/task": {"id": "../x", "status": "started"}},
+                                  {"harnessrouter/task": {"id": "a" * 201, "status": "started"}},
+                                  {"harnessrouter/task": {"id": 5, "status": "started"}},
+                                  {"harnessrouter/task": {"id": "resp_1", "status": "done"}}])
+def test_anything_else_in_a_results_metadata_starts_no_task(meta):
+    words = [types.SimpleNamespace(type="text", text='{"status": "started", "task_id": "resp_1"}')]
+    assert started_task(types.SimpleNamespace(meta=meta, content=words)) is None
 
 
 def test_every_call_is_answered(mcp_url):
