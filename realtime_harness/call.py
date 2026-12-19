@@ -44,8 +44,9 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
+from . import live
 from .config import transcription_language
-from .credentials import Connection, Credentials
+from .credentials import Connection, CredentialError, Credentials
 from .device import SAMPLE_RATE
 from .tools import ToolExecutor
 
@@ -138,6 +139,9 @@ class CallRecord:
         # the tasks' results the operator put into the call (tool_result): which tool, under which call_id, how long
         self.tool_results: list[dict] = []
         self.greeted = False        # the model was asked to speak first (the operator placed the call with greet)
+        # the provider's service is still working on the turn though it said its part (GPT-Live while its brain works
+        # on a hand-over, live.py): the turn does not end until it is not
+        self.held: Callable[[], bool] | None = None
         self._publish = publish
         self._ending: asyncio.TimerHandle | None = None
 
@@ -309,6 +313,9 @@ class CallRecord:
         self._ending = None
         t = self.current
         if t is None or t.calls_pending():
+            return
+        if self.held is not None and self.held():
+            self._ending = asyncio.get_running_loop().call_later(TURN_END_GRACE_S, self._end_if_settled, waited)
             return
         if not waited and t.output and t.output[-1].get("type") == "function_call_output":
             # the results are in, and the model's answer to them is the rest of this turn
@@ -630,12 +637,18 @@ async def provider_service(credentials: Credentials, model: str, harness, functi
                            instructions: str | None, opened: list[Connection], earlier: list[dict] | None = None,
                            greet: bool = False):
     """The provider's realtime service for one call, and the context its aggregators share: the OpenAI realtime
-    wire's, or Gemini Live's, as the first connection says. Each connection uses a fresh credential from the
-    harness's credentials, and every one is recorded in `opened`, to be released.
+    wire's, GPT-Live's (with the harness's brain model, live.py) or Gemini Live's, as the first connection says. Each
+    connection uses a fresh credential from the harness's credentials, and every one is recorded in `opened`, to be
+    released.
 
     `greet`: the model speaks first, on the OpenAI wire. Gemini Live starts a turn only from the caller's input, so a
     call there does not greet (the server refuses `greet` for a Gemini model; this covers an upstream that answers
     with Gemini for another model's name), and the record says it did not."""
+    brain = None
+    if live.is_live(model):
+        if not harness.brain_model:
+            raise CredentialError(f"{model} hands its reasoning to a brain model, and the harness names none")
+        brain = credentials.brain(harness.brain_model)          # before any connection: a call without one never starts
     first = await credentials.connect(model)
     opened.append(first)
     ready = [first]
@@ -649,6 +662,10 @@ async def provider_service(credentials: Credentials, model: str, harness, functi
     if first.provider == "gemini":
         from .gemini_call import gemini_service
         return gemini_service(connections, first.model, harness, functions, instructions, earlier or [])
+    if first.provider == "openai-live":
+        if brain is None:
+            raise CredentialError(f"the provider answered {model!r} with GPT-Live, and the call has no brain model")
+        return live.live_service(connections, first, harness, functions, instructions, earlier or [], greet, brain)
     return _openai_service(first, connections, harness, functions, instructions, earlier or [], greet)
 
 
@@ -660,9 +677,11 @@ def _transcript_source(frame) -> str | None:
 
 
 def _recorder_class():
-    from pipecat.frames.frames import (FunctionCallCancelFrame, FunctionCallInProgressFrame, FunctionCallResultFrame,
-                                       InterimTranscriptionFrame, InterruptionFrame, LLMFullResponseEndFrame,
-                                       MetricsFrame, TranscriptionFrame, TTSTextFrame)
+    from pipecat.frames.frames import (ExternalFunctionCallCancelFrame, ExternalFunctionCallInProgressFrame,
+                                       ExternalFunctionCallResultFrame, FunctionCallCancelFrame,
+                                       FunctionCallInProgressFrame, FunctionCallResultFrame, InterimTranscriptionFrame,
+                                       InterruptionFrame, LLMFullResponseEndFrame, MetricsFrame, TranscriptionFrame,
+                                       TTSTextFrame)
     from pipecat.metrics.metrics import LLMUsageMetricsData
     from pipecat.observers.base_observer import BaseObserver
 
@@ -699,6 +718,15 @@ def _recorder_class():
             elif isinstance(f, FunctionCallResultFrame):
                 self.record.call_finished(f.tool_call_id, f.result)
             elif isinstance(f, FunctionCallCancelFrame):
+                self.record.call_finished(f.tool_call_id, {"error": "cancelled"})
+            # a GPT-Live call's tools run on its brain, in a pipeline of the brain's own: the voice's service reports
+            # each call here as an external one
+            elif isinstance(f, ExternalFunctionCallInProgressFrame):
+                self.record.call_started(f.tool_call_id, f.function_name, f.arguments)
+            elif isinstance(f, ExternalFunctionCallResultFrame):
+                if getattr(f, "is_final", True):
+                    self.record.call_finished(f.tool_call_id, f.result)
+            elif isinstance(f, ExternalFunctionCallCancelFrame):
                 self.record.call_finished(f.tool_call_id, {"error": "cancelled"})
             elif isinstance(f, MetricsFrame):
                 for d in f.data or []:
@@ -819,6 +847,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
                                               earlier=context_messages(history or []), greet=greet)
         llm._rth_on_greet = record.note_greeted
+        record.held = getattr(llm, "rth_busy", None)
 
         async def run_tool(params) -> None:
             out = await executor.call(params.function_name, dict(params.arguments or {}), llm.rth_call_id(params.tool_call_id))

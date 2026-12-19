@@ -1,0 +1,246 @@
+"""GPT-Live calls (realtime_harness/live.py): the voice hands what the caller asks to the harness's brain model, the
+brain runs the harness's tools, and the voice says the answer. Whole calls with no provider key: the server, a
+WebSocket device, the fixture MCP server, and the scripted voice and brain of tests/fake_live.py."""
+import asyncio
+import contextlib
+import json
+
+import httpx
+import pytest
+import uvicorn
+
+from conftest import free_port
+from fake_live import FakeBrain, FakeLive
+from realtime_harness import live
+from realtime_harness.config import ConfigError, HarnessConfig, McpServer
+from realtime_harness.credentials import (AzureKey, Brain, ByModel, Connection, CredentialError, Credentials,
+                                          GeminiKey, HarnessRouterMint, OpenAIKey, ServerCall)
+from realtime_harness.uhp import Server, create_app
+from test_call_e2e import H, KEY, Phone
+
+MODEL = "gpt-live-1.2"
+OPKEY = "live-operator"
+OPH = {"Authorization": f"Bearer {OPKEY}"}
+
+
+class LiveCredentials(Credentials):
+    """One credential per voice connection, as a server's mint gives; each is released once. The brain is the fake's."""
+
+    def __init__(self, url: str, brain_url: str):
+        self.url, self.brain_url, self.minted, self.released = url, brain_url, 0, []
+
+    async def connect(self, model: str) -> Connection:
+        self.minted += 1
+        return Connection(url=self.url, headers={"Authorization": f"Bearer secret-{self.minted}"}, model=model,
+                          ref={"n": self.minted}, provider="openai-live")
+
+    def brain(self, model: str) -> Brain:
+        return Brain(base_url=self.brain_url, api_key="brain-key", model=model, headers={})
+
+    async def release(self, conn: Connection) -> None:
+        self.released.append(conn.ref["n"])
+
+
+@contextlib.asynccontextmanager
+async def serving(mcp_url: str, fake: FakeLive, brain: FakeBrain, **harness):
+    async with brain.serving() as brain_url:
+        creds = LiveCredentials(await fake.start(), brain_url)
+        fields = {"brain_model": "gpt-5.5", **harness}
+        server = Server([HarnessConfig(id="desk", name="Desk", instructions="Answer in English.",
+                                       mcp_servers=[McpServer("fx", mcp_url)], **fields)],
+                        creds, {KEY}, models=[MODEL, "gpt-realtime-2.1"], operator_keys={OPKEY})
+        port = free_port()
+        uv = uvicorn.Server(uvicorn.Config(create_app(server), host="127.0.0.1", port=port, log_level="warning"))
+        task = asyncio.create_task(uv.serve())
+        while not uv.started:
+            await asyncio.sleep(0.05)
+        try:
+            yield f"http://127.0.0.1:{port}", server, creds
+        finally:
+            uv.should_exit = True
+            await task
+            await fake.stop()
+
+
+def _messages(turn: dict) -> list[str]:
+    return [i["content"][0]["text"].strip() for i in turn["output"] if i["type"] == "message"]
+
+
+def test_the_voice_hands_the_question_to_the_brain_which_runs_the_tool_and_the_voice_says_the_answer(mcp_url):
+    fake, brain = FakeLive(["What is the weather in Paris?"]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.say()
+            await p.answers(1)
+            return await p.hang_up(), creds
+    rec, creds = asyncio.run(go())
+    t = rec["responses"][0]
+    assert t["input"][0]["content"][0]["text"].strip() == "What is the weather in Paris?"
+    # one turn: the question, the voice's own line, the brain's tool call and its result, and the answer
+    assert [i["type"] for i in t["output"]] == ["message", "function_call", "function_call_output", "message"]
+    assert _messages(t) == ["Let me check.", "The weather in Paris: clear, 18 degrees."]
+    assert t["output"][1]["name"] == "weather" and t["output"][1]["call_id"] == t["output"][2]["call_id"]
+    assert json.loads(json.loads(t["output"][2]["output"])["output"])["celsius"] == 18     # the executor's answer
+    # the voice: the owner's instructions and the hand-over note, the harness's voice, client delegation, no tools
+    start = fake.sessions[0]["start"]
+    assert start["model"] == MODEL and start["delegation"] == {"type": "client"}
+    assert start["instructions"].startswith("Answer in English.") and live.VOICE_NOTE in start["instructions"]
+    assert start["audio"]["output"]["voice"] == "marin" and "tools" not in start
+    assert fake.sessions[0]["auth"] == "Bearer secret-1"
+    # the answer went back on the hand-over it answers, to be said
+    said = [e for e in fake.sessions[0]["sent"] if e["type"] == "session.commentary.append"]
+    assert said and all(e["delegation_id"] for e in said)
+    # the brain: the model the harness names, its key, the owner's instructions and the harness's tools
+    first = brain.requests[0]
+    assert first["model"] == "gpt-5.5" and set(brain.auth) == {"Bearer brain-key"}
+    assert {t["function"]["name"] for t in first["tools"]} >= {"weather", "order_status"}
+    assert "Answer in English." in first["messages"][0]["content"]
+    assert "What is the weather in Paris?" in json.dumps(first["messages"][-1])
+    assert rec["status"] == "completed" or rec["responses"][0]["status"] == "completed"
+    assert sorted(creds.released) == list(range(1, creds.minted + 1))
+
+
+def test_a_gpt_live_call_needs_the_harness_to_name_a_brain_and_a_text_turn_cannot_run_on_it(mcp_url):
+    fake, brain = FakeLive([]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain, brain_model="") as (base, server, creds):
+            async with httpx.AsyncClient() as c:
+                call = await c.post(f"{base}/v1/realtime/sessions", headers=H, json={"model": MODEL})
+                turn = await c.post(f"{base}/v1/responses", headers=H, json={"model": MODEL, "input": "Hello"})
+            return call, turn, creds
+    call, turn, creds = asyncio.run(go())
+    assert call.status_code == 422 and call.json()["error"]["code"] == "brain_model_required"
+    assert turn.status_code == 422 and turn.json()["error"]["code"] == "text_turn_unsupported"
+    assert creds.minted == 0 and fake.sessions == []                 # refused before any connection
+
+
+def test_typed_words_go_to_the_brain_and_the_voice_says_its_answer(mcp_url):
+    fake, brain = FakeLive([]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Tokyo?"}))
+            await p.answers(1)
+            return await p.hang_up()
+    rec = asyncio.run(go())
+    t = rec["responses"][0]
+    assert t["input"][0]["content"][0]["text"] == "What is the weather in Tokyo?"
+    assert [i["type"] for i in t["output"]] == ["function_call", "function_call_output", "message"]
+    assert _messages(t) == ["The weather in Tokyo: clear, 18 degrees."]
+    assert any("The caller typed: What is the weather in Tokyo?" in json.dumps(r["messages"]) for r in brain.requests)
+    # the answer answers no hand-over, so the voice was told to say it (live.SAY_NOW)
+    said = [e for e in fake.sessions[0]["sent"] if e["type"] == "session.instructions.append"]
+    assert said and said[0]["delegation_id"] is None and said[0]["content"].startswith(live.SAY_NOW)
+    assert not [e for e in fake.sessions[0]["sent"] if e["type"] == "session.commentary.append"]
+
+
+class OperatorPhone(Phone):
+    """A device on a call the operator placed: a session answers only the key that made it."""
+
+    async def _stream(self) -> None:
+        async with httpx.AsyncClient(timeout=None) as c:
+            async with c.stream("GET", f"{self.base}/v1/sessions/{self.id}/events", headers=OPH) as r:
+                async for line in r.aiter_lines():
+                    if line.startswith("data: "):
+                        self.events.append(json.loads(line[6:]))
+
+
+def test_a_greeting_call_on_gpt_live_opens_with_the_voice_and_adds_no_caller_line(mcp_url):
+    fake, brain = FakeLive([]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = OperatorPhone(base)
+            async with httpx.AsyncClient() as c:
+                s = (await c.post(f"{base}/v1/realtime/sessions", headers=OPH, json={"model": MODEL, "greet": True})).json()
+            p.id, p.url = s["id"], s["connect"]["url"]
+            p._follow = asyncio.create_task(p._stream())
+            await p.connect(s["connect"]["token"])
+            await p.until("response.completed")
+            await p.ws.close(code=1000)
+            await asyncio.wait_for(p._follow, 10)
+            async with httpx.AsyncClient() as c:
+                return (await c.get(f"{base}/v1/sessions/{p.id}", headers=OPH)).json()
+    rec = asyncio.run(go())
+    start = fake.sessions[0]["start"]
+    assert not start.get("input")                                     # nothing added to the conversation
+    opening = [e for e in fake.sessions[0]["sent"] if e["type"] == "session.commentary.append"][0]
+    assert opening["delegation_id"] is None and opening["content"] == live.GREETING
+    assert rec["greeted"] is True and rec["responses"][0]["input"] == []
+
+
+def test_a_voice_connection_that_drops_is_replaced_and_starts_from_what_was_said(mcp_url):
+    fake = FakeLive(["What is the weather in Paris?", "What is the weather in Lisbon?", "What is the weather in Tokyo?"],
+                    drop_after=1)
+    brain = FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.say()
+            await p.answers(1)
+            await p.say()                                             # heard, then the connection goes
+            await p.until("realtime.session.provider_reconnected")
+            await p.say()
+            await p.answers(2)
+            return await p.hang_up(), creds
+    rec, creds = asyncio.run(go())
+    assert len(fake.sessions) == 2 and fake.sessions[1]["auth"] == "Bearer secret-2"
+    seeded = json.dumps(fake.sessions[1]["start"].get("input") or [])
+    assert "What is the weather in Paris?" in seeded and "18 degrees" in seeded
+    answered = [t for t in rec["responses"] if t["status"] == "completed"]
+    assert _messages(answered[-1])[-1] == "The weather in Tokyo: clear, 18 degrees."
+    assert sorted(creds.released) == [1, 2]
+
+
+def test_where_a_gpt_live_call_connects_and_where_its_brain_runs(monkeypatch):
+    monkeypatch.delenv("RTH_BRAIN_BASE_URL", raising=False)
+    monkeypatch.setenv("RTH_AZURE_DEPLOYMENT", "realtime-deployment")       # the realtime model's, never GPT-Live's
+    az = AzureKey("https://res.openai.azure.com", "az-key")
+    c = asyncio.run(az.connect("gpt-live-1.1"))
+    assert (c.url, c.provider, c.model, c.headers) == ("wss://res.openai.azure.com/openai/v1/live/sessions",
+                                                       "openai-live", "gpt-live-1.1", {"api-key": "az-key"})
+    assert asyncio.run(az.connect("gpt-realtime-2.1")).provider == "openai"
+    b = az.brain("gpt-5.5")
+    assert (b.base_url, b.model, b.headers) == ("https://res.openai.azure.com/openai/v1", "gpt-5.5", {"api-key": "az-key"})
+    oa = OpenAIKey("oa-key")
+    c = asyncio.run(oa.connect(MODEL))
+    assert c.url == "wss://api.openai.com/v1/live/sessions" and c.provider == "openai-live"
+    assert oa.brain("gpt-5.5").base_url == "https://api.openai.com/v1"
+    # a brain endpoint of the process's own: any OpenAI-compatible API, over the provider's
+    monkeypatch.setenv("RTH_BRAIN_BASE_URL", "https://brains.example/v1/")
+    monkeypatch.setenv("RTH_BRAIN_API_KEY", "own-key")
+    b = ByModel(az, None).brain("claude-sonnet-5.5")
+    assert (b.base_url, b.api_key, b.headers) == ("https://brains.example/v1", "own-key", {})
+    monkeypatch.delenv("RTH_BRAIN_API_KEY")
+    with pytest.raises(CredentialError):
+        az.brain("gpt-5.5")
+    monkeypatch.delenv("RTH_BRAIN_BASE_URL")
+    with pytest.raises(CredentialError):
+        ByModel(None, GeminiKey("g-key")).brain("gpt-5.5")
+    # a server's mint and a call's upstream do not hand GPT-Live over yet: refused before any request
+    with pytest.raises(CredentialError):
+        asyncio.run(HarnessRouterMint("https://server.example", "h", "tok").connect(MODEL))
+    with pytest.raises(CredentialError):
+        asyncio.run(ServerCall("https://server.example/up", "tok").connect(MODEL))
+    with pytest.raises(CredentialError):
+        ServerCall("https://server.example/up", "tok").brain("gpt-5.5")
+
+
+def test_a_harness_names_its_brain_model_in_one_string():
+    assert HarnessConfig.from_dict({"id": "h", "brain_model": " gpt-5.5 "}).brain_model == "gpt-5.5"
+    assert HarnessConfig.from_dict({"id": "h"}).brain_model == ""
+    with pytest.raises(ConfigError):
+        HarnessConfig.from_dict({"id": "h", "brain_model": "m" * 201})
+    assert live.is_live("gpt-live-1.2") and live.is_live("GPT-Live-1.1") and not live.is_live("gpt-realtime-2.1")
+
+
+def test_what_the_voice_is_told_to_say_goes_in_pieces_under_the_wires_limit():
+    pieces = live.chunks("word " * 700)
+    assert len(pieces) == 3 and all(len(p) <= live.CHUNK_CHARS for p in pieces)
+    assert " ".join(pieces).split() == ["word"] * 700
+    assert live.chunks("Order 1042 has shipped.") == ["Order 1042 has shipped."] and live.chunks("  ") == []

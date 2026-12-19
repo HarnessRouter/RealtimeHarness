@@ -25,7 +25,7 @@ from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
-from . import gemini
+from . import gemini, live
 from .call import TOOL_RESULT_MAX, TYPED_MAX, CallRecord, NotReady, run_call
 from . import webrtc
 from .device import DeviceLink
@@ -426,6 +426,14 @@ class Server:
         elif model not in self.models:
             raise UhpError(422, "model_unavailable", f"This server does not run {model!r}.", param="model",
                            detail={"available": list(self.models)})
+        if live.is_live(model):
+            # GPT-Live speaks and listens only: what the caller asks is worked out by the harness's brain model
+            if what == "turn":
+                raise UhpError(422, "text_turn_unsupported", f"{model} takes no typed turn; a text turn runs on "
+                               "another model.", param="model")
+            if not h.brain_model:
+                raise UhpError(422, "brain_model_required", f"{model} hands its reasoning to a brain model, and the "
+                               "harness names none (brain_model).", param="model")
         handed = ({"harness"} if given is not None else set()) | ({"upstream"} if upstream is not None else set())
         return session, h, credentials, model, handed
 

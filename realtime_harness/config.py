@@ -96,12 +96,19 @@ class HarnessConfig:
     # come out in another language (measured on gemini-3.8-live: an English caller's "Perfect, thanks for
     # confirming everything" was transcribed "perfecto Gracias. Por confirmar todo.").
     languages: list[str] = field(default_factory=list)
+    # the model a voice-only model (GPT-Live) hands its reasoning to: it holds the harness's tools and answers what the
+    # caller asks, and the voice speaks its answer (realtime_harness/live.py). Any model an OpenAI-compatible endpoint
+    # serves; a GPT-Live call needs one, other models do not use it
+    brain_model: str = ""
 
     @classmethod
     def from_dict(cls, d: dict, env: bool = True) -> "HarnessConfig":
         hid = str(d.get("id") or "").strip()
         if not hid:
             raise ConfigError("a harness needs an id")
+        brain = str(d.get("brain_model") or "").strip()
+        if len(brain) > 200:
+            raise ConfigError(f"harness {hid!r}: brain_model names one model")
         timeout = float(d.get("tool_timeout_seconds") or DEFAULT_TOOL_TIMEOUT_S)
         minutes = float(d.get("max_call_minutes") or DEFAULT_MAX_CALL_MINUTES)
         if timeout <= 0 or minutes <= 0:
@@ -113,7 +120,7 @@ class HarnessConfig:
                    tool_timeout_seconds=timeout, max_call_minutes=minutes,
                    default_model=str(d.get("default_model") or ""),
                    transcription_model=str(d.get("transcription_model") or ""),
-                   languages=languages_of(d.get("languages"), hid))
+                   languages=languages_of(d.get("languages"), hid), brain_model=brain)
 
 
 _LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")

@@ -231,10 +231,47 @@ A session's model picks its provider. One server with both credentials serves bo
 | Azure OpenAI | `gpt-realtime-2.1` (a deployment), on the OpenAI realtime wire | `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`, or a server's short-lived credential | **R-01 to R-11, 11/11**, over WebSocket and WebRTC, through a server's short-lived credential, 2026-10-27 ([report](docs/reports/realtime-checks-2026-10-27.json)) |
 | Gemini Live | `gemini-3.8-live`, on Google's Live API (Gemini API, `v1beta`) | `GEMINI_API_KEY`, or an ephemeral token per connection from a server | **R-01 to R-11, 11/11**, over WebSocket and WebRTC, with a key ([report](docs/reports/realtime-checks-gemini-3.8-live-2026-11-30.json)) and with an ephemeral token per connection ([report](docs/reports/realtime-checks-gemini-3.8-live-token-2026-11-30.json)), 2026-11-30 |
 | OpenAI | the OpenAI realtime wire | `OPENAI_API_KEY` | Not measured. It uses the same wire as Azure OpenAI. |
+| Azure OpenAI, OpenAI | `gpt-live-1.2`, `gpt-live-1.1` (GPT-Live: a voice, with a brain model, [below](#gpt-live-a-voice-and-a-brain)) | as above, for the voice and the brain; or `RTH_BRAIN_BASE_URL` for the brain | A live check on Azure OpenAI, 2026-12-19, both models with a gpt-5.5 brain: a spoken question and typed words, each answered with an MCP tool, recorded as one turn each. R-01 to R-11 not run on it yet. |
 
 Not supported yet: Vertex AI for Gemini, Nova Sonic, Grok Voice and the other providers in
 [design §10](docs/design.md), each until it is measured. A Gemini Live model answers in audio only, so a typed
 turn on it is spoken, its text is the provider's transcript, and it is billed as audio output.
+
+### GPT-Live: a voice and a brain
+
+A GPT-Live model speaks and listens, and hands the reasoning to another model. It holds the conversation, says a
+short line of its own when a request needs work ("let me check"), and hands the request over. The harness's
+**brain model** works it out with the harness's tools (every MCP server of the harness, memory and plugins among
+them), and the voice says the answer in its own words. Name the brain in the harness file:
+
+```yaml
+default_model: gpt-live-1.2
+brain_model: gpt-5.5            # any model an OpenAI-compatible API serves
+```
+
+- **Where the brain runs.** On the same Azure OpenAI resource (`/openai/v1`, the brain naming a deployment) or
+  OpenAI account as the voice, or on any OpenAI-compatible API given by `RTH_BRAIN_BASE_URL` and
+  `RTH_BRAIN_API_KEY`.
+- **Measured on Azure OpenAI**, 2026-12-19, with a gpt-5.5 brain:
+  - The hand-over comes 0.7 to 1.0 s after the caller stops. It names no task, so the brain reads what the
+    caller said since the last one.
+  - The voice's own line comes at about 1 s.
+  - Its first words of the answer come 0.55 to 0.85 s after the brain's answer reaches it.
+  - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
+    sooner.
+- **Typed words** (`realtime.input.text`) go to the brain, since GPT-Live takes no typed turn, and the voice says
+  its answer. So does a task's result put into the call (`POST /v1/sessions/{id}/items`).
+- **The brain's answer is always said.** Everything the brain writes, other than its reasoning, is for the
+  caller; it is told to write nothing else.
+- **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.
+- **Not yet:**
+  - A text turn (`POST /v1/responses`) on a GPT-Live model is refused.
+  - A call through a HarnessRouter server's mint or an operator's upstream is refused until a server can hand
+    GPT-Live over.
+  - The harness's `languages` are not passed to GPT-Live, which detects the caller's language itself.
+  - The record has no usage for the voice, which the provider counts in seconds.
+- **The deployment** of a GPT-Live model on Azure is named as the model (`gpt-live-1.2`). `RTH_AZURE_DEPLOYMENT`
+  is the realtime model's.
 
 ## Measured, not implied
 
@@ -297,6 +334,7 @@ tool_timeout_seconds: 10        # default 10
 max_call_minutes: 20            # default 30; the call ends with reason "budget"
 transcription_model: ""         # the provider's model that transcribes the caller; empty: the provider's default
 languages: [en-US]              # what callers speak (BCP-47), the most likely first; left out, detected per line
+brain_model: gpt-5.5            # GPT-Live only: the model it hands the reasoning to, with the tools
 disabled_tools: [delete_account]
 mcp_servers:
   - name: orders
@@ -321,6 +359,7 @@ this server runs (repeat it); the first is the default, `gpt-realtime-2.1` when 
 | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` | Azure OpenAI. `RTH_AZURE_DEPLOYMENT` names the deployment when it is not the model id. |
 | `OPENAI_API_KEY` | OpenAI (used when there is no Azure endpoint). |
 | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | Gemini Live. |
+| `RTH_BRAIN_BASE_URL`, `RTH_BRAIN_API_KEY` | Where a GPT-Live call's brain model runs: any OpenAI-compatible API. Left out, the brain runs on the Azure OpenAI resource or OpenAI account above. |
 | `RTH_SERVER_URL`, `RTH_SERVER_HARNESS`, `RTH_SERVER_TOKEN` or `RTH_SERVER_TOKEN_FILE` | A HarnessRouter server's mint, in place of any provider key ([below](#behind-a-harnessrouter-server)). |
 | `RTH_ICE_SERVERS` | STUN servers for WebRTC, comma separated, for a server behind a NAT. |
 
