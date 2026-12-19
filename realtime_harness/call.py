@@ -26,6 +26,12 @@ From the device: `realtime.input.mute`, `realtime.input.unmute`, `realtime.respo
 `realtime.session.end`, and `realtime.input.text` {text}: words the caller typed, taken as said (the model answers them
 aloud, and the record keeps them as the caller's message). To the device: the session's events, the same ones `GET /v1/sessions/{id}/events`
 streams.
+
+From the operator (the server this harness works for), and never from the device: a task's result, put into the live
+call by `POST /v1/sessions/{id}/items` (uhp.py). It goes to the model as a tool's data, never as a system message or
+as the caller's words: on the OpenAI realtime wire a `function_call` item and its `function_call_output`; on Gemini
+Live, which takes a function response only for a call it made, the caller's text input in a fixed wrapper that says
+it is a tool's data. The model then answers it, and the record keeps it as a tool result (`CallRecord.tool_result`).
 """
 from __future__ import annotations
 
@@ -62,6 +68,10 @@ SAY_BEFORE_A_TOOL = "Before you use a tool, tell the caller in a few words what 
 DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end",
                  "realtime.input.text"}
 TYPED_MAX = 4000                  # the most of one typed message the model is given; the rest is not sent
+TOOL_RESULT_MAX = 4000            # the most of one task's result the model is given (POST /v1/sessions/{id}/items)
+# A task's result that comes while the provider's connection is not ready (it is being replaced) waits this long for it,
+# and is not delivered after that (`NotReady`).
+RESULT_READY_WAIT_S = 10.0
 # The image tokens in a usage, beside the audio ones: `input_image_tokens` (inside `input_tokens`, cached ones
 # included) and `cache_read_image_tokens` (inside `cache_read_tokens` and `input_image_tokens`). Each is there
 # only when the provider reported it.
@@ -70,6 +80,22 @@ IMAGE_USAGE_KEYS = ("input_image_tokens", "cache_read_image_tokens")
 
 def _id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(12)}"
+
+
+class NotReady(Exception):
+    """A task's result could not go into the call: its provider connection was not ready in RESULT_READY_WAIT_S, or
+    the call is ending. Nothing of it was sent."""
+
+
+async def wait_until(ready: Callable[[], bool], seconds: float) -> bool:
+    """Whether `ready()` holds within `seconds`, looked at every tenth of a second."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while not ready():
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
 
 
 @dataclass
@@ -109,6 +135,9 @@ class CallRecord:
         # tokens spent, and a server that bills the call reads this total, not only the turns'
         self.call_usage: dict | None = None
         self.ignored_device_events = 0
+        # the tasks' results the operator put into the call (tool_result): which tool, under which call_id, how long
+        self.tool_results: list[dict] = []
+        self.greeted = False        # the model was asked to speak first (the operator placed the call with greet)
         self._publish = publish
         self._ending: asyncio.TimerHandle | None = None
 
@@ -139,6 +168,18 @@ class CallRecord:
                 "content": [{"type": "input_text", "text": text}]}
         self.pending_input.append(item)
         self.event({"type": "realtime.input_transcript.done", "item_id": item["id"], "transcript": text, "typed": True})
+
+    def note_greeted(self) -> None:
+        self.greeted = True
+
+    def tool_result(self, name: str, call_id: str, chars: int) -> None:
+        """A task's result the operator put into the call: a tool's data, never the caller's words, so no turn takes it as
+        its input. Kept as which tool it is the result of, the call_id it went in under, and its length in characters;
+        the text is the operator's, and is not kept here. On the stream as realtime.tool_result.delivered."""
+        entry = {"type": "tool_result", "call_id": call_id, "name": name, "chars": int(chars),
+                 "created_at": int(time.time())}
+        self.tool_results.append(entry)
+        self.event({"type": "realtime.tool_result.delivered", "call_id": call_id, "name": name, "chars": int(chars)})
 
     def user_saying(self, delta: str, source: str | None = None) -> None:
         """The caller's words as the provider transcribes them, before the transcript is final: each piece is a
@@ -371,12 +412,16 @@ class _ResponseUsageTap:
         return message
 
 
-def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Connection]]"):
+def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Connection]]", greet: bool = False):
     """The provider's realtime service as this harness runs it:
 
     - It starts from the session's earlier messages: each is a conversation item, sent once the provider
       session is configured and before anything is said. Pipecat's own way packs a history into one user
       message and asks the model to answer it, which speaks first and races the caller.
+    - The model does not speak first, unless the operator placed the call with `greet` (`greet`): then, once the
+      first provider session is configured and seeded, one response is asked for, with no item added, so what the
+      model says comes from its instructions and the earlier messages. Once per call: a connection that replaces a
+      dropped one does not greet again.
     - Every connection, the first and any after a drop, authenticates with a fresh credential from the
       harness's credentials (a server's mint gives one per connection).
     - A provider connection that ends without the harness ending it calls `_rth_dropped`.
@@ -390,6 +435,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_seed = list(earlier)
         _rth_dropped = None
         _rth_images = None          # the image tokens of the `response.done` being handled, as the provider sent them
+        _rth_answer_owed = False    # a response the harness asked for (a task's result, the greeting) is owed
+        _rth_greet = greet          # the model speaks first on this call, once (cleared when it is asked to)
+        _rth_on_greet = None        # told when the greeting is asked for (the record's `greeted`)
 
         async def _auth_headers(self) -> dict[str, str]:
             return dict((await connections()).headers)
@@ -402,6 +450,14 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
                 await self.send_client_event(ev.ConversationItemCreateEvent(item=item))
             await super()._handle_evt_session_updated(evt)
+            if self._rth_greet:
+                # configured and seeded: the model speaks first, from its instructions and the earlier messages, with
+                # nothing added for it to answer. Cleared first: the session update the first response sends comes back
+                # here, and so does a replacement connection's, and neither greets again.
+                self._rth_greet = False
+                await self._rth_ask_answer()
+                if self._rth_on_greet is not None:
+                    self._rth_on_greet()
 
         async def _handle_context(self, context, direction):
             if not self._context:
@@ -453,6 +509,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         async def _rth_replace(self, messages: list[dict]) -> bool:
             """A new provider connection, on a fresh credential, seeded with `messages` (what each side said)."""
             self._rth_seed = list(messages)
+            self._rth_answer_owed = False       # the new connection has no response for it to follow
             await self._disconnect()
             self._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
             await self._connect()
@@ -485,19 +542,58 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             # (_handle_evt_response_done) unless a response begun after the words took them in.
             self._rth_typed_owed = bool(getattr(self, "_response_create_owed", False))
 
+        async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}") -> str:
+            """A task's result the operator put into the call: a tool's data, as a function call named for the tool and
+            its output, never a system or user message; then the model's answer to it, asked for as for typed words. The
+            items are sent here, marked as added by the harness (Pipecat's own way would send the text as a system item).
+            Returns the call_id they went in under, a fresh one (`rth_res_…`) that no call of the model's has.
+
+            A result that comes while the connection is being replaced waits for the new one, up to RESULT_READY_WAIT_S;
+            raises NotReady, having sent nothing, if it is not ready by then. A result that comes while the model is
+            still answering is answered when that answer ends, once, as typed words are (_handle_evt_response_done)."""
+            if not await wait_until(lambda: (bool(getattr(self, "_api_session_ready", False)) and self._websocket is not None
+                                             and not getattr(self, "_disconnecting", False)), RESULT_READY_WAIT_S):
+                raise NotReady
+            call_id = "rth_res_" + secrets.token_hex(8)
+            for item in (ev.ConversationItem(type="function_call", call_id=call_id, name=name, arguments=arguments),
+                         ev.ConversationItem(type="function_call_output", call_id=call_id, output=text)):
+                self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
+                await self.send_client_event(ev.ConversationItemCreateEvent(item=item))
+            await self._rth_ask_answer()
+            return call_id
+
+        async def _rth_ask_answer(self) -> None:
+            """The model's answer, asked for as Pipecat creates one (rth_send_text's way): with the context the
+            aggregators share, which Pipecat takes in only with their first frame. Pipecat holds a create while a
+            response is being given, and at its end makes it only for a result of the model's own calls: owed here,
+            and made at that end unless a response begun meanwhile took in what it was for (_handle_evt_response_done)."""
+            if self._context is None and getattr(self, "_rth_context", None) is not None:
+                self._context = self._rth_context
+            await self._create_response()
+            if getattr(self, "_response_create_owed", False):
+                self._rth_answer_owed = True
+
+        async def _handle_evt_conversation_item_added(self, evt):
+            # A function call the harness put in to carry a task's result: no model asked for it and nothing runs for
+            # it, so Pipecat, which tracks every function call item it is told of, is not told of it.
+            if evt.item.type == "function_call" and self._messages_added_manually.pop(evt.item.id, None):
+                return
+            await super()._handle_evt_conversation_item_added(evt)
+
         async def _handle_evt_response_done(self, evt):
-            owed = getattr(self, "_rth_typed_owed", False)
+            owed = getattr(self, "_rth_typed_owed", False) or self._rth_answer_owed
             await super()._handle_evt_response_done(evt)
             if owed:
-                self._rth_typed_owed = False
+                self._rth_typed_owed = self._rth_answer_owed = False
                 if not getattr(self, "_response_active", False):     # Pipecat made none for a tool's result
                     await self._create_response()
     return Seeded
 
 
 def _openai_service(first: Connection, connections, harness, functions: list[dict], instructions: str | None,
-                    earlier: list[dict]):
-    """The OpenAI realtime wire's service (OpenAI, Azure OpenAI) and the context its aggregators share."""
+                    earlier: list[dict], greet: bool = False):
+    """The OpenAI realtime wire's service (OpenAI, Azure OpenAI) and the context its aggregators share. `greet`: the
+    model speaks first (`_seeded`)."""
     from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
     from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
     from pipecat.processors.aggregators.llm_context import LLMContext
@@ -520,8 +616,8 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
     host = (urllib.parse.urlsplit(base).hostname or "").lower()
     cls = AzureRealtimeLLMService if host.endswith(".azure.com") else OpenAIRealtimeLLMService
     # the key passed here is never sent: every connection authenticates through `connections`
-    llm = _seeded(cls, earlier, connections)(api_key="per-connection", base_url=base, settings=settings,
-                                             function_call_timeout_secs=timeout)
+    llm = _seeded(cls, earlier, connections, greet)(api_key="per-connection", base_url=base, settings=settings,
+                                                    function_call_timeout_secs=timeout)
     tools = ToolsSchema(standard_tools=[FunctionSchema(
         name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
         required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
@@ -531,10 +627,15 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
 
 
 async def provider_service(credentials: Credentials, model: str, harness, functions: list[dict],
-                           instructions: str | None, opened: list[Connection], earlier: list[dict] | None = None):
+                           instructions: str | None, opened: list[Connection], earlier: list[dict] | None = None,
+                           greet: bool = False):
     """The provider's realtime service for one call, and the context its aggregators share: the OpenAI realtime
     wire's, or Gemini Live's, as the first connection says. Each connection uses a fresh credential from the
-    harness's credentials, and every one is recorded in `opened`, to be released."""
+    harness's credentials, and every one is recorded in `opened`, to be released.
+
+    `greet`: the model speaks first, on the OpenAI wire. Gemini Live starts a turn only from the caller's input, so a
+    call there does not greet (the server refuses `greet` for a Gemini model; this covers an upstream that answers
+    with Gemini for another model's name), and the record says it did not."""
     first = await credentials.connect(model)
     opened.append(first)
     ready = [first]
@@ -548,7 +649,7 @@ async def provider_service(credentials: Credentials, model: str, harness, functi
     if first.provider == "gemini":
         from .gemini_call import gemini_service
         return gemini_service(connections, first.model, harness, functions, instructions, earlier or [])
-    return _openai_service(first, connections, harness, functions, instructions, earlier or [])
+    return _openai_service(first, connections, harness, functions, instructions, earlier or [], greet)
 
 
 def _transcript_source(frame) -> str | None:
@@ -652,10 +753,16 @@ def _gate_class():
 
 
 async def run_call(device, *, harness, credentials: Credentials, model: str, record: CallRecord,
-                   ended: asyncio.Event, end_reason: list[str], history: list[dict] | None = None) -> None:
+                   ended: asyncio.Event, end_reason: list[str], history: list[dict] | None = None,
+                   attach: Callable[[Callable[[str, str, str], Awaitable[str]] | None], None] | None = None,
+                   greet: bool = False) -> None:
     """Serve one call on the device (a WebSocket `DeviceLink` or a `WebRTCDevice`) until the device hangs up or
     does not come back, the client cancels, the budget ends it, or the provider closes. `end_reason[0]` says
-    which."""
+    which.
+
+    `attach` is handed the call's way in for a task's result, `deliver(name, text, arguments) -> call_id`, once the
+    call runs, and None once it is over (uhp.py's `POST /v1/sessions/{id}/items`). `greet`: the model speaks first,
+    once, when the provider session is set up (`_seeded`); the record's `greeted` says whether it was asked to."""
     from pipecat.frames.frames import InterruptionFrame, OutputTransportMessageUrgentFrame
     from pipecat.pipeline.pipeline import Pipeline
     from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -710,7 +817,8 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         functions = executor.functions()
         instructions = call_instructions(harness.instructions, bool(functions))
         llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
-                                              earlier=context_messages(history or []))
+                                              earlier=context_messages(history or []), greet=greet)
+        llm._rth_on_greet = record.note_greeted
 
         async def run_tool(params) -> None:
             out = await executor.call(params.function_name, dict(params.arguments or {}), llm.rth_call_id(params.tool_call_id))
@@ -782,10 +890,22 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             publish_to_device(e)
         record._publish = both
 
+        async def deliver(name: str, text: str, arguments: str = "{}") -> str:
+            """A task's result, from the operator, into this call as a tool's data (rth_send_tool_result on either
+            wire); the record keeps it as a tool result, never as the caller's words."""
+            if end_reason:
+                raise NotReady
+            text = text[:TOOL_RESULT_MAX]
+            call_id = await llm.rth_send_tool_result(name, text, arguments)
+            record.tool_result(name, call_id, len(text))
+            return call_id
+
         budget = loop.call_later(harness.max_call_minutes * 60, finish, "budget")
         stop_watch = loop.create_task(_wait_and(ended, lambda: finish(end_reason[0] if end_reason else "hangup")))
         record.event({"type": "realtime.session.live", "session_id": record.session_id, "model": record.model,
                       "tools": [f["name"] for f in functions], "max_call_minutes": harness.max_call_minutes})
+        if attach is not None:
+            attach(deliver)
         runner = WorkerRunner(handle_sigint=False)
         await runner.add_workers(worker)
         try:
@@ -801,6 +921,8 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         record.event({"type": "error", "error": {"type": "harness_error", "code": "call_failed",
                                                  "message": f"The call could not continue ({type(e).__name__})."}})
     finally:
+        if attach is not None:
+            attach(None)
         if record.current is not None:
             record.end_turn("cancelled")
         for c in list(opened):
