@@ -51,11 +51,13 @@ def test_a_disabled_server_is_never_contacted_and_an_unreachable_one_fails_nothi
     _run(go())
 
 
-def test_a_tool_that_starts_a_task_is_told_of_once_by_its_metadata_alone(mcp_url):
+@pytest.mark.parametrize("entry, believed", [({"starts_tasks": True}, True), ({}, False), ({"starts_tasks": "true"}, False)],
+                         ids=["its-entry-says-so", "any-other-server", "not-a-flag"])
+def test_a_task_is_told_of_only_from_a_server_whose_entry_says_it_starts_them(mcp_url, entry, believed):
     told = []
 
     async def go():
-        ex = ToolExecutor(HarnessConfig(id="h", name="h", mcp_servers=[McpServer("fx", mcp_url)]),
+        ex = ToolExecutor(HarnessConfig(id="h", name="h", mcp_servers=[McpServer.from_dict({"name": "fx", "url": mcp_url, **entry})]),
                           on_task=lambda *a: told.append(a))
         await ex.open()
         try:
@@ -65,7 +67,7 @@ def test_a_tool_that_starts_a_task_is_told_of_once_by_its_metadata_alone(mcp_url
         finally:
             await ex.close()
     out = _run(go())
-    assert told == [("research", "resp_fx1", "call_7")]
+    assert told == ([("research", "resp_fx1", "call_7")] if believed else [])
     assert out == {"status": "done", "output": '{"status": "started", "task_id": "resp_fx1"}'}      # the model's, as before
 
 

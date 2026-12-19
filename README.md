@@ -392,7 +392,8 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
 ```
 
 - The tool says it started a task in its MCP result's metadata, `"_meta": {"harnessrouter/task": {"id": "…", "status":
-  "started"}}`; what it answers in words is the model's to read. The stream then has `realtime.task.started`, and the result
+  "started"}}`; what it answers in words is the model's to read. Only a server whose entry in `mcp_servers` has
+  `"starts_tasks": true` is believed; from any other server the metadata is ignored. The stream then has `realtime.task.started`, and the result
   that names the same task (`task`, optional, its status `completed`, `failed`, `incomplete` or `cancelled`) has its
   `task_id` and `status` on `realtime.tool_result.delivered`. So a page knows what is still being worked on, with no word
   of it read from a tool's answer. A result can end a task an earlier call started.

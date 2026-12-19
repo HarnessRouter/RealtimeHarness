@@ -199,7 +199,7 @@ class ToolExecutor:
         text = output_text(result)
         if getattr(result, "is_error", False):
             return {"error": "tool_error", "detail": text[:2000]}
-        task = started_task(result)
+        task = started_task(result) if self.servers[tool.server].config.starts_tasks else None
         if task and self.on_task is not None:
             self.on_task(name, task, str(call_id) if call_id else None)
         return {"status": "done", "output": text}
