@@ -60,6 +60,9 @@ class McpServer:
     headers: dict[str, str] = field(default_factory=dict)
     enabled: bool = True
     disabled_tools: list[str] = field(default_factory=list)
+    # its tools may start tasks (tools.py TASK_META): said by whoever wrote this entry, never by the server itself, so no
+    # other server's result can make a call look as if work were going on
+    starts_tasks: bool = False
 
     @classmethod
     def from_dict(cls, d: dict, env: bool = True) -> "McpServer":
@@ -75,7 +78,8 @@ class McpServer:
         headers = {str(k): (_env(str(v)) if env else str(v)) for k, v in (d.get("headers") or {}).items()}
         return cls(name=name, url=url, transport=transport, headers=headers,
                    enabled=bool(d.get("enabled", True)),
-                   disabled_tools=[str(t) for t in d.get("disabled_tools") or d.get("disabledTools") or []])
+                   disabled_tools=[str(t) for t in d.get("disabled_tools") or d.get("disabledTools") or []],
+                   starts_tasks=d.get("starts_tasks") is True)
 
 
 @dataclass

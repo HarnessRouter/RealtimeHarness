@@ -427,8 +427,16 @@ is still live, and the model speaks it. Only an operator key may do this, on a s
 
 ```text
 POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
-{"tool": "research", "text": "<the task's result>", "arguments": "{\"topic\": \"lisbon\"}"}
+{"tool": "research", "text": "<the task's result>", "arguments": "{\"topic\": \"lisbon\"}",
+ "task": {"id": "<the task's id>", "status": "completed"}}
 ```
+
+- The tool says it started a task in its MCP result's metadata, `"_meta": {"harnessrouter/task": {"id": "…", "status":
+  "started"}}`; what it answers in words is the model's to read. Only a server whose entry in `mcp_servers` has
+  `"starts_tasks": true` is believed; from any other server the metadata is ignored. The stream then has `realtime.task.started`, and the result
+  that names the same task (`task`, optional, its status `completed`, `failed`, `incomplete` or `cancelled`) has its
+  `task_id` and `status` on `realtime.tool_result.delivered`. So a page knows what is still being worked on, with no word
+  of it read from a tool's answer. A result can end a task an earlier call started.
 
 - `tool` names the tool the result is from: a lowercase letter, then at most 31 lowercase letters, digits or
   underscores. `text` is the result; past 4,000 characters it is cut to 4,000 and the answer says `"truncated": true`.
@@ -443,7 +451,7 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   results from untrusted sources away from a Gemini Live call, or use an OpenAI realtime model, where the result is a
   tool's output by the wire's own structure.
 - The record keeps it apart from what the caller said: the session's `tool_results` lists each one (`call_id`,
-  `name`, `chars`, `created_at`, never the text), the event stream has `realtime.tool_result.delivered`, and the turn
+  `name`, `chars`, `created_at`, and `task_id` and `status` when named, never the text), the event stream has `realtime.tool_result.delivered`, and the turn
   that answers it has no input.
 - The answer comes once the result is in the call, without waiting for the model's answer:
 
@@ -482,7 +490,9 @@ items and 64,000 characters in all). A call adds these endpoints (design §6.2):
 words as the provider transcribes them, on the message `.done` then names) and `.done`,
 `realtime.output_transcript.delta` and `.done`, per turn `response.created`, `response.output_item.added` and
 `.done`, `response.completed` (or `response.failed` with status `cancelled` after a barge-in),
-`realtime.tool_result.delivered` {call_id, name, chars} (a task's result the operator put into the call), and
+`realtime.task.started` {task_id, name, call_id} (a tool started a task that goes on beside the call),
+`realtime.tool_result.delivered` {call_id, name, chars, and task_id and status when the operator named the task} (a task's
+result the operator put into the call), and
 `realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed` or `error`. The
 device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.

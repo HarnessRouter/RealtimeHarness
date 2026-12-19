@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .config import HarnessConfig, McpServer
@@ -56,6 +57,22 @@ class ServerState:
     stop: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+# A tool that starts a task says which in its result's own metadata: {"harnessrouter/task": {"id": "...", "status": "started"}}
+TASK_META = "harnessrouter/task"
+TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
+
+
+def started_task(result) -> str | None:
+    """The id of the task a tool call started, from its result's metadata (TASK_META); None for any other result. Read from
+    there alone: what a tool answers in words is the model's to read and starts nothing."""
+    meta = getattr(result, "meta", None)
+    task = meta.get(TASK_META) if isinstance(meta, dict) else None
+    if not isinstance(task, dict) or task.get("status") != "started":
+        return None
+    tid = task.get("id")
+    return tid if isinstance(tid, str) and TASK_ID.fullmatch(tid) else None
+
+
 def output_text(result) -> str:
     """An MCP tool result as the text the model reads: structured content when the tool gave it, else
     its text parts. A part the model cannot hear (an image, audio) is named, not dropped in silence."""
@@ -78,6 +95,8 @@ def output_text(result) -> str:
 class ToolExecutor:
     harness: HarnessConfig
     servers: dict[str, ServerState] = field(default_factory=dict)
+    # told when a tool call starts a task: the tool's name, the task's id and the function call's id (None when it has none)
+    on_task: Callable[[str, str, str | None], None] | None = None
     tools: dict[str, Tool] = field(default_factory=dict)
     left_out: dict[str, str] = field(default_factory=dict)      # tool or server -> why it is not offered
 
@@ -180,6 +199,9 @@ class ToolExecutor:
         text = output_text(result)
         if getattr(result, "is_error", False):
             return {"error": "tool_error", "detail": text[:2000]}
+        task = started_task(result) if self.servers[tool.server].config.starts_tasks else None
+        if task and self.on_task is not None:
+            self.on_task(name, task, str(call_id) if call_id else None)
         return {"status": "done", "output": text}
 
     async def close(self) -> None:
