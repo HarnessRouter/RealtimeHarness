@@ -305,7 +305,7 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             except Exception as e:  # noqa: BLE001  # a send that fails is a dropped connection, reported as one
                 await self._handle_send_error(e)
 
-        async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}") -> str:
+        async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}", respond: bool = True) -> str:
             """A task's result the operator put into the call. The Live API takes a function response only for a call
             the model made, so the result goes in by the way typed words do (realtime text input, which the model
             answers as it answers the caller), in the fixed wrapper TOOL_RESULT_WRAPPER that says it is a tool's data and
@@ -313,7 +313,10 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             it under (`rth_res_…`).
 
             A result that comes while the session is being resumed or replaced waits for it, up to
-            RESULT_READY_WAIT_S; raises NotReady, having sent nothing, if it is not ready by then or the send fails."""
+            RESULT_READY_WAIT_S; raises NotReady, having sent nothing, if it is not ready by then or the send fails. Text
+            input is always answered here, so data that asks for no answer is refused (AnswersAll)."""
+            if not respond:
+                raise call_mod.AnswersAll
             if not await call_mod.wait_until(lambda: (self._session is not None and self._rth_ready.is_set()
                                                       and not self._rth_switching and not self._disconnecting),
                                              call_mod.RESULT_READY_WAIT_S):

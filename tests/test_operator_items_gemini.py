@@ -71,3 +71,16 @@ def test_a_tool_result_on_a_gemini_call_is_one_text_input_in_the_fixed_wrapper_a
     assert answer["input"] == [] and [i["type"] for i in answer["output"]] == ["message"]
     assert not any(e["type"].startswith("realtime.input_transcript") for e in p.events)
     assert RESULT not in json.dumps(rec) and RESULT not in json.dumps(p.events)
+
+
+def test_data_that_asks_for_no_answer_is_refused_on_gemini_which_answers_all_it_is_given(mcp_url):
+    async def go():
+        fake = FakeGemini([])
+        async with serving(mcp_url, fake) as (base, c):
+            p = await Phone(base).call()
+            r = await c.post(f"/v1/sessions/{p.id}/items", headers=OP, json={"tool": "screen", "text": "moved", "respond": False})
+            rec = await p.hang_up()
+            return r, rec
+    r, rec = asyncio.run(go())
+    assert r.status_code == 422 and r.json()["error"]["param"] == "respond"
+    assert not rec["tool_results"]

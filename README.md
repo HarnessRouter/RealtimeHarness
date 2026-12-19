@@ -398,6 +398,10 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   `task_id` and `status` on `realtime.tool_result.delivered`. So a page knows what is still being worked on, with no word
   of it read from a tool's answer. A result can end a task an earlier call started.
 
+- `"respond": false` gives the model data it is only to know (what changed on the caller's screen, say): no answer is asked
+  for, and the model knows it from its next answer on. Such data has a count and a pace of its own (60 a call, one every half
+  second) and its event carries `"respond": false`. Not for a result that names a `task`, which is always answered, and not
+  on Gemini Live, which answers whatever it is given (422).
 - `tool` names the tool the result is from: a lowercase letter, then at most 31 lowercase letters, digits or
   underscores. `text` is the result; past 4,000 characters it is cut to 4,000 and the answer says `"truncated": true`.
   `arguments` is optional: a JSON object as a string of at most 512 characters, `"{}"` when left out.

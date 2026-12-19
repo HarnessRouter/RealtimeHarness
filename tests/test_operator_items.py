@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from conftest import free_port
 from fake_provider import FakeRealtime
 from realtime_harness import call as call_mod
+from realtime_harness import uhp as uhp_mod
 from realtime_harness.config import HarnessConfig, McpServer
 from realtime_harness.credentials import Connection, Credentials
 from realtime_harness.uhp import Server, create_app
@@ -132,6 +133,61 @@ def test_a_result_that_names_its_task_says_so_on_the_stream_and_in_the_record(mc
     assert (ev["name"], ev["task_id"], ev["status"]) == ("research", "resp_fx1", "completed")
     assert (rec["tool_results"][0]["task_id"], rec["tool_results"][0]["status"]) == ("resp_fx1", "completed")
     assert RESULT not in json.dumps(p.events)
+
+
+def test_data_that_asks_for_no_answer_is_given_to_the_model_and_nothing_is_said(mcp_url):
+    """`respond` false: the model is given it as a tool's data and no answer is asked for; a result after it still is answered,
+    and its pace is its own, so a result straight after it is not held back."""
+    async def go():
+        fake = FakeRealtime([])
+        async with serving(mcp_url, fake) as (base, server, c):
+            p = await Phone(base).call()
+            quiet = await _put(c, p.id, tool="screen", text="The founder moved a card.", respond=False)
+            await asyncio.sleep(1.0)                             # time for an answer nobody asked for
+            before = (fake.sessions[0].get("creates", 0), [m["type"] for m in _creates(fake)])
+            result = await _put(c, p.id, tool="research", text=RESULT)
+            await p.answers(1)
+            return fake, p, quiet, before, result, await p.hang_up()
+    fake, p, quiet, before, result, rec = asyncio.run(go())
+    assert quiet.status_code == 200 and quiet.json()["delivered"] is True, quiet.text
+    assert before == (0, ["conversation.item.create", "conversation.item.create"])
+    assert _creates(fake)[1]["item"]["output"] == "The founder moved a card."
+    assert result.status_code == 200, result.text
+    assert fake.sessions[0]["creates"] == 1
+    first, second = [e for e in p.events if e["type"] == "realtime.tool_result.delivered"]
+    assert (first["name"], first["respond"]) == ("screen", False) and "respond" not in second
+    assert [r.get("respond") for r in rec["tool_results"]] == [False, None]
+
+
+def test_data_without_an_answer_has_a_count_and_a_pace_of_its_own(mcp_url):
+    async def go():
+        async with serving(mcp_url, FakeRealtime([])) as (base, server, c):
+            p = await Phone(base).call()
+            now = [100.0]
+            server.clock = lambda: now[0]
+            said = []
+            for _ in range(uhp_mod.NOTES_PER_CALL):
+                said.append((await _put(c, p.id, tool="screen", text="x", respond=False)).status_code)
+                now[0] += uhp_mod.NOTE_INTERVAL_S
+            over = await _put(c, p.id, tool="screen", text="x", respond=False)
+            result = await _put(c, p.id, tool="research", text=RESULT)
+            await p.hang_up()
+            return said, over, result
+    said, over, result = asyncio.run(go())
+    assert set(said) == {200} and over.status_code == 429
+    assert over.json()["error"]["detail"] == {"max_per_call": uhp_mod.NOTES_PER_CALL,
+                                              "min_interval_seconds": uhp_mod.NOTE_INTERVAL_S}
+    assert result.status_code == 200, "a task's result still has its whole count"
+
+
+@pytest.mark.parametrize("body", [{"respond": "no"}, {"respond": None}, {"respond": 0},
+                                  {"respond": False, "task": {"id": "resp_1", "status": "completed"}}],
+                         ids=["a-word", "null", "zero", "a-task's-result"])
+def test_respond_is_true_or_false_and_a_tasks_result_is_always_answered(body):
+    server, c = _app()
+    sid = _connecting_call(c)
+    r = c.post(f"/v1/sessions/{sid}/items", headers=OP, json={"tool": "screen", "text": "x", **body})
+    assert r.status_code == 422 and r.json()["error"]["param"] == "respond"
 
 
 def test_a_task_started_in_a_call_is_one_event_with_ids_only():
