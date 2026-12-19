@@ -657,7 +657,7 @@ async def provider_service(credentials: Credentials, model: str, harness, functi
     with Gemini for another model's name), and the record says it did not."""
     brain = None
     if live.is_live(model):
-        if not harness.brain_model:
+        if not harness.brain_model and getattr(credentials, "handed_brain", None) is None:
             raise CredentialError(f"{model} hands its reasoning to a brain model, and the harness names none")
         brain = credentials.brain(harness.brain_model)          # before any connection: a call without one never starts
     first = await credentials.connect(model)

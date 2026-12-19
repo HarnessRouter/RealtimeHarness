@@ -20,6 +20,8 @@ account by default, or RTH_BRAIN_BASE_URL with RTH_BRAIN_API_KEY.
 """
 from __future__ import annotations
 
+import dataclasses
+
 import os
 import urllib.parse
 from dataclasses import dataclass
@@ -50,6 +52,10 @@ class Brain:
     api_key: str
     model: str
     headers: dict[str, str]
+    # set by an operator's per-call `brain` (uhp.Server._handed_brain): how it is asked and how much it reasons, over
+    # the harness's own brain_api and brain_reasoning_effort. Empty / None: the harness's
+    api: str = ""
+    reasoning_effort: str | None = None
 
 
 def brain_from_env(model: str) -> Brain | None:
@@ -243,6 +249,15 @@ def _minted(d, ref: dict) -> Connection:
     d = d if isinstance(d, dict) else {}
     if str(d.get("provider") or "").lower() == "gemini":
         return gemini.minted_connection(d, ref)
+    if str(d.get("provider") or "").lower() == "openai-live":
+        # GPT-Live: the server hands the live endpoint (the provider's, or its own relay of it) and a bearer good for this
+        # connection; the session names the voice deployment in session.start (live.py), not in the URL
+        u = urllib.parse.urlsplit(str(d.get("url") or ""))
+        token, deployment = str(d.get("token") or ""), str(d.get("deployment") or "")
+        if u.scheme != "wss" or not u.hostname or not token or not deployment or len(deployment) > 200:
+            raise CredentialError("the server's mint answered without a usable GPT-Live credential")
+        return Connection(url=u.geturl(), headers={"Authorization": f"Bearer {token}"}, model=deployment, ref=ref,
+                          provider="openai-live")
     host = urllib.parse.urlsplit(str(d.get("webrtc_url") or "")).hostname or ""
     secret = str(d.get("client_secret") or "")
     deployment = str(d.get("deployment") or "")
@@ -276,8 +291,6 @@ class ServerCall(Credentials):
         self._token = ""
 
     async def connect(self, model: str) -> Connection:
-        if live.is_live(model):
-            raise CredentialError("a call's upstream does not hand over GPT-Live yet")
         try:
             async with httpx.AsyncClient(timeout=20) as c:
                 r = await c.post(self.url, json={"model": model},
@@ -313,3 +326,25 @@ def from_env() -> Credentials:
         raise CredentialError("no provider credentials: set RTH_SERVER_URL (a HarnessRouter server), "
                               "AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY")
     return ByModel(openai, gem)
+
+
+class HandedBrain(Credentials):
+    """A call's credentials with the brain the operator handed it (uhp.Server._handed_brain): the way to the voice is
+    the inner credentials', and the brain is this one whatever model the harness names. The key is for this call
+    alone, never logged, and forgotten with the call."""
+
+    def __init__(self, inner: Credentials, brain: Brain):
+        self.inner, self.handed_brain = inner, brain
+
+    async def connect(self, model: str) -> Connection:
+        return await self.inner.connect(model)
+
+    def brain(self, model: str) -> Brain:
+        return self.handed_brain
+
+    async def release(self, conn: Connection) -> None:
+        await self.inner.release(conn)
+
+    def forget(self) -> None:
+        self.handed_brain = dataclasses.replace(self.handed_brain, api_key="", headers={})
+        self.inner.forget()

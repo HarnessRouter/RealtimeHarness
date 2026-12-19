@@ -247,11 +247,18 @@ them), and the voice says the answer in its own words. Name the brain in the har
 ```yaml
 default_model: gpt-live-1.2
 brain_model: gpt-5.5            # any model an OpenAI-compatible API serves
+brain_api: responses            # default; "chat" for an endpoint that serves only chat completions
+brain_reasoning_effort: low     # default low: none, minimal, low, medium, high, xhigh, max, or "" for the model's own
 ```
 
-- **Where the brain runs.** On the same Azure OpenAI resource (`/openai/v1`, the brain naming a deployment) or
-  OpenAI account as the voice, or on any OpenAI-compatible API given by `RTH_BRAIN_BASE_URL` and
-  `RTH_BRAIN_API_KEY`.
+- **How the brain is asked.** On the OpenAI Responses API by default, with nothing stored at the provider. Use
+  `brain_api: chat` for an endpoint that serves only chat completions; it sends no reasoning effort. A reasoning
+  model takes tools and a reasoning effort together only on Responses: Azure refuses the pair on chat completions.
+- **Where the brain runs.**
+  - By default: on the same Azure OpenAI resource as the voice (`/openai/v1`, the brain naming a deployment) or
+    the same OpenAI account.
+  - With `RTH_BRAIN_BASE_URL` and `RTH_BRAIN_API_KEY`: on any OpenAI-compatible API.
+  - A server that places the call can hand it a brain of its own, for that call alone (below).
 - **Measured on Azure OpenAI**, 2026-12-19, with a gpt-5.5 brain:
   - The hand-over comes 0.7 to 1.0 s after the caller stops. It names no task, so the brain reads what the
     caller said since the last one.
@@ -261,13 +268,23 @@ brain_model: gpt-5.5            # any model an OpenAI-compatible API serves
     sooner.
 - **Typed words** (`realtime.input.text`) go to the brain, since GPT-Live takes no typed turn, and the voice says
   its answer. So does a task's result put into the call (`POST /v1/sessions/{id}/items`).
+- **A text turn** (`POST /v1/responses`) on a GPT-Live model is answered by the brain alone, with the harness's tools,
+  and nothing is spoken. One harness serves a product's calls and its typed messages.
+- **Stop** (`realtime.response.cancel`). The GPT-Live wire has no cancel, so the harness stops the voice itself:
+  - its audio goes on as silence of the same length, so the stream keeps its pace;
+  - its words are dropped, and its turn ends where the caller stopped it;
+  - the voice is heard again once the caller speaks or types, or a new result comes into the call.
 - **The brain's answer is always said.** Everything the brain writes, other than its reasoning, is for the
   caller; it is told to write nothing else.
 - **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.
+- **A call placed by a server** (an operator key) may bring, beside its `harness` and `upstream`:
+  - **`brain`** {base_url, api_key, model, api?, reasoning_effort?}: an endpoint that server brokers and meters, and
+    a key good for the call alone. It is sent as `Authorization: Bearer`. It replaces the harness's brain for that
+    call or text turn, is never logged, and is forgotten when the call ends.
+  - **The voice connection**: the upstream's mint answers
+    `{"provider": "openai-live", "url": "wss://…/live/sessions", "token": "…", "deployment": "…"}`. The token opens
+    that one connection.
 - **Not yet:**
-  - A text turn (`POST /v1/responses`) on a GPT-Live model is refused.
-  - A call through a HarnessRouter server's mint or an operator's upstream is refused until a server can hand
-    GPT-Live over.
   - The harness's `languages` are not passed to GPT-Live, which detects the caller's language itself.
   - The record has no usage for the voice, which the provider counts in seconds.
 - **The deployment** of a GPT-Live model on Azure is named as the model (`gpt-live-1.2`). `RTH_AZURE_DEPLOYMENT`

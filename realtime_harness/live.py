@@ -20,6 +20,7 @@ executor, and the record.
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import secrets
 from typing import TYPE_CHECKING, Awaitable, Callable
@@ -70,6 +71,28 @@ def chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:
     return out + ([rest] if rest else [])
 
 
+def brain_service(brain: "Brain", harness):
+    """The brain's LLM service: the Responses API (`brain_api: responses`, the default), where a reasoning model takes
+    tools and a reasoning effort together, or chat completions (`brain_api: chat`). Azure refuses function tools with a
+    reasoning effort on chat completions for a reasoning model (measured on gpt-6.1, 2026-10-19), so a brain that must
+    reason and call tools runs on Responses. Nothing is stored at the provider (Pipecat sends store false)."""
+    system = (harness.instructions or "").strip() or None
+    # an operator's per-call brain says how it is asked and how much it reasons (credentials.Brain), over the harness's
+    api = getattr(brain, "api", "") or getattr(harness, "brain_api", "responses")
+    if api == "chat":
+        from pipecat.services.openai.llm import OpenAILLMService
+        return OpenAILLMService(api_key=brain.api_key, base_url=brain.base_url, default_headers=brain.headers or None,
+                                settings=OpenAILLMService.Settings(model=brain.model, system_instruction=system))
+    from pipecat.services.openai.responses.llm import OpenAIResponsesHttpLLMService, OpenAIResponsesReasoningConfig
+    effort = brain.reasoning_effort if getattr(brain, "reasoning_effort", None) is not None \
+        else getattr(harness, "brain_reasoning_effort", "low")
+    settings = OpenAIResponsesHttpLLMService.Settings(model=brain.model, system_instruction=system)
+    if effort:
+        settings.reasoning = OpenAIResponsesReasoningConfig(effort=effort)
+    return OpenAIResponsesHttpLLMService(api_key=brain.api_key, base_url=brain.base_url,
+                                         default_headers=brain.headers or None, settings=settings)
+
+
 def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Connection", harness, functions: list[dict],
                  instructions: str | None, earlier: list[dict], greet: bool, brain: "Brain"):
     """The GPT-Live service for one call, with its brain, and the context the call's aggregators share."""
@@ -78,7 +101,6 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.services.openai.live import events as ev
     from pipecat.services.openai.live.llm import ClientDelegation, OpenAILiveLLMService, OpenAILiveLLMSettings
-    from pipecat.services.openai.llm import OpenAILLMService
     from pipecat.workers.llm.backend_llm_worker import BackendLLMWorker
     from websockets.asyncio.client import connect as websocket_connect
     from websockets.exceptions import ConnectionClosed
@@ -91,10 +113,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     said = [dict(m) for m in earlier]
     # the brain: the owner's instructions, the tools, and how it works with the voice (BRAIN_PAIRING). The line a
     # realtime model gets about speaking before a tool (call.call_instructions) is the voice's to follow, not the brain's
-    brain_llm = OpenAILLMService(api_key=brain.api_key, base_url=brain.base_url, default_headers=brain.headers or None,
-                                 settings=OpenAILLMService.Settings(model=brain.model,
-                                                                    system_instruction=(harness.instructions or "").strip()
-                                                                    or None))
+    brain_llm = brain_service(brain, harness)
 
     async def told(output):
         # what the brain answers is for the caller; only its reasoning summaries are kept from them
@@ -210,8 +229,28 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             await self._connect()
             return self._websocket is not None
 
+        # the caller pressed Stop (rth_cancel_response): the voice is silent until they speak or type again
+        _rth_quiet = False
+
         async def rth_cancel_response(self) -> None:
-            return None                       # the voice model stops for the caller by itself
+            """The device's Stop. The GPT-Live wire has no cancel, so the harness stops the voice itself. Its audio goes on
+            as silence of the same length, so the stream keeps its pace. Its words are dropped, and its turn closes where
+            the caller stopped it. This lasts until the caller speaks or types again, or the operator puts something new
+            into the call."""
+            self._rth_quiet = True
+            await self._close_turn("assistant")
+
+        async def _handle_evt_audio_delta(self, evt):
+            if self._rth_quiet:
+                evt = evt.model_copy(update={"delta": base64.b64encode(bytes(len(base64.b64decode(evt.delta)))).decode()})
+            await super()._handle_evt_audio_delta(evt)
+
+        async def _handle_evt_transcript_delta(self, evt):
+            if evt.role == "user" and (evt.delta or "").strip():
+                self._rth_quiet = False                       # the caller speaks: the conversation goes on
+            elif self._rth_quiet:
+                return                                        # words the caller stopped, and does not hear
+            await super()._handle_evt_transcript_delta(evt)
 
         async def _rth_ready(self) -> bool:
             for _ in range(int(RESULT_READY_WAIT_S / 0.1)):
@@ -224,6 +263,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """Words the caller typed. The wire takes no typed turn, so they go to the brain, as a request in the
             caller's words, and its answer is spoken (SAY_NOW). While the brain is busy with a hand-over, they join
             that work. (Told to the voice instead, gpt-live-1.1 said it was checking and handed nothing over.)"""
+            self._rth_quiet = False
             if not await self._rth_ready():
                 return
             for _ in range(50):                   # the brain attaches as the call starts
@@ -238,6 +278,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """A task's result the operator put into the call: the voice is told to say it, in its own words, as the
             result of `name` (SAY_NOW). Returns a fresh call_id (`rth_res_…`) for the record. Raises NotReady, having sent
             nothing, when no session is ready within RESULT_READY_WAIT_S."""
+            self._rth_quiet = False
             if not await self._rth_ready():
                 raise NotReady
             call_id = "rth_res_" + secrets.token_hex(8)
