@@ -138,6 +138,7 @@ class CallRecord:
         self.ignored_device_events = 0
         # the tasks' results the operator put into the call (tool_result): which tool, under which call_id, how long
         self.tool_results: list[dict] = []
+        self.tasks: list[str] = []  # the tasks this call's tools started (task_started), by id
         self.greeted = False        # the model was asked to speak first (the operator placed the call with greet)
         # the provider's service is still working on the turn though it said its part (GPT-Live while its brain works
         # on a hand-over, live.py): the turn does not end until it is not
@@ -176,14 +177,24 @@ class CallRecord:
     def note_greeted(self) -> None:
         self.greeted = True
 
-    def tool_result(self, name: str, call_id: str, chars: int) -> None:
+    def task_started(self, name: str, task_id: str, call_id: str | None) -> None:
+        """A tool of this call started a task that goes on beside it. On the stream as realtime.task.started, ids only; the
+        same task is said once. Its end is the result that names it (tool_result), in this call or a later one."""
+        if task_id in self.tasks:
+            return
+        self.tasks.append(task_id)
+        self.event({"type": "realtime.task.started", "task_id": task_id, "name": name, "call_id": call_id})
+
+    def tool_result(self, name: str, call_id: str, chars: int, task: dict | None = None) -> None:
         """A task's result the operator put into the call: a tool's data, never the caller's words, so no turn takes it as
-        its input. Kept as which tool it is the result of, the call_id it went in under, and its length in characters;
-        the text is the operator's, and is not kept here. On the stream as realtime.tool_result.delivered."""
-        entry = {"type": "tool_result", "call_id": call_id, "name": name, "chars": int(chars),
+        its input. Kept as which tool it is the result of, the call_id it went in under, its length in characters and, when
+        the operator named it, the task it ends (`task_id`, `status`); the text is the operator's, and is not kept here.
+        On the stream as realtime.tool_result.delivered."""
+        ends = {"task_id": task["id"], "status": task["status"]} if task else {}
+        entry = {"type": "tool_result", "call_id": call_id, "name": name, "chars": int(chars), **ends,
                  "created_at": int(time.time())}
         self.tool_results.append(entry)
-        self.event({"type": "realtime.tool_result.delivered", "call_id": call_id, "name": name, "chars": int(chars)})
+        self.event({"type": "realtime.tool_result.delivered", "call_id": call_id, "name": name, "chars": int(chars), **ends})
 
     def user_saying(self, delta: str, source: str | None = None) -> None:
         """The caller's words as the provider transcribes them, before the transcript is final: each piece is a
@@ -797,7 +808,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
     from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
     from pipecat.workers.runner import WorkerRunner
 
-    executor = ToolExecutor(harness)
+    executor = ToolExecutor(harness, on_task=record.task_started)
     opened: list[Connection] = []
     released: set[int] = set()
 
@@ -919,14 +930,14 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             publish_to_device(e)
         record._publish = both
 
-        async def deliver(name: str, text: str, arguments: str = "{}") -> str:
+        async def deliver(name: str, text: str, arguments: str = "{}", task: dict | None = None) -> str:
             """A task's result, from the operator, into this call as a tool's data (rth_send_tool_result on either
             wire); the record keeps it as a tool result, never as the caller's words."""
             if end_reason:
                 raise NotReady
             text = text[:TOOL_RESULT_MAX]
             call_id = await llm.rth_send_tool_result(name, text, arguments)
-            record.tool_result(name, call_id, len(text))
+            record.tool_result(name, call_id, len(text), task)
             return call_id
 
         budget = loop.call_later(harness.max_call_minutes * 60, finish, "budget")

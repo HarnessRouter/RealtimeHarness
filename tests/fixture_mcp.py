@@ -7,6 +7,7 @@ import asyncio
 import sys
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import CallToolResult, TextContent
 
 server = MCPServer("realtime-harness-fixture")
 CALLS: list[str] = []
@@ -25,6 +26,14 @@ async def order_status(order: str, delay_s: float = 0.0) -> str:
     CALLS.append(f"order_status:{order}")
     await asyncio.sleep(delay_s)
     return f"Order {order} has shipped."
+
+
+@server.tool()
+def research(topic: str) -> CallToolResult:
+    """Starts a task that goes on beside the call, and says which in the result's metadata."""
+    CALLS.append(f"research:{topic}")
+    return CallToolResult(content=[TextContent(type="text", text='{"status": "started", "task_id": "resp_fx1"}')],
+                          _meta={"harnessrouter/task": {"id": "resp_fx1", "status": "started"}})
 
 
 @server.tool()

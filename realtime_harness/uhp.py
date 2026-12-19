@@ -32,7 +32,7 @@ from .device import DeviceLink
 from .config import ConfigError, HarnessConfig
 from .credentials import CredentialError, Credentials, ServerCall
 from .textturn import Listener, TurnResult, run_text_turn
-from .tools import ToolExecutor
+from .tools import TASK_ID, ToolExecutor
 
 VERSIONS = ["2026-10-04"]
 BASE = "realtime"
@@ -271,9 +271,13 @@ def _message_text(it: dict) -> str:
     return ""
 
 
-def _tool_result_item(body: dict) -> tuple[str, str, str, bool]:
-    """A request's task result: the tool, the text (cut at TOOL_RESULT_MAX characters), the arguments, and whether the
-    text was cut. 422 invalid_input, naming the field, for one that cannot be used."""
+TASK_ENDS = ("completed", "failed", "incomplete", "cancelled")
+
+
+def _tool_result_item(body: dict) -> tuple[str, str, str, bool, dict | None]:
+    """A request's task result: the tool, the text (cut at TOOL_RESULT_MAX characters), the arguments, whether the text
+    was cut, and the task it ends ({id, status}) when the request names one. 422 invalid_input, naming the field, for one
+    that cannot be used."""
     tool = body.get("tool")
     if not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool):
         raise UhpError(422, "invalid_input", "tool names the tool this is the result of: a lowercase letter, then at "
@@ -293,7 +297,13 @@ def _tool_result_item(body: dict) -> tuple[str, str, str, bool]:
         parsed = None
     if not isinstance(parsed, dict):
         raise UhpError(422, "invalid_input", "arguments is a JSON object, as a string.", param="arguments")
-    return tool, text[:TOOL_RESULT_MAX], arguments, len(text) > TOOL_RESULT_MAX
+    task = body.get("task")
+    if task is not None and not (isinstance(task, dict) and isinstance(task.get("id"), str) and TASK_ID.fullmatch(task["id"])
+                                 and task.get("status") in TASK_ENDS):
+        raise UhpError(422, "invalid_input", "task is the task this result ends: its id, and its status, one of "
+                       f"{', '.join(TASK_ENDS)}.", param="task")
+    return (tool, text[:TOOL_RESULT_MAX], arguments, len(text) > TOOL_RESULT_MAX,
+            {"id": task["id"], "status": task["status"]} if task else None)
 
 
 def _turn_input(inp) -> tuple[list[dict], str]:
@@ -817,7 +827,7 @@ class Server:
         past ITEMS_PER_CALL or ITEM_INTERVAL_S; 503 not_ready, with nothing delivered, when the device or the provider
         connection is not back within its wait."""
         self.session(sid, kid)
-        tool, text, arguments, truncated = _tool_result_item(body)
+        tool, text, arguments, truncated, task = _tool_result_item(body)
         call = self.calls.get(sid)
         if call is None or call.status not in ("live", "paused") or call.end_reason:
             raise UhpError(409, "call_ended", "This session has no live call.")
@@ -830,7 +840,7 @@ class Server:
         try:
             deliver = await self._deliverable(call)
             # its own task: a client that goes away mid-delivery does not leave half of it sent
-            call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments)))
+            call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments, task)))
         except NotReady:
             taken.remove(now)
             if call.status == "ended" or call.end_reason:
