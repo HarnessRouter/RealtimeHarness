@@ -87,9 +87,12 @@ def test_the_device_narrows_a_call_and_never_widens_it():
         from realtime_harness.call import _gate_class
         seen = []
         s = DeviceSerializer(seen.append)
-        frame = await s.deserialize(b"\x01\x00" * 2400)
-        assert frame is not None and frame.sample_rate == 24000 and frame.num_channels == 1
-        await s.deserialize(json.dumps({"type": "realtime.input.mute"}))
+        frames = await s.deserialize(b"\x01\x00" * 2400)
+        assert len(frames) == 1                                           # Pipecat 1.19: always a list
+        frame = frames[0]
+        assert frame.sample_rate == 24000 and frame.num_channels == 1
+        assert await s.deserialize(b"") == []
+        assert await s.deserialize(json.dumps({"type": "realtime.input.mute"})) == []   # an event is no frame
         await s.deserialize(json.dumps({"type": "session.update", "session": {"instructions": "x"}}))
         await s.deserialize("not json")
         assert [e.get("type") for e in seen] == ["realtime.input.mute", "session.update", None]

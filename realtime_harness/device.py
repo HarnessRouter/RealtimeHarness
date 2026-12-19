@@ -193,30 +193,33 @@ class DeviceSerializer:
     def should_ignore_frame(self, frame) -> bool:
         return False
 
-    async def serialize(self, frame):
+    # Pipecat 1.19's contract: each returns a list, empty when there is nothing to send or push. Its shim for
+    # the older single-value form wraps only a FrameSerializer subclass's OWN methods, and these come from this
+    # mixin, so a bare value or None would reach the transport and break the call.
+    async def serialize(self, frame) -> list:
         from pipecat.frames.frames import (AudioRawFrame, InterruptionFrame, OutputTransportMessageFrame,
                                            OutputTransportMessageUrgentFrame)
         if isinstance(frame, AudioRawFrame):
-            return frame.audio
+            return [frame.audio]
         if isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
-            return json.dumps(frame.message, ensure_ascii=False)
+            return [json.dumps(frame.message, ensure_ascii=False)]
         if isinstance(frame, InterruptionFrame):
             # the model was cut off: the device drops the audio it has queued and not yet played
-            return json.dumps({"type": "realtime.output_audio.cleared"})
-        return None
+            return [json.dumps({"type": "realtime.output_audio.cleared"})]
+        return []
 
-    async def deserialize(self, data):
+    async def deserialize(self, data) -> list:
         from pipecat.frames.frames import InputAudioRawFrame
         if isinstance(data, (bytes, bytearray)):
             if not data:
-                return None
-            return InputAudioRawFrame(audio=bytes(data), sample_rate=SAMPLE_RATE, num_channels=1)
+                return []
+            return [InputAudioRawFrame(audio=bytes(data), sample_rate=SAMPLE_RATE, num_channels=1)]
         try:
             ev = json.loads(data)
         except (ValueError, TypeError):
             ev = {}
         self.on_device_event(ev if isinstance(ev, dict) else {})
-        return None
+        return []
 
 
 def _serializer_class():

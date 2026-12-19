@@ -303,9 +303,9 @@ conversion, but runs calls through its own executor on the `mcp` SDK. That execu
 Harnesses §4.1 (disabled servers never contacted, unreachable servers don't fail the session), the
 timeout and the record live.
 
-**Packaging.** Python 3.11 or newer, and 3.12 for the Nova Sonic extra. Two core dependencies are
-LGPL (`soxr`, `num2words`). They are used as unmodified libraries, which LGPL permits in an Apache-2.0
-project, and the NOTICE file names them. The extras a realtime build needs are permissive:
+**Packaging.** Python 3.11 or newer, and 3.12 for the Nova Sonic extra. One core dependency is
+LGPL (`num2words`; Pipecat dropped `soxr` in 1.19). It is used as an unmodified library, which LGPL permits in an Apache-2.0
+project. The extras a realtime build needs are permissive:
 google-genai and the Bedrock SDK are Apache-2.0, `mcp` and FastAPI are MIT, and aiortc is BSD-3.
 
 ### 3.2 What this harness builds

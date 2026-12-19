@@ -461,19 +461,18 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 ### An install without LGPL packages
 
-Pipecat is BSD-2-Clause, and its core install requires two LGPL packages: `soxr` (LGPL-2.1-or-later) and
-`num2words` (LGPL), which brings `docopt` with it. The harness uses neither, and runs without them:
+Pipecat is BSD-2-Clause, and its core install requires one LGPL package, `num2words` (LGPL), which brings
+`docopt` with it. The harness doesn't use it, and runs without it:
 
 ```bash
-.venv/bin/pip uninstall -y soxr num2words docopt
+.venv/bin/pip uninstall -y num2words docopt
 ```
 
-- `num2words` is used only by Pipecat's text transforms for speech synthesis, which the harness never imports.
-- `soxr` changes a sample rate. The harness runs every path at 24 kHz, the rate the model speaks, so it is never
-  called. Pipecat still imports it by name, so where it is absent the harness puts a stand-in of that name in its
-  place ([realtime_harness/standins.py](realtime_harness/standins.py)). A call to the stand-in raises and says why.
+`num2words` is used only by Pipecat's text transforms for speech synthesis, which the harness never imports.
+Pipecat up to 1.18 also required `soxr` (LGPL-2.1-or-later); from 1.19 it resamples with its own BSD-2-Clause
+package and imports `soxr` nowhere.
 
-pip installs both again whenever it resolves Pipecat's requirements, so the uninstall follows every install or
+pip installs them again whenever it resolves Pipecat's requirements, so the uninstall follows every install or
 upgrade. An install from a hashed lock with `--no-deps` leaves them out of the lock instead. CI runs the whole
 suite both ways.
 
