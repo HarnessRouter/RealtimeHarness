@@ -129,7 +129,8 @@ class FakeLive:
 
 
 class FakeBrain:
-    def __init__(self):
+    def __init__(self, think_s: float = 0.0):
+        self.think_s = think_s               # seconds before each answer: a brain slower than the voice's sentence
         self.requests: list[dict] = []
         self.auth: list[str | None] = []
         self._task = self._uv = None
@@ -181,6 +182,8 @@ class FakeBrain:
             body = await request.json()
             self.requests.append(body)
             self.auth.append(request.headers.get("api-key") or request.headers.get("authorization"))
+            if self.think_s:
+                await asyncio.sleep(self.think_s)
             a = self._answer(self._as_chat(body))
             rid, model, n = _id("resp"), body.get("model"), [0]
 

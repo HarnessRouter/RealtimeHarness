@@ -278,36 +278,61 @@ def test_a_brain_setting_the_harness_cannot_have_is_refused(bad):
         HarnessConfig.from_dict({"id": "h", "brain_model": "gpt-5.5", **bad})
 
 
-def test_stop_silences_the_voice_until_the_caller_types_again(mcp_url):
+def test_stop_silences_the_voice_and_what_the_caller_types_next_is_heard(mcp_url):
     """The GPT-Live wire has no cancel: the device's Stop drops the voice's words from then on, and closes its turn where
-    it was stopped. Words the caller types afterwards are answered aloud again."""
-    fake, brain = FakeLive(["Tell me a story."], word_s=0.05), FakeBrain()
+    it was stopped. The caller types at once, while the voice is still saying the stopped answer (as on Azure, where its
+    last word came 4 s after Stop): none of the rest of it is heard, and the answer to the typed words is, once the brain
+    has it."""
+    fake, brain = FakeLive(["Tell me a story."], word_s=0.05), FakeBrain(think_s=1.2)
 
     async def go():
         async with serving(mcp_url, fake, brain) as (base, server, creds):
             p = await Phone(base).call({"model": MODEL})
             await p.say()
 
-            async def story_started():
-                while not any(e["type"] == "realtime.output_transcript.delta" and "word3" in e.get("delta", "")
-                              for e in p.events):
-                    await asyncio.sleep(0.02)
-            await asyncio.wait_for(story_started(), 20)
-            await p.ws.send(json.dumps({"type": "realtime.response.cancel"}))
-            await asyncio.sleep(3)                                   # the whole story would be said by now
-            heard = [e.get("delta", "") for e in p.events if e["type"] == "realtime.output_transcript.delta"]
-            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Lisbon?"}))
-            await p.until("realtime.input_transcript.done", n=2, timeout=20)
+            def said() -> str:
+                return "".join(e.get("delta", "") for e in p.events if e["type"] == "realtime.output_transcript.delta")
 
-            async def lisbon():
-                while not any("Lisbon" in e.get("delta", "") for e in p.events
-                              if e["type"] == "realtime.output_transcript.delta"):
+            async def until_said(word):
+                while word not in said():
                     await asyncio.sleep(0.02)
-            await asyncio.wait_for(lisbon(), 20)
-            return heard
+            await asyncio.wait_for(until_said("word3"), 20)
+            await p.ws.send(json.dumps({"type": "realtime.response.cancel"}))
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Lisbon?"}))
+            await asyncio.wait_for(until_said("Lisbon"), 20)
+            return said()
     heard = asyncio.run(go())
-    said = "".join(heard)
-    assert "word3" in said and "word39" not in said                  # stopped part of the way through
+    assert "word3" in heard and "word39" not in heard                 # the rest of the story is never heard
+    assert "Lisbon" in heard
+
+
+def test_an_answer_the_caller_stopped_is_not_said_when_it_comes_late(mcp_url):
+    """Stop while the brain is still working on a request: its answer, when it comes, is not said. The caller's next words
+    are answered aloud as usual."""
+    fake, brain = FakeLive(["What is the weather in Paris?", "What is the weather in Tokyo?"]), FakeBrain(think_s=1.0)
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.say()
+
+            def said() -> str:
+                return "".join(e.get("delta", "") for e in p.events if e["type"] == "realtime.output_transcript.delta")
+
+            async def until(cond):
+                while not cond():
+                    await asyncio.sleep(0.02)
+            await asyncio.wait_for(until(lambda: "check." in said()), 20)
+            await p.ws.send(json.dumps({"type": "realtime.response.cancel"}))
+            await asyncio.wait_for(until(lambda: len(brain.requests) >= 2), 20)    # the brain answered Paris
+            await asyncio.sleep(1.5)
+            before = said()
+            await p.say()
+            await asyncio.wait_for(until(lambda: "Tokyo" in said()), 20)
+            return before, said()
+    before, after = asyncio.run(go())
+    assert "Paris" not in before and "Paris" not in after
+    assert "Tokyo" in after
 
 
 def test_a_typed_turn_on_a_gpt_live_harness_runs_on_its_brain_with_the_tools_and_no_voice(mcp_url):

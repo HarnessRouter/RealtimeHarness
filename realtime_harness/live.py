@@ -201,6 +201,10 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 asyncio.get_running_loop().create_task(self._rth_dropped())
 
         async def _send_context_append(self, delegation_id, text: str, *, spoken: bool):
+            if spoken and self._rth_quiet:
+                if not self._rth_resume:
+                    return                        # the answer the caller stopped, come late: it is not said
+                self._rth_quiet = self._rth_resume = False      # what the caller asked next: the voice is heard again
             if delegation_id is not None or not spoken or text == GREETING:
                 await super()._send_context_append(delegation_id, text, spoken=spoken)
                 return
@@ -229,15 +233,19 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             await self._connect()
             return self._websocket is not None
 
-        # the caller pressed Stop (rth_cancel_response): the voice is silent until they speak or type again
+        # the caller pressed Stop (rth_cancel_response): the voice is silent until they speak, or until the answer to
+        # what they typed next (or a new result) is said (_rth_resume)
         _rth_quiet = False
+        _rth_resume = False
 
         async def rth_cancel_response(self) -> None:
             """The device's Stop. The GPT-Live wire has no cancel, so the harness stops the voice itself. Its audio goes on
             as silence of the same length, so the stream keeps its pace. Its words are dropped, and its turn closes where
-            the caller stopped it. This lasts until the caller speaks or types again, or the operator puts something new
-            into the call."""
-            self._rth_quiet = True
+            the caller stopped it. This lasts until the caller speaks, or until the answer to what they type next is said,
+            or a new result: the rest of the stopped answer, still coming from the voice in the meantime, is not heard
+            (measured on Azure: its last word came 4 s after Stop). An answer to the stopped request that comes later is
+            not said."""
+            self._rth_quiet, self._rth_resume = True, False
             await self._close_turn("assistant")
 
         async def _handle_evt_audio_delta(self, evt):
@@ -247,7 +255,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
 
         async def _handle_evt_transcript_delta(self, evt):
             if evt.role == "user" and (evt.delta or "").strip():
-                self._rth_quiet = False                       # the caller speaks: the conversation goes on
+                self._rth_quiet = self._rth_resume = False    # the caller speaks: the conversation goes on
             elif self._rth_quiet:
                 return                                        # words the caller stopped, and does not hear
             await super()._handle_evt_transcript_delta(evt)
@@ -263,7 +271,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """Words the caller typed. The wire takes no typed turn, so they go to the brain, as a request in the
             caller's words, and its answer is spoken (SAY_NOW). While the brain is busy with a hand-over, they join
             that work. (Told to the voice instead, gpt-live-1.1 said it was checking and handed nothing over.)"""
-            self._rth_quiet = False
+            self._rth_resume = self._rth_quiet
             if not await self._rth_ready():
                 return
             for _ in range(50):                   # the brain attaches as the call starts
@@ -278,7 +286,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """A task's result the operator put into the call: the voice is told to say it, in its own words, as the
             result of `name` (SAY_NOW). Returns a fresh call_id (`rth_res_…`) for the record. Raises NotReady, having sent
             nothing, when no session is ready within RESULT_READY_WAIT_S."""
-            self._rth_quiet = False
+            self._rth_resume = self._rth_quiet
             if not await self._rth_ready():
                 raise NotReady
             call_id = "rth_res_" + secrets.token_hex(8)
