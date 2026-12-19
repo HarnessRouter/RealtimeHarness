@@ -749,24 +749,52 @@ def call_instructions(owner: str, has_tools: bool) -> str | None:
     return "\n\n".join(parts) or None
 
 
+# what the model hears after a mute: longer than the pause by which a provider's turn detection ends a turn (half a second
+# by default), so that words said right up to the mute are answered
+MUTE_SILENCE_S = 1.0
+_SILENCE_FRAME_S = 0.1
+
+
 def _gate_class():
     from pipecat.frames.frames import InputAudioRawFrame
-    from pipecat.processors.frame_processor import FrameProcessor
+    from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
     class MicGate(FrameProcessor):
-        """The device's mute, on every transport: while muted, none of the caller's audio reaches the model."""
+        """The device's mute, on every transport: while muted, none of the caller's audio reaches the model. A mute after
+        the caller was heard is followed by a moment of silence, then nothing: a provider hears the end of a turn in the
+        audio it gets, and audio that only stops leaves the turn open (hold-to-talk, let go right after the last word)."""
 
         def __init__(self):
             super().__init__()
             self.muted = False
+            self._heard = None                  # the last of the caller's frames since the last mute
 
         def passes(self, frame) -> bool:
             return not (self.muted and isinstance(frame, InputAudioRawFrame))
 
+        async def mute(self) -> None:
+            self.muted = True
+            heard, self._heard = self._heard, None
+            if heard is None:
+                return
+            samples = int(heard.sample_rate * _SILENCE_FRAME_S)
+            for _ in range(round(MUTE_SILENCE_S / _SILENCE_FRAME_S)):
+                if not self.muted:              # unmuted already: the caller's own audio goes on
+                    return
+                await self.push_frame(InputAudioRawFrame(audio=bytes(samples * heard.num_channels * 2),
+                                                         sample_rate=heard.sample_rate, num_channels=heard.num_channels),
+                                      FrameDirection.DOWNSTREAM)
+
+        def unmute(self) -> None:
+            self.muted = False
+
         async def process_frame(self, frame, direction):
             await super().process_frame(frame, direction)
-            if self.passes(frame):
-                await self.push_frame(frame, direction)
+            if not self.passes(frame):
+                return
+            if isinstance(frame, InputAudioRawFrame):
+                self._heard = frame
+            await self.push_frame(frame, direction)
     return MicGate
 
 
@@ -813,9 +841,10 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             record.ignored_device_events += 1           # a device narrows a call and never widens it
             return
         if t == "realtime.input.mute":
-            gate.muted = True
+            gate.muted = True                                 # at once; the silence follows
+            loop.create_task(gate.mute())
         elif t == "realtime.input.unmute":
-            gate.muted = False
+            gate.unmute()
         elif t == "realtime.response.cancel" and worker is not None:
             loop.create_task(worker.queue_frame(InterruptionFrame()))
             if llm is not None:

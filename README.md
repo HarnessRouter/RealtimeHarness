@@ -466,6 +466,9 @@ played.
 the call, answered aloud as their speech is and kept as their message (`realtime.input_transcript.done` with
 `typed: true`). Any other event is ignored and counted in the record.
 
+A mute takes effect at once. If the caller was heard since the last one, the model then hears one second of silence, so
+that words said right up to the mute end their turn and are answered (hold-to-talk, let go right after the last word).
+
 **A dropped connection** pauses the call, and the device comes back with its resume token. A provider
 connection that drops is resumed or replaced. Both are in [When a connection drops](#when-a-connection-drops).
 
