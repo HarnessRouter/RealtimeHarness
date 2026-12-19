@@ -14,17 +14,18 @@ import asyncio
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import AsyncIterator
+from typing import AsyncIterator, Awaitable, Callable
 
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
-from .call import TYPED_MAX, CallRecord, run_call
+from .call import TOOL_RESULT_MAX, TYPED_MAX, CallRecord, NotReady, run_call
 from . import webrtc
 from .device import DeviceLink
 from .config import ConfigError, HarnessConfig
@@ -56,6 +57,16 @@ INPUT_TEXT_MAX = 64000
 # running task or a call is never dropped.
 FINISHED_TTL_S = 600
 FINISHED_MAX = 1000
+# A task's result the operator puts into a live call (POST /v1/sessions/{id}/items): the tool it is the result of is named
+# as a function is; its text is cut at TOOL_RESULT_MAX characters (the answer says so); its arguments are a short JSON
+# object. A call takes at most ITEMS_PER_CALL of them, at most one every ITEM_INTERVAL_S seconds. One that comes while
+# the device is away (the call is paused) or the call is still starting waits for it up to ITEM_WAIT_S, and one that
+# comes while the provider's connection is being replaced waits for that too (call.RESULT_READY_WAIT_S).
+TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+ITEM_ARGUMENTS_MAX = 512
+ITEMS_PER_CALL = 6
+ITEM_INTERVAL_S = 2.0
+ITEM_WAIT_S = 10.0
 STATUS_HTTP = {"invalid_request_error": 400, "authentication_error": 401, "permission_error": 403,
                "rate_limit_error": 429, "harness_error": 500, "server_error": 500}
 
@@ -149,6 +160,9 @@ class Call:
     ended: asyncio.Event = field(default_factory=asyncio.Event)       # asks a live call to end
     closed: asyncio.Event = field(default_factory=asyncio.Event)      # the call is over
     end_reason: list[str] = field(default_factory=list)
+    # the running call's way in for a task's result (run_call's `attach`): set while it runs, None before and after
+    deliver: Callable[[str, str, str], Awaitable[str]] | None = None
+    items_at: list[float] = field(default_factory=list)   # when each task's result was taken for it (Server.clock)
 
     def publish(self, ev: dict) -> None:
         ev = {**ev, "sequence_number": len(self.events)}     # one gapless sequence across the whole call
@@ -253,6 +267,31 @@ def _message_text(it: dict) -> str:
         return "".join(str(p.get("text") or "") for p in content
                        if isinstance(p, dict) and p.get("type") in ("input_text", "output_text", "text"))
     return ""
+
+
+def _tool_result_item(body: dict) -> tuple[str, str, str, bool]:
+    """A request's task result: the tool, the text (cut at TOOL_RESULT_MAX characters), the arguments, and whether the
+    text was cut. 422 invalid_input, naming the field, for one that cannot be used."""
+    tool = body.get("tool")
+    if not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool):
+        raise UhpError(422, "invalid_input", "tool names the tool this is the result of: a lowercase letter, then at "
+                       "most 31 lowercase letters, digits or underscores.", param="tool")
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise UhpError(422, "invalid_input", "text is the task's result, a string with something in it.", param="text")
+    arguments = body.get("arguments")
+    if arguments is None:
+        arguments = "{}"
+    if not isinstance(arguments, str) or len(arguments) > ITEM_ARGUMENTS_MAX:
+        raise UhpError(422, "invalid_input", f"arguments is a JSON object, as a string of at most {ITEM_ARGUMENTS_MAX} "
+                       "characters.", param="arguments")
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        raise UhpError(422, "invalid_input", "arguments is a JSON object, as a string.", param="arguments")
+    return tool, text[:TOOL_RESULT_MAX], arguments, len(text) > TOOL_RESULT_MAX
 
 
 def _turn_input(inp) -> tuple[list[dict], str]:
@@ -635,8 +674,11 @@ class Server:
         return lost, back
 
     async def _run_call(self, call: Call) -> None:
+        def attach(deliver) -> None:
+            call.deliver = deliver
         await run_call(call.device, harness=call.session.harness, credentials=call.credentials or self.credentials, model=call.model,
-                       record=call.record, ended=call.ended, end_reason=call.end_reason, history=list(call.session.items))
+                       record=call.record, ended=call.ended, end_reason=call.end_reason, history=list(call.session.items),
+                       attach=attach)
         await call.device.close()
         self._close_call(call, call.end_reason[0] if call.end_reason else "hangup")
 
@@ -677,6 +719,7 @@ class Server:
     def _close_call(self, call: Call, reason: str) -> None:
         """The call is over: its turns join the session's history, and the stream ends with its one terminal event."""
         call.reason, call.status = reason, "ended"
+        call.deliver = None
         self.tokens.pop(call.token, None)
         self._drop_resume_tokens(call)
         for t in call.record.turns:
@@ -706,6 +749,8 @@ class Server:
             # caller said that no turn has answered yet: a server bills by these, not by the turns alone
             d["usage"] = call.record.call_usage
             d["unanswered_input"] = list(call.record.pending_input)
+            # the tasks' results the operator put into the call: tool data, kept apart from what the caller said
+            d["tool_results"] = [dict(r) for r in call.record.tool_results]
             if call.reason:
                 d["ended_reason"] = call.reason
             d["last_response_id"] = call.record.turns[-1].id if call.record.turns else None
@@ -734,6 +779,55 @@ class Server:
         if s is None:
             raise UhpError(404, "session_not_found", "No session with that id.", param="session_id")
         return s
+
+    async def put_tool_result(self, sid: str, kid: str, body: dict) -> dict:
+        """A task's result into the session's live call (POST /v1/sessions/{id}/items; the route lets only an operator
+        key in). The session is the key's own, or 404 as for an id this server never had. The result goes to the model
+        as a tool's data (run_call's `deliver`), and this answers once it is in the call, never waiting for the model's
+        answer: `delivered`, the `call_id` it went in under, and whether its text was `truncated`.
+
+        409 call_ended for a session with no live call (ended, still connecting, or never a call); 429 rate_limited
+        past ITEMS_PER_CALL or ITEM_INTERVAL_S; 503 not_ready, with nothing delivered, when the device or the provider
+        connection is not back within its wait."""
+        self.session(sid, kid)
+        tool, text, arguments, truncated = _tool_result_item(body)
+        call = self.calls.get(sid)
+        if call is None or call.status not in ("live", "paused") or call.end_reason:
+            raise UhpError(409, "call_ended", "This session has no live call.")
+        now, taken = self.clock(), call.items_at
+        if len(taken) >= ITEMS_PER_CALL or (taken and now - taken[-1] < ITEM_INTERVAL_S):
+            raise UhpError(429, "rate_limited", f"A call takes at most {ITEMS_PER_CALL} results, at most one every "
+                           f"{ITEM_INTERVAL_S:g} seconds.", etype="rate_limit_error",
+                           detail={"max_per_call": ITEMS_PER_CALL, "min_interval_seconds": ITEM_INTERVAL_S})
+        taken.append(now)              # held at once, so two at the same moment cannot both pass; given back if not delivered
+        try:
+            deliver = await self._deliverable(call)
+            # its own task: a client that goes away mid-delivery does not leave half of it sent
+            call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments)))
+        except NotReady:
+            taken.remove(now)
+            if call.status == "ended" or call.end_reason:
+                raise UhpError(409, "call_ended", "This session has no live call.") from None
+            raise UhpError(503, "not_ready", "The call is not ready to take it; nothing was delivered.",
+                           etype="server_error") from None
+        except Exception:
+            taken.remove(now)
+            raise
+        return {"delivered": True, "call_id": call_id, "truncated": truncated}
+
+    async def _deliverable(self, call: Call):
+        """The running call's way in, once its device is on it: a call whose device is away (paused) or whose pipeline
+        is still starting is waited for, up to ITEM_WAIT_S. NotReady if it is not, or the call ends meanwhile."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + ITEM_WAIT_S
+        while True:
+            if call.status == "ended" or call.end_reason:
+                raise NotReady
+            if call.status == "live" and call.deliver is not None:
+                return call.deliver
+            if loop.time() >= deadline:
+                raise NotReady
+            await asyncio.sleep(0.05)
 
     async def call_events(self, call: Call) -> AsyncIterator[bytes]:
         """The call's events from the first, with their call-wide sequence numbers, until it ends."""
@@ -1020,6 +1114,17 @@ def create_app(server: Server) -> FastAPI:
                 raise UhpError(404, "session_not_found", "That session is not a realtime call.", param="session_id")
             return StreamingResponse(server.call_events(call), media_type="text/event-stream",
                                      headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        return await guarded(request, h)
+
+    @app.post("/v1/sessions/{sid}/items")
+    async def session_items(request: Request, sid: str):
+        """A task's result into a live call: the operator's alone. Any other key (an API key) is refused with 403, a
+        missing or wrong one with 401 (`guarded`), and a device, which holds no key, has no way to it."""
+        async def h():
+            if not operator(request):
+                raise UhpError(403, "operator_only", "Only the server this harness works for puts items into a call.",
+                               etype="permission_error")
+            return await server.put_tool_result(sid, request.state.key_id, await json_body(request))
         return await guarded(request, h)
 
     @app.post("/v1/responses/{rid}/cancel")

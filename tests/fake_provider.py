@@ -17,6 +17,9 @@ no audio.
 `minted_for_audio`: each session was set up for audio by whoever minted its credential, says so in
 `session.created`, and keeps it whatever a `session.update` asks: only a response's own `output_modalities` changes
 what that response answers in.
+`session_delays`: per connection, in order, how many seconds `session.updated` waits (a session slow to be ready; a
+connection past the list's end waits none).
+Each session's `sent` holds every event the harness sent on it but its audio, in order.
 """
 from __future__ import annotations
 
@@ -46,12 +49,13 @@ def _tone(seconds: float) -> bytes:
 class FakeRealtime:
     def __init__(self, utterances: list[str], drop_after: int | None = None, refuse_after: int | None = None,
                  model: str = "", input_details: dict | None = None, say_delay: float = 0.0,
-                 minted_for_audio: bool = False):
+                 minted_for_audio: bool = False, session_delays: list[float] | None = None):
         self.utterances = list(utterances)
         self.say_delay = say_delay              # how long an answer stays in progress before its audio (a slow answer)
         self.speaking = False                   # an answer is in progress, held by say_delay
         self.input_details = input_details
         self.minted_for_audio = minted_for_audio
+        self.session_delays = list(session_delays or [])
         self.model = model                      # what session.created names as the model, when it names one
         self.drop_after = drop_after
         self.refuse_after = refuse_after
@@ -72,7 +76,8 @@ class FakeRealtime:
     async def _serve(self, ws) -> None:
         self.connections += 1
         s = {"items": [], "tools": [], "instructions": "", "answers": 0, "loud": 0, "quiet": 0, "speaking": False,
-             "modalities": ["audio"], "asked": [], "responses": []}
+             "modalities": ["audio"], "asked": [], "responses": [], "sent": []}
+        delay = self.session_delays[self.connections - 1] if self.connections <= len(self.session_delays) else 0.0
         self.sessions.append(s)
 
         async def send(ev: dict) -> None:
@@ -85,6 +90,8 @@ class FakeRealtime:
             async for raw in ws:
                 m = json.loads(raw)
                 t = m.get("type")
+                if t != "input_audio_buffer.append":
+                    s["sent"].append(m)
                 if t == "session.update":
                     sess = m.get("session") or {}
                     s["instructions"] = sess.get("instructions") or s["instructions"]
@@ -96,6 +103,12 @@ class FakeRealtime:
                         s["asked"].append(sess["output_modalities"])
                         if not self.minted_for_audio:
                             s["modalities"] = list(sess["output_modalities"])
+                    if delay:                               # slow to be ready, once: the first update waits
+                        delay, waited = 0.0, delay
+                        try:
+                            await asyncio.wait_for(ws.wait_closed(), waited)
+                        except asyncio.TimeoutError:
+                            pass
                     await send({"type": "session.updated", "session": {"type": "realtime", "output_modalities": s["modalities"]}})
                 elif t == "conversation.item.create":
                     item = {**m["item"], "id": m["item"].get("id") or _id("item")}

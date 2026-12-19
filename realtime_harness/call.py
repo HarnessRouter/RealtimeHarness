@@ -26,6 +26,12 @@ From the device: `realtime.input.mute`, `realtime.input.unmute`, `realtime.respo
 `realtime.session.end`, and `realtime.input.text` {text}: words the caller typed, taken as said (the model answers them
 aloud, and the record keeps them as the caller's message). To the device: the session's events, the same ones `GET /v1/sessions/{id}/events`
 streams.
+
+From the operator (the server this harness works for), and never from the device: a task's result, put into the live
+call by `POST /v1/sessions/{id}/items` (uhp.py). It goes to the model as a tool's data, never as a system message or
+as the caller's words: on the OpenAI realtime wire a `function_call` item and its `function_call_output`; on Gemini
+Live, which takes a function response only for a call it made, the caller's text input in a fixed wrapper that says
+it is a tool's data. The model then answers it, and the record keeps it as a tool result (`CallRecord.tool_result`).
 """
 from __future__ import annotations
 
@@ -62,6 +68,10 @@ SAY_BEFORE_A_TOOL = "Before you use a tool, tell the caller in a few words what 
 DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end",
                  "realtime.input.text"}
 TYPED_MAX = 4000                  # the most of one typed message the model is given; the rest is not sent
+TOOL_RESULT_MAX = 4000            # the most of one task's result the model is given (POST /v1/sessions/{id}/items)
+# A task's result that comes while the provider's connection is not ready (it is being replaced) waits this long for it,
+# and is not delivered after that (`NotReady`).
+RESULT_READY_WAIT_S = 10.0
 # The image tokens in a usage, beside the audio ones: `input_image_tokens` (inside `input_tokens`, cached ones
 # included) and `cache_read_image_tokens` (inside `cache_read_tokens` and `input_image_tokens`). Each is there
 # only when the provider reported it.
@@ -70,6 +80,22 @@ IMAGE_USAGE_KEYS = ("input_image_tokens", "cache_read_image_tokens")
 
 def _id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(12)}"
+
+
+class NotReady(Exception):
+    """A task's result could not go into the call: its provider connection was not ready in RESULT_READY_WAIT_S, or
+    the call is ending. Nothing of it was sent."""
+
+
+async def wait_until(ready: Callable[[], bool], seconds: float) -> bool:
+    """Whether `ready()` holds within `seconds`, looked at every tenth of a second."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while not ready():
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
 
 
 @dataclass
@@ -109,6 +135,8 @@ class CallRecord:
         # tokens spent, and a server that bills the call reads this total, not only the turns'
         self.call_usage: dict | None = None
         self.ignored_device_events = 0
+        # the tasks' results the operator put into the call (tool_result): which tool, under which call_id, how long
+        self.tool_results: list[dict] = []
         self._publish = publish
         self._ending: asyncio.TimerHandle | None = None
 
@@ -139,6 +167,15 @@ class CallRecord:
                 "content": [{"type": "input_text", "text": text}]}
         self.pending_input.append(item)
         self.event({"type": "realtime.input_transcript.done", "item_id": item["id"], "transcript": text, "typed": True})
+
+    def tool_result(self, name: str, call_id: str, chars: int) -> None:
+        """A task's result the operator put into the call: a tool's data, never the caller's words, so no turn takes it as
+        its input. Kept as which tool it is the result of, the call_id it went in under, and its length in characters;
+        the text is the operator's, and is not kept here. On the stream as realtime.tool_result.delivered."""
+        entry = {"type": "tool_result", "call_id": call_id, "name": name, "chars": int(chars),
+                 "created_at": int(time.time())}
+        self.tool_results.append(entry)
+        self.event({"type": "realtime.tool_result.delivered", "call_id": call_id, "name": name, "chars": int(chars)})
 
     def user_saying(self, delta: str, source: str | None = None) -> None:
         """The caller's words as the provider transcribes them, before the transcript is final: each piece is a
@@ -390,6 +427,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_seed = list(earlier)
         _rth_dropped = None
         _rth_images = None          # the image tokens of the `response.done` being handled, as the provider sent them
+        _rth_result_owed = False    # a task's result came while a response was being given: its answer is owed
 
         async def _auth_headers(self) -> dict[str, str]:
             return dict((await connections()).headers)
@@ -453,6 +491,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         async def _rth_replace(self, messages: list[dict]) -> bool:
             """A new provider connection, on a fresh credential, seeded with `messages` (what each side said)."""
             self._rth_seed = list(messages)
+            self._rth_result_owed = False       # the new connection has no response for it to follow
             await self._disconnect()
             self._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
             await self._connect()
@@ -485,11 +524,44 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             # (_handle_evt_response_done) unless a response begun after the words took them in.
             self._rth_typed_owed = bool(getattr(self, "_response_create_owed", False))
 
+        async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}") -> str:
+            """A task's result the operator put into the call: a tool's data, as a function call named for the tool and
+            its output, never a system or user message; then the model's answer to it, asked for as for typed words. The
+            items are sent here, marked as added by the harness (Pipecat's own way would send the text as a system item).
+            Returns the call_id they went in under, a fresh one (`rth_res_…`) that no call of the model's has.
+
+            A result that comes while the connection is being replaced waits for the new one, up to RESULT_READY_WAIT_S;
+            raises NotReady, having sent nothing, if it is not ready by then. A result that comes while the model is
+            still answering is answered when that answer ends, once, as typed words are (_handle_evt_response_done)."""
+            if not await wait_until(lambda: (bool(getattr(self, "_api_session_ready", False)) and self._websocket is not None
+                                             and not getattr(self, "_disconnecting", False)), RESULT_READY_WAIT_S):
+                raise NotReady
+            call_id = "rth_res_" + secrets.token_hex(8)
+            for item in (ev.ConversationItem(type="function_call", call_id=call_id, name=name, arguments=arguments),
+                         ev.ConversationItem(type="function_call_output", call_id=call_id, output=text)):
+                self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
+                await self.send_client_event(ev.ConversationItemCreateEvent(item=item))
+            if self._context is None and getattr(self, "_rth_context", None) is not None:
+                self._context = self._rth_context
+            await self._create_response()
+            # held by Pipecat while a response is being given, and at its end made only for a result of the model's
+            # own calls: owed here, and made at that end unless a response begun after the result took it in
+            if getattr(self, "_response_create_owed", False):
+                self._rth_result_owed = True
+            return call_id
+
+        async def _handle_evt_conversation_item_added(self, evt):
+            # A function call the harness put in to carry a task's result: no model asked for it and nothing runs for
+            # it, so Pipecat, which tracks every function call item it is told of, is not told of it.
+            if evt.item.type == "function_call" and self._messages_added_manually.pop(evt.item.id, None):
+                return
+            await super()._handle_evt_conversation_item_added(evt)
+
         async def _handle_evt_response_done(self, evt):
-            owed = getattr(self, "_rth_typed_owed", False)
+            owed = getattr(self, "_rth_typed_owed", False) or self._rth_result_owed
             await super()._handle_evt_response_done(evt)
             if owed:
-                self._rth_typed_owed = False
+                self._rth_typed_owed = self._rth_result_owed = False
                 if not getattr(self, "_response_active", False):     # Pipecat made none for a tool's result
                     await self._create_response()
     return Seeded
@@ -652,10 +724,14 @@ def _gate_class():
 
 
 async def run_call(device, *, harness, credentials: Credentials, model: str, record: CallRecord,
-                   ended: asyncio.Event, end_reason: list[str], history: list[dict] | None = None) -> None:
+                   ended: asyncio.Event, end_reason: list[str], history: list[dict] | None = None,
+                   attach: Callable[[Callable[[str, str, str], Awaitable[str]] | None], None] | None = None) -> None:
     """Serve one call on the device (a WebSocket `DeviceLink` or a `WebRTCDevice`) until the device hangs up or
     does not come back, the client cancels, the budget ends it, or the provider closes. `end_reason[0]` says
-    which."""
+    which.
+
+    `attach` is handed the call's way in for a task's result, `deliver(name, text, arguments) -> call_id`, once the
+    call runs, and None once it is over (uhp.py's `POST /v1/sessions/{id}/items`)."""
     from pipecat.frames.frames import InterruptionFrame, OutputTransportMessageUrgentFrame
     from pipecat.pipeline.pipeline import Pipeline
     from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -782,10 +858,22 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             publish_to_device(e)
         record._publish = both
 
+        async def deliver(name: str, text: str, arguments: str = "{}") -> str:
+            """A task's result, from the operator, into this call as a tool's data (rth_send_tool_result on either
+            wire); the record keeps it as a tool result, never as the caller's words."""
+            if end_reason:
+                raise NotReady
+            text = text[:TOOL_RESULT_MAX]
+            call_id = await llm.rth_send_tool_result(name, text, arguments)
+            record.tool_result(name, call_id, len(text))
+            return call_id
+
         budget = loop.call_later(harness.max_call_minutes * 60, finish, "budget")
         stop_watch = loop.create_task(_wait_and(ended, lambda: finish(end_reason[0] if end_reason else "hangup")))
         record.event({"type": "realtime.session.live", "session_id": record.session_id, "model": record.model,
                       "tools": [f["name"] for f in functions], "max_call_minutes": harness.max_call_minutes})
+        if attach is not None:
+            attach(deliver)
         runner = WorkerRunner(handle_sigint=False)
         await runner.add_workers(worker)
         try:
@@ -801,6 +889,8 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         record.event({"type": "error", "error": {"type": "harness_error", "code": "call_failed",
                                                  "message": f"The call could not continue ({type(e).__name__})."}})
     finally:
+        if attach is not None:
+            attach(None)
         if record.current is not None:
             record.end_turn("cancelled")
         for c in list(opened):
