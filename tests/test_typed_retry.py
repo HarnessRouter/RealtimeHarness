@@ -2,8 +2,9 @@
 new connection may not meet (the provider could not be reached, or failed on its own side), is asked once more on a new
 connection, on the second of two upstreams when an operator handed two. Never once anything was streamed, a tool ran, or
 the provider counted tokens; never for a timeout, a caller's cancel, a full context or a request the provider refused.
-The response says so: `attempts`, and `first_attempt_error` {type, code, param}, never the provider's words. Every
-step of a typed turn is a `turn.*` log line of codes and numbers."""
+The response says so: `attempts`, and `first_attempt_error` {type, code, param}, never the provider's words. And the
+same for a call's answer the provider failed on its own side before it began: asked for once more. Every step of a typed
+turn is a `turn.*` log line of codes and numbers."""
 import asyncio
 import json
 import logging
@@ -23,6 +24,8 @@ from realtime_harness.config import HarnessConfig, McpServer
 from realtime_harness.textturn import TurnResult
 from realtime_harness.uhp import Server, create_app
 from test_call_e2e import H as DEVICE
+from test_call_e2e import Phone
+from test_call_e2e import serving as serving_call
 from test_finished_turns import H, HOP, MODEL, UPSTREAM, Minted, op
 from test_finished_turns import serving as serving_turns
 
@@ -268,3 +271,28 @@ def test_a_failed_connection_is_logged_by_its_code_and_no_token_appears(mcp_url,
     assert any("turn.end" in o and "status=failed code=provider_unavailable attempts=2 input_tokens=0 output_tokens=0" in o
                for o in got)
     assert "refuse" not in "".join(out) and "call-token" not in "".join(out)
+
+
+# ── a call's answer ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("fails", [1, 2])
+def test_a_calls_answer_the_provider_failed_on_its_own_side_before_it_began_is_asked_for_once_more(mcp_url, lines, fails):
+    out = lines()
+    fake = FakeRealtime([], server_fail=fails)
+
+    async def go():
+        async with serving_call(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello"}))
+            if fails == 1:
+                await p.answers(1)
+            else:
+                await p.until("response.failed")
+            return p, await p.hang_up()
+    p, rec = asyncio.run(go())
+    assert fake.asked == 2 and fake.connections == 1                    # asked once more, on the same connection
+    assert len([o for o in out if "call.answer_retry" in o and "code=server_error" in o]) == 1
+    if fails == 1:
+        assert [t["status"] for t in rec["responses"]] == ["completed"] and rec["ended_reason"] == "hangup"
+    else:
+        assert rec["responses"][-1]["status"] == "failed"               # once more, and no more
