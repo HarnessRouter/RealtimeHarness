@@ -32,6 +32,7 @@ call by `POST /v1/sessions/{id}/items` (uhp.py). It goes to the model as a tool'
 as the caller's words: on the OpenAI realtime wire a `function_call` item and its `function_call_output`; on Gemini
 Live, which takes a function response only for a call it made, the caller's text input in a fixed wrapper that says
 it is a tool's data. The model then answers it, and the record keeps it as a tool result (`CallRecord.tool_result`).
+Data it is only to know (`respond` false; the OpenAI realtime wire and GPT-Live, not Gemini Live) goes in the same way and asks for no answer.
 """
 from __future__ import annotations
 
@@ -82,6 +83,10 @@ IMAGE_USAGE_KEYS = ("input_image_tokens", "cache_read_image_tokens")
 
 def _id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(12)}"
+
+
+class AnswersAll(Exception):
+    """This call's model answers whatever it is given, so data it is only to know cannot be put into the call."""
 
 
 class NotReady(Exception):
@@ -186,12 +191,12 @@ class CallRecord:
         self.tasks.append(task_id)
         self.event({"type": "realtime.task.started", "task_id": task_id, "name": name, "call_id": call_id})
 
-    def tool_result(self, name: str, call_id: str, chars: int, task: dict | None = None) -> None:
+    def tool_result(self, name: str, call_id: str, chars: int, task: dict | None = None, respond: bool = True) -> None:
         """A task's result the operator put into the call: a tool's data, never the caller's words, so no turn takes it as
         its input. Kept as which tool it is the result of, the call_id it went in under, its length in characters and, when
         the operator named it, the task it ends (`task_id`, `status`); the text is the operator's, and is not kept here.
-        On the stream as realtime.tool_result.delivered."""
-        ends = {"task_id": task["id"], "status": task["status"]} if task else {}
+        On the stream as realtime.tool_result.delivered, with `respond` false when no answer to it was asked for."""
+        ends = {"task_id": task["id"], "status": task["status"]} if task else {} if respond else {"respond": False}
         entry = {"type": "tool_result", "call_id": call_id, "name": name, "chars": int(chars), **ends,
                  "created_at": int(time.time())}
         self.tool_results.append(entry)
@@ -561,9 +566,10 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             # (_handle_evt_response_done) unless a response begun after the words took them in.
             self._rth_typed_owed = bool(getattr(self, "_response_create_owed", False))
 
-        async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}") -> str:
+        async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}", respond: bool = True) -> str:
             """A task's result the operator put into the call: a tool's data, as a function call named for the tool and
-            its output, never a system or user message; then the model's answer to it, asked for as for typed words. The
+            its output, never a system or user message; then the model's answer to it, asked for as for typed words, unless
+            `respond` is false (the model then knows it from its next answer on, and one being given goes on). The
             items are sent here, marked as added by the harness (Pipecat's own way would send the text as a system item).
             Returns the call_id they went in under, a fresh one (`rth_res_…`) that no call of the model's has.
 
@@ -578,7 +584,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                          ev.ConversationItem(type="function_call_output", call_id=call_id, output=text)):
                 self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
                 await self.send_client_event(ev.ConversationItemCreateEvent(item=item))
-            await self._rth_ask_answer()
+            if respond:
+                await self._rth_ask_answer()
             return call_id
 
         async def _rth_ask_answer(self) -> None:
@@ -773,24 +780,52 @@ def call_instructions(owner: str, has_tools: bool, asking: bool = False) -> str 
     return "\n\n".join(parts) or None
 
 
+# what the model hears after a mute: longer than the pause by which a provider's turn detection ends a turn (half a second
+# by default), so that words said right up to the mute are answered
+MUTE_SILENCE_S = 1.0
+_SILENCE_FRAME_S = 0.1
+
+
 def _gate_class():
     from pipecat.frames.frames import InputAudioRawFrame
-    from pipecat.processors.frame_processor import FrameProcessor
+    from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
     class MicGate(FrameProcessor):
-        """The device's mute, on every transport: while muted, none of the caller's audio reaches the model."""
+        """The device's mute, on every transport: while muted, none of the caller's audio reaches the model. A mute after
+        the caller was heard is followed by a moment of silence, then nothing: a provider hears the end of a turn in the
+        audio it gets, and audio that only stops leaves the turn open (hold-to-talk, let go right after the last word)."""
 
         def __init__(self):
             super().__init__()
             self.muted = False
+            self._heard = None                  # the last of the caller's frames since the last mute
 
         def passes(self, frame) -> bool:
             return not (self.muted and isinstance(frame, InputAudioRawFrame))
 
+        async def mute(self) -> None:
+            self.muted = True
+            heard, self._heard = self._heard, None
+            if heard is None:
+                return
+            samples = int(heard.sample_rate * _SILENCE_FRAME_S)
+            for _ in range(round(MUTE_SILENCE_S / _SILENCE_FRAME_S)):
+                if not self.muted:              # unmuted already: the caller's own audio goes on
+                    return
+                await self.push_frame(InputAudioRawFrame(audio=bytes(samples * heard.num_channels * 2),
+                                                         sample_rate=heard.sample_rate, num_channels=heard.num_channels),
+                                      FrameDirection.DOWNSTREAM)
+
+        def unmute(self) -> None:
+            self.muted = False
+
         async def process_frame(self, frame, direction):
             await super().process_frame(frame, direction)
-            if self.passes(frame):
-                await self.push_frame(frame, direction)
+            if not self.passes(frame):
+                return
+            if isinstance(frame, InputAudioRawFrame):
+                self._heard = frame
+            await self.push_frame(frame, direction)
     return MicGate
 
 
@@ -839,9 +874,10 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             record.ignored_device_events += 1           # a device narrows a call and never widens it
             return
         if t == "realtime.input.mute":
-            gate.muted = True
+            gate.muted = True                                 # at once; the silence follows
+            loop.create_task(gate.mute())
         elif t == "realtime.input.unmute":
-            gate.muted = False
+            gate.unmute()
         elif t == "realtime.response.cancel" and worker is not None:
             loop.create_task(worker.queue_frame(InterruptionFrame()))
             if llm is not None:
@@ -969,14 +1005,14 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             publish_to_device(e)
         record._publish = both
 
-        async def deliver(name: str, text: str, arguments: str = "{}", task: dict | None = None) -> str:
+        async def deliver(name: str, text: str, arguments: str = "{}", task: dict | None = None, respond: bool = True) -> str:
             """A task's result, from the operator, into this call as a tool's data (rth_send_tool_result on either
             wire); the record keeps it as a tool result, never as the caller's words."""
             if end_reason:
                 raise NotReady
             text = text[:TOOL_RESULT_MAX]
-            call_id = await llm.rth_send_tool_result(name, text, arguments)
-            record.tool_result(name, call_id, len(text), task)
+            call_id = await llm.rth_send_tool_result(name, text, arguments, respond)
+            record.tool_result(name, call_id, len(text), task, respond)
             return call_id
 
         budget = loop.call_later(harness.max_call_minutes * 60, finish, "budget")

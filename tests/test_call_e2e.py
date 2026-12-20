@@ -342,3 +342,24 @@ def test_words_typed_while_the_model_is_answering_are_answered_once_that_answer_
     typed = [e for e in p.events if e["type"] == "realtime.input_transcript.done" and e.get("typed")]
     assert [e["transcript"] for e in typed] == ["In one word, what is two plus two?"]
 
+
+def test_a_mute_right_after_the_last_word_still_gets_an_answer(mcp_url):
+    """Hold-to-talk: the device mutes as the caller lets go and sends no audio after it. The model hears a moment of
+    silence, which ends the turn; a second mute with nothing said in between sends nothing."""
+    async def go():
+        fake = FakeRealtime(["Hello there."])
+        async with serving(mcp_url, fake) as (base, _, _):
+            phone = await Phone(base).call()
+            for i in range(0, len(SPEECH), 4800):
+                await phone.ws.send(SPEECH[i:i + 4800])
+                await asyncio.sleep(0.02)
+            await phone.ws.send(json.dumps({"type": "realtime.input.mute"}))
+            await phone.answers(1)
+            heard = len(fake.sessions[0]["items"])
+            await phone.ws.send(json.dumps({"type": "realtime.input.unmute"}))
+            await phone.ws.send(json.dumps({"type": "realtime.input.mute"}))
+            await asyncio.sleep(0.3)
+            assert len(fake.sessions[0]["items"]) == heard
+            await phone.ws.send(json.dumps({"type": "realtime.session.end"}))
+            await phone.until("realtime.session.ended")
+    asyncio.run(go())
