@@ -11,7 +11,13 @@ The rules (UHP Harnesses §4.1 and §4.3, design §5):
 - A disabled tool is not offered, and a call to it is refused here (a hard block, not a hint).
 - Every call is answered: a result, a refusal, a timeout or an error, each as the call's output. A call
   left unanswered stalls some providers outright (design §5.3).
-- A call is bounded by the harness's tool_timeout_seconds.
+- A call is bounded by the harness's tool_timeout_seconds, and by nothing else: the MCP client's HTTP reads wait
+  TOOL_READ_MARGIN_S longer than that, so the harness's own limit always answers first, in words ({"error": "timeout"}).
+- A server whose connection closed or broke (a closed transport, a network error under a call) is connected again
+  once, before the next call to it runs (initialize and tools/list); a call that was under way when it broke is never
+  run again, since the server may have run it: it is answered with its error. A tool the server no longer offers, or
+  whose inputs changed, is refused in words after that, and the server's other tools go on
+  (call.tool_server_reconnect in the log).
 - A call tells the tool server which function call it runs: the provider's id for that call, as the request's
   `_meta` (CALL_ID_META), so a server can tell a call run again from a new one. A call the provider gave no id
   carries none: an id made up here would differ each time and tell the server nothing.
@@ -25,11 +31,23 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from . import logs
 from .config import HarnessConfig, McpServer
 
 # the realtime APIs' function name rule
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CONNECT_TIMEOUT_S = 10
+# The MCP client's HTTP timeouts. A tool's answer comes on a read: over Streamable HTTP as the response to the POST that
+# carries the call (JSON, or an SSE stream on that POST), over SSE on the session's event stream. A read waits for the
+# next bytes, so a tool that sends nothing until it answers needs a read as long as the call may take: the harness's
+# tool_timeout_seconds and TOOL_READ_MARGIN_S more. A fixed 30 s read (Streamable HTTP until 0.4.12) cut every call
+# longer than that with a ReadTimeout, whatever the harness allowed; the SSE client's own default (300 s) cut any longer
+# than that. Connecting, sending and waiting for a pooled connection stay short.
+TOOL_READ_MARGIN_S = 30
+HTTP_CONNECT_S = 15
+HTTP_SEND_S = 30                # write and pool, Streamable HTTP
+SSE_HTTP_S = 5.0                # the SSE client's connect, write and pool: its POSTs are answered at once (202)
+SSE_READ_MIN_S = 300.0          # the SSE client's own default: its event stream also idles between calls, never cut sooner
 CALL_ID_META = "ai.harnessrouter/tool_call_id"     # the `_meta` key of a tools/call's function call id
 
 
@@ -53,6 +71,27 @@ class ServerState:
     error: str = ""             # why it is not in use, when it is not
     task: asyncio.Task | None = None
     stop: asyncio.Event = field(default_factory=asyncio.Event)
+    index: int = 0              # its place in the harness's list: how the log names it (never its URL or headers)
+    broken: bool = False        # a call on it met a closed or broken connection: the next call connects again first
+    retired: list = field(default_factory=list)                 # the tasks of its earlier connections, closing
+    reopening: asyncio.Lock | None = None                       # one reconnection at a time
+
+
+def _parameters(t) -> dict:
+    """A listed MCP tool's input schema as the function's parameters the model is given."""
+    params = {k: v for k, v in (t.input_schema or {}).items() if k != "$schema"} or {"type": "object", "properties": {}}
+    params.setdefault("type", "object")
+    return params
+
+
+def _connection_gone(e: BaseException) -> bool:
+    """Whether a call's failure says the server's connection closed or broke, rather than the tool failing: the SDK's
+    closed connection or unknown session, a closed stream, a network error."""
+    import anyio
+    import httpx2
+    from mcp.shared.exceptions import ConnectionClosedError, SessionNotFoundError
+    return isinstance(e, (ConnectionClosedError, SessionNotFoundError, anyio.ClosedResourceError,
+                          anyio.BrokenResourceError, anyio.EndOfStream, httpx2.TransportError, ConnectionError))
 
 
 # A tool that starts a task says which in its result's own metadata: {"harnessrouter/task": {"id": "...", "status": "started"}}
@@ -97,6 +136,9 @@ class ToolExecutor:
     on_task: Callable[[str, str, str | None], None] | None = None
     tools: dict[str, Tool] = field(default_factory=dict)
     left_out: dict[str, str] = field(default_factory=dict)      # tool or server -> why it is not offered
+    sid: str = ""                                               # the session's id, for the log
+    # offered tools a reconnected server no longer offers as the call was set up with: name -> why, refused in words
+    changed: dict[str, str] = field(default_factory=dict)
 
     async def open(self) -> None:
         """Connect to the harness's enabled servers, at once, and list their tools. Each server's
@@ -105,8 +147,8 @@ class ToolExecutor:
         Calls may come from any task."""
         blocked = set(self.harness.disabled_tools)
         ready: dict[str, asyncio.Future] = {}
-        for cfg in self.harness.mcp_servers:
-            state = ServerState(cfg)
+        for index, cfg in enumerate(self.harness.mcp_servers):
+            state = ServerState(cfg, index=index)
             self.servers[cfg.name] = state
             if not cfg.enabled:
                 state.error = "disabled"                    # never contacted
@@ -133,18 +175,16 @@ class ToolExecutor:
                 if not _NAME.match(name):
                     self.left_out[remote] = "name the realtime APIs cannot take"
                     continue
-                params = {k: v for k, v in (t.input_schema or {}).items() if k != "$schema"} or {"type": "object", "properties": {}}
-                params.setdefault("type", "object")
                 self.tools[name] = Tool(name=name, server=cfg.name, remote_name=remote,
                                         description=str(t.description or t.title or remote),
-                                        parameters=params)
+                                        parameters=_parameters(t))
 
     async def _hold(self, state: ServerState, ready: asyncio.Future) -> None:
         """One server's connection, from open to close, in this task."""
         try:
             async with contextlib.AsyncExitStack() as stack:
                 async with asyncio.timeout(CONNECT_TIMEOUT_S):
-                    session = await self._connect(stack, state.config)
+                    session = await self._connect(stack, state.config, self.harness.tool_timeout_seconds)
                     listed = await session.list_tools()
                 ready.set_result((session, listed))
                 await state.stop.wait()
@@ -153,16 +193,27 @@ class ToolExecutor:
                 ready.set_exception(e if isinstance(e, Exception) else RuntimeError(type(e).__name__))
 
     @staticmethod
-    async def _connect(stack: contextlib.AsyncExitStack, cfg: McpServer):
+    async def _connect(stack: contextlib.AsyncExitStack, cfg: McpServer, tool_timeout_s: float):
+        """One server's MCP session. Its reads wait the longest a call may take (tool_timeout_s) and TOOL_READ_MARGIN_S
+        more. Over Streamable HTTP every request shares the one client: the POST that carries a call reads its answer
+        under that read timeout; the GET stream the server may push on reconnects by itself after a read that long with
+        nothing on it, as it did after 30 s before."""
         from mcp import ClientSession
+        read_s = tool_timeout_s + TOOL_READ_MARGIN_S
         if cfg.transport == "sse":
             from mcp.client.sse import sse_client
-            streams = await stack.enter_async_context(sse_client(cfg.url, headers=cfg.headers or None))
+            streams = await stack.enter_async_context(sse_client(cfg.url, headers=cfg.headers or None, timeout=SSE_HTTP_S,
+                                                                 sse_read_timeout=max(SSE_READ_MIN_S, read_s)))
         else:
             import httpx2
             from mcp.client.streamable_http import streamable_http_client
-            client = await stack.enter_async_context(httpx2.AsyncClient(headers=cfg.headers or None, timeout=30))
-            streams = await stack.enter_async_context(streamable_http_client(cfg.url, http_client=client))
+            timeout = httpx2.Timeout(connect=HTTP_CONNECT_S, read=read_s, write=HTTP_SEND_S, pool=HTTP_SEND_S)
+            client = await stack.enter_async_context(httpx2.AsyncClient(headers=cfg.headers or None, timeout=timeout))
+            # A network error under one request fails that request (ConnectionClosedError) and leaves the transport
+            # open: the SDK's default closed it, so a read timeout under one call (30 s until 0.4.12) failed every call
+            # after it at once, and every other call then under way
+            streams = await stack.enter_async_context(streamable_http_client(cfg.url, http_client=client,
+                                                                             keep_open_on_network_error=True))
         read, write = streams[0], streams[1]
         session = await stack.enter_async_context(ClientSession(read, write))
         await session.initialize()
@@ -185,7 +236,13 @@ class ToolExecutor:
                 return {"error": "refused", "detail": "the arguments are not JSON"}
         if not isinstance(arguments, dict):
             return {"error": "refused", "detail": "the arguments are not a JSON object"}
-        session = self.servers[tool.server].session
+        state = self.servers[tool.server]
+        if state.broken or (state.task is not None and state.task.done()):
+            if not await self._reopen(state):
+                return {"error": "tool_error", "detail": "the tool server's connection closed, and connecting to it again failed"}
+        if name in self.changed:
+            return {"error": "refused", "detail": self.changed[name]}
+        session = state.session
         timeout = self.harness.tool_timeout_seconds
         meta = {CALL_ID_META: str(call_id)} if call_id else None
         try:
@@ -193,6 +250,8 @@ class ToolExecutor:
         except asyncio.TimeoutError:
             return {"error": "timeout", "detail": f"the tool did not answer within {timeout:g} second{'' if timeout == 1 else 's'}"}
         except Exception as e:  # noqa: BLE001  # the model is told, and the record keeps it
+            if _connection_gone(e) and state.session is session:
+                state.broken = True             # this call is not run again (the server may have run it): the next one
             return {"error": "tool_error", "detail": f"{type(e).__name__}: {e}"}        # whole: the model reads why
         text = output_text(result)
         if getattr(result, "is_error", False):
@@ -202,11 +261,53 @@ class ToolExecutor:
             self.on_task(name, task, str(call_id) if call_id else None)
         return {"status": "done", "output": text}
 
+    async def _reopen(self, state: ServerState) -> bool:
+        """Connect to a server again whose connection closed or broke, once, for the call about to run on it: initialize
+        and list its tools, in a task of its own as at open. Its tools are checked against the ones offered as the call
+        was set up: one it no longer offers, or whose inputs changed, is refused from now on (`changed`); calling
+        something other than what the model was offered is never right. Calls that find it broken together wait for the
+        one reconnection. False when it cannot be reached (the next call tries once again)."""
+        if state.reopening is None:
+            state.reopening = asyncio.Lock()
+        async with state.reopening:
+            if not state.broken and state.task is not None and not state.task.done():
+                return True                                 # another call connected again meanwhile
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            state.stop.set()                                # the old connection closes, in its own task
+            if state.task is not None:
+                state.retired.append(state.task)
+            state.stop = asyncio.Event()
+            ready = loop.create_future()
+            state.task = asyncio.create_task(self._hold(state, ready))
+            try:
+                session, listed = await ready
+            except Exception:  # noqa: BLE001  # said in the log; the call is told in words
+                state.broken = True
+                logs.line("WARNING", f"call.tool_server_reconnect sid={logs.code(self.sid)} server_index={state.index} "
+                                     f"result=failed ms={round((loop.time() - started) * 1000)}")
+                return False
+            state.session, state.broken = session, False
+            offered = {t.name: _parameters(t) for t in listed.tools}
+            for tool in self.tools.values():
+                if tool.server != state.config.name:
+                    continue
+                if tool.remote_name not in offered:
+                    self.changed[tool.name] = f"the tool {tool.name!r} is no longer offered by its server"
+                elif offered[tool.remote_name] != tool.parameters:
+                    self.changed[tool.name] = f"the tool {tool.name!r} takes different inputs than this call was set up with"
+                else:
+                    self.changed.pop(tool.name, None)
+            logs.line("INFO", f"call.tool_server_reconnect sid={logs.code(self.sid)} server_index={state.index} "
+                              f"result=ok ms={round((loop.time() - started) * 1000)}")
+            return True
+
     async def close(self) -> None:
         tasks = []
         for state in self.servers.values():
             state.stop.set()
             state.session = None
+            tasks += [t for t in state.retired if not t.done()]
             if state.task is not None:
                 tasks.append(state.task)
         if tasks:

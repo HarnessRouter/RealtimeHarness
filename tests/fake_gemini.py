@@ -74,7 +74,8 @@ class FakeGemini:
                  go_away_after: int | None = None, setup_delay: float = 0.0, late_transcript: bool = False,
                  barge_in: bool = False, usage_extra: dict | None = None, call_ids: bool = True, refuse_over: int | None = None,
                  slow: list[float] | None = None, tone_s: float = 0.4, window: int | None = None,
-                 close_with: int | None = None, closes: int = 1):
+                 close_with: int | None = None, closes: int = 1, think_after_tool: float = 0.0):
+        self.think_after_tool = think_after_tool  # how long the model is silent after a tool's results, before it answers
         self.close_with, self.closes = close_with, closes if close_with is not None else 0
         self.window, self.compressed = window, 0
         self.slow = list(slow or [])              # how many seconds each next answer takes to come, as it is spoken
@@ -158,6 +159,8 @@ class FakeGemini:
                         await self._hear(conn, send, base64.b64decode(audio), m["realtimeInput"]["audio"].get("mimeType") or "")
                 elif "toolResponse" in m:
                     conn["pending_call"] = None
+                    if self.think_after_tool:
+                        await asyncio.sleep(self.think_after_tool)
                     for r in m["toolResponse"].get("functionResponses") or []:
                         conn["turns"].append({"role": "user", "parts": [{"functionResponse": r}]})
                     await self._respond(conn, send, after_tool=True)

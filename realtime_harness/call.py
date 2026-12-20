@@ -1678,7 +1678,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
     from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
     from pipecat.workers.runner import WorkerRunner
 
-    executor = ToolExecutor(harness, on_task=record.task_started)
+    executor = ToolExecutor(harness, on_task=record.task_started, sid=record.session_id)
     opened: list[Connection] = []
     released: set[int] = set()
 
