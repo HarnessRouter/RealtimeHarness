@@ -403,6 +403,27 @@ this server runs (repeat it); the first is the default, `gpt-realtime-2.1` when 
 | `RTH_BRAIN_BASE_URL`, `RTH_BRAIN_API_KEY` | Where a GPT-Live call's brain model runs: any OpenAI-compatible API. Left out, the brain runs on the Azure OpenAI resource or OpenAI account above. |
 | `RTH_SERVER_URL`, `RTH_SERVER_HARNESS`, `RTH_SERVER_TOKEN` or `RTH_SERVER_TOKEN_FILE` | A HarnessRouter server's mint, in place of any provider key ([below](#behind-a-harnessrouter-server)). |
 | `RTH_ICE_SERVERS` | STUN servers for WebRTC, comma separated, for a server behind a NAT. |
+| `RTH_LOG_LEVEL` | The level of the server's own log lines: `INFO` (the default), `DEBUG`, `WARNING` or `ERROR` ([the log](#the-log)). |
+
+### The log
+
+`rth serve` writes one line per step of a call to stderr, at INFO. Each line has the session id and only sizes,
+counts, codes and reasons:
+
+| Line | What it says |
+|---|---|
+| `call.setup` | The harness, the model, the size of the instructions (`instructions_chars`, `instructions_tokens_est`), the number of tools, the earlier messages the call starts from, and `greet`. |
+| `call.sent` | What went to the provider to set the session up: `event=session.update` (OpenAI wire) with the instructions' size and the tools, or `event=session.start` (GPT-Live) with the instructions' size, the input items and their size, and the delegation. |
+| `call.accepted` | The provider took it: `event=session.updated` or `event=session.started`. |
+| `call.refused` | The provider refused the set-up, with its `code` and the field it named (`param`). The call ends with `session_refused`. |
+| `call.item_refused`, `call.provider_error` | A request later in the call that the provider would not take, with its `code` and `param`. |
+| `call.ended` | The reason, the minutes, the turns, the transport and the usage numbers. |
+
+`tokens_est` is an estimate that runs high on most text and at most 12% low against `o200k_base`. No line holds what
+anyone said, the instructions, a tool's result or a provider's message. Other libraries' lines (Pipecat, the HTTP
+server) are written at WARNING and above as where they came from (module, function, line), their message's length
+and an exception's type, never their message: Pipecat's lines can hold conversation text at any level. No setting
+writes them in full.
 
 ### Behind a HarnessRouter server
 
@@ -616,6 +637,9 @@ start from any turn, with what each side said as the model's context.
 - **Tokens are bearer credentials in a URL.** A browser's WebSocket cannot send headers, so the connect URL
   carries the token. `rth serve` does not log request URLs; a proxy in front of it should not log query strings
   either.
+- **No conversation in the log.** `rth serve`'s log has sizes, codes and reasons, never what was said, the
+  instructions or a provider's message, at any level ([the log](#the-log)). Before 0.4.7, `rth serve` left Pipecat's
+  own logging as it was, and Pipecat's DEBUG lines, which hold the conversation, went to stderr.
 - **The provider key stays on the server.** Standalone, it is read from the environment. Behind a HarnessRouter
   server, the harness holds none: each connection uses a short-lived credential minted for one call.
 - **The configuration is the owner's.** It comes from the harness file, or from an operator's request. A device

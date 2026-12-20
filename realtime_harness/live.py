@@ -27,6 +27,8 @@ import re
 import secrets
 from typing import TYPE_CHECKING, Awaitable, Callable
 
+from . import logs
+
 if TYPE_CHECKING:  # pragma: no cover
     from .credentials import Brain, Connection
 
@@ -279,6 +281,17 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         _rth_on_brain_usage = None                 # (tokens, model): one response of the brain (CallRecord.brain_usage)
         _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
         _rth_seconds = 0.0                         # what this connection's session has reported so far
+        _rth_sid = "-"                             # the call's session id, for the log (logs.py: sizes and codes only)
+
+        async def send_client_event(self, event):
+            if isinstance(event, ev.SessionStartEvent):
+                s = event.session
+                items = s.input or []
+                said = "".join(getattr(c, "text", "") or "" for i in items for c in (i.content or []))
+                kind = getattr(s.delegation, "type", None) or "client"
+                logs.line("INFO", f"call.sent sid={self._rth_sid} event=session.start {logs.size(s.instructions, 'instructions')} "
+                                  f"input_items={len(items)} {logs.size(said, 'input')} delegation={logs.code(kind)}")
+            await super().send_client_event(event)
 
         def register_function(self, function_name, handler, *args, **kwargs):
             # the voice has no tools: the brain runs them (client delegation)
@@ -348,6 +361,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
 
         async def _handle_evt_session_started(self, evt):
             greeting = bool(self._opening_instruction)
+            logs.line("INFO", f"call.accepted sid={self._rth_sid} event=session.started")
             await super()._handle_evt_session_started(evt)
             again, self._rth_again = self._rth_again, []
             for result, chunk in again:
@@ -413,6 +427,9 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             if result is not None and self._rth_on_refused is not None:      # the voice does not have this piece of it
                 self._rth_on_refused(str(evt.error.message or evt.error.code)[:300], *result)
             setup = not self._session_started_on_connection and evt.error.type == "invalid_request_error"
+            what = ("call.refused" if setup or str(evt.error.param or "").startswith("session.")
+                    else "call.item_refused" if result is not None else "call.provider_error")
+            logs.line("WARNING", f"{what} sid={self._rth_sid} code={logs.code(evt.error.code)} param={logs.code(evt.error.param)}")
             if (setup or str(evt.error.param or "").startswith("session.")) and self._rth_refused is not None:
                 # session.start refused: its instructions or settings, which a new connection would only have refused
                 # again. The call ends and says why, as on the OpenAI wire.

@@ -27,7 +27,7 @@ from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
-from . import gemini, live
+from . import gemini, live, logs
 from .call import AnswersAll, CallRecord, NotReady, TextRefused, run_call
 from . import webrtc
 from .device import DeviceLink
@@ -168,6 +168,7 @@ class Call:
     # when the last one went in (Server.clock), by `respond`: a result, and data that asks for no answer
     went_in: dict[bool, float] = field(default_factory=dict)
     greet: bool = False                           # the model speaks first (an operator's `greet`)
+    started: float = 0.0                          # when the call began to run (time.monotonic), for the log's minutes
 
     def publish(self, ev: dict) -> None:
         ev = {**ev, "sequence_number": len(self.events)}     # one gapless sequence across the whole call
@@ -769,6 +770,7 @@ class Server:
     async def _run_call(self, call: Call) -> None:
         def attach(deliver) -> None:
             call.deliver = deliver
+        call.started = call.started or time.monotonic()
         await run_call(call.device, harness=call.session.harness, credentials=call.credentials or self.credentials, model=call.model,
                        record=call.record, ended=call.ended, end_reason=call.end_reason, history=list(call.session.items),
                        attach=attach, greet=call.greet)
@@ -826,6 +828,12 @@ class Server:
             _drop_secrets(call.session.harness)
         call.record.event({"type": "realtime.session.ended", "reason": reason,
                            "ignored_device_events": call.record.ignored_device_events})
+        u = call.record.call_usage or {}
+        numbers = " ".join(f"{k}={u[k]}" for k in ("voice_seconds", "input_tokens", "output_tokens", "cache_read_tokens")
+                           if isinstance(u.get(k), (int, float)))
+        minutes = (time.monotonic() - call.started) / 60 if call.started else 0.0
+        logs.line("INFO", f"call.ended sid={call.session.id} reason={logs.code(reason)} minutes={minutes:.3f} "
+                          f"turns={len(call.record.turns)} transport={logs.code(call.transport)}" + (f" {numbers}" if numbers else ""))
         call.closed.set()
         for q in list(call.subscribers):
             q.put_nowait(None)

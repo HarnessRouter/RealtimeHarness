@@ -53,8 +53,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         creds = None        # every call an operator creates brings its own connection
     import uvicorn
+
+    from . import logs
+    level = logs.setup()
+    logs.line("INFO", f"serve rth={__version__} host={args.host} port={args.port} log_level={level}")
     app = create_app(Server(harnesses, creds, keys, models=args.model, operator_keys=operators))
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    # log_config=None: the HTTP server's records go to the root logger, which logs.setup sends into the same log
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", log_config=None)
     return 0
 
 
