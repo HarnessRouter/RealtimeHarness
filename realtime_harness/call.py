@@ -62,6 +62,11 @@ ANSWER_WAIT_S = 20.0
 # A provider connection that drops mid-call is replaced this many times per call (design §9 item 2), each new
 # one seeded with what was said so far; after that the call ends with reason `provider_closed`.
 MAX_PROVIDER_RECONNECTS = 2
+# characters of one earlier message in one conversation item; a longer one goes as consecutive items of the same role.
+# The provider takes 256,000 characters in an item (measured on gpt-realtime-2.1, 2026-12-20), so no server sending a
+# call's earlier messages needs to know that limit.
+SEED_PART = 20_000
+
 # A provider that keeps the session across connections (Gemini Live: it closes a connection after about ten
 # minutes, and the session resumes on a new one) is resumed this many times per call at most: a 30-minute call
 # needs three, and the rest are for connections that drop early.
@@ -475,6 +480,24 @@ class _ResponseUsageTap:
         return message
 
 
+def seed_parts(text: str, most: int = SEED_PART) -> list[str]:
+    """`text` in consecutive parts of at most `most` characters that join back to it, each cut after a line's end, else a
+    sentence's, else a space, where one falls in the part's second half."""
+    parts: list[str] = []
+    while len(text) > most:
+        cut = 0
+        for mark in ("\n", ". ", " "):
+            at = text.rfind(mark, most // 2, most)
+            if at >= 0:
+                cut = at + len(mark)
+                break
+        cut = cut or most
+        parts.append(text[:cut])
+        text = text[cut:]
+    parts.append(text)
+    return parts
+
+
 def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Connection]]", greet: bool = False):
     """The provider's realtime service as this harness runs it:
 
@@ -512,6 +535,14 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_answer_owed = False    # a response the harness asked for (a task's result, the greeting) is owed
         _rth_greet = greet          # the model speaks first on this call, once (cleared when it is asked to)
         _rth_on_greet = None        # told when the greeting is asked for (the record's `greeted`)
+        _rth_refused = None         # told (the provider's message, its param) when it refuses the session's own set-up
+        # the event ids of the session updates sent on this connection, and of the messages the call starts with
+        _rth_setups: frozenset = frozenset()
+
+        async def send_client_event(self, event):
+            if isinstance(event, ev.SessionUpdateEvent):
+                self._rth_setups = self._rth_setups | {event.event_id}
+            await super().send_client_event(event)
 
         async def _auth_headers(self) -> dict[str, str]:
             return dict((await connections()).headers)
@@ -520,9 +551,12 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             seed, self._rth_seed = self._rth_seed, []
             for m in seed:
                 kind = "output_text" if m["role"] == "assistant" else "input_text"
-                item = ev.ConversationItem(type="message", role=m["role"], content=[ev.ItemContent(type=kind, text=m["content"])])
-                self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
-                await self.send_client_event(ev.ConversationItemCreateEvent(item=item))
+                for part in seed_parts(m["content"]):         # a long message as consecutive items, in order
+                    item = ev.ConversationItem(type="message", role=m["role"], content=[ev.ItemContent(type=kind, text=part)])
+                    self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
+                    create = ev.ConversationItemCreateEvent(item=item)
+                    self._rth_setups = self._rth_setups | {create.event_id}      # refused, the model would not know what came before
+                    await self.send_client_event(create)
             await super()._handle_evt_session_updated(evt)
             if self._rth_greet:
                 # configured and seeded: the model speaks first, from its instructions and the earlier messages, with
@@ -555,7 +589,16 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 return True                   # an item of the harness's: whoever put it in is told (_rth_put)
             if getattr(err, "code", None) == "response_cancel_not_active":
                 return True                   # the response ended as it was cancelled (rth_cancel_response)
-            await self.push_error(error_msg=f"The provider refused a request ({getattr(err, 'code', None) or getattr(err, 'type', None)}).")
+            code = getattr(err, "code", None) or getattr(err, "type", None)
+            message, param = str(getattr(err, "message", None) or "")[:300], getattr(err, "param", None)
+            if getattr(err, "event_id", None) in self._rth_setups or str(param or "").startswith("session."):
+                # the session's own set-up was refused: going on would leave the caller with a model that has none of
+                # the harness's instructions or tools, so the call ends and says why
+                if self._rth_refused is not None:
+                    self._rth_refused(message or str(code), param)
+                return True
+            await self.push_error(error_msg=f"The provider refused a request ({code}): {message}"
+                                            + (f" [{param}]" if param else ""))
             return True
 
         def _rth_note_usage(self, usage: dict | None) -> None:
@@ -1169,6 +1212,18 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                 await replace_connection(keep_brain=True)
                 await release(old)
         llm._rth_dropped, llm._rth_new_voice = provider_dropped, new_voice
+
+        def session_refused(message: str, param: str | None) -> None:
+            """The provider refused the session's set-up (its instructions, tools or settings): the call ends with
+            `session_refused`, and the record has the provider's reason."""
+            if end_reason:
+                return
+            record.event({"type": "error", "error": {"type": "provider_error", "code": "session_refused",
+                                                     "message": f"The model's provider refused the call's set-up: {message}",
+                                                     "param": param}})
+            finish("session_refused")
+        if hasattr(llm, "_rth_refused"):
+            llm._rth_refused = session_refused
 
         transport = device.transport(on_device_event, finish)
         user_agg, assistant_agg = LLMContextAggregatorPair(context)

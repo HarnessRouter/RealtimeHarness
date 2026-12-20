@@ -311,6 +311,38 @@ def _tool_result_item(body: dict) -> tuple[str, str, str, dict | None, bool]:
     return tool, text, arguments, {"id": task["id"], "status": task["status"]} if task else None, respond
 
 
+def _said(items: list) -> list[dict]:
+    """The user and assistant messages among input items, as a session keeps them. Items that are not messages (a tool
+    call, its output) are not read, and a message without text is none."""
+    out = []
+    for it in items:
+        if not isinstance(it, dict) or it.get("type", "message") != "message":
+            continue
+        role = it.get("role") or "user"
+        if role not in ("user", "assistant"):
+            raise UhpError(400, "invalid_input", "The conversation in input holds user and assistant messages; "
+                           "a turn's own instructions go in instructions.", param="input")
+        said = _message_text(it)
+        if said.strip():
+            out.append({"id": _rid("msg"), "type": "message", "role": role, "status": "completed",
+                        "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": said}]})
+    return out
+
+
+def _call_input(inp) -> list[dict]:
+    """The conversation a call starts with: what was said before it, and what else its model should know that is no
+    instruction. All of it is earlier than the call, so nothing in it is answered by itself (call._seeded). It is kept out
+    of the harness's instructions because a provider takes only so much of those, and refuses a session whose
+    instructions are longer. A string is one user message; None is no conversation."""
+    if inp is None:
+        return []
+    if isinstance(inp, str):
+        return _said([{"role": "user", "content": inp}])
+    if isinstance(inp, list):
+        return _said(inp)
+    raise UhpError(400, "invalid_input", "input is a string or a list of input items.", param="input")
+
+
 def _turn_input(inp) -> tuple[list[dict], str]:
     """A request's input: the earlier conversation it carries, as the session's items, and the user's new text.
 
@@ -325,18 +357,7 @@ def _turn_input(inp) -> tuple[list[dict], str]:
     elif isinstance(inp, list):
         cut = next((i + 1 for i in range(len(inp) - 1, -1, -1)
                     if isinstance(inp[i], dict) and inp[i].get("role") == "assistant"), 0)
-        earlier = []
-        for it in inp[:cut]:
-            if not isinstance(it, dict) or it.get("type", "message") != "message":
-                continue
-            role = it.get("role") or "user"
-            if role not in ("user", "assistant"):
-                raise UhpError(400, "invalid_input", "The conversation in input holds user and assistant messages; "
-                               "a turn's own instructions go in instructions.", param="input")
-            said = _message_text(it)
-            if said:
-                earlier.append({"id": _rid("msg"), "type": "message", "role": role, "status": "completed",
-                                "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": said}]})
+        earlier = _said(inp[:cut])
         text = _input_text(inp[cut:])
     else:
         raise UhpError(400, "invalid_input", "input is a string or a list of input items.", param="input")
@@ -641,6 +662,7 @@ class Server:
         carried an operator key, so it may bring this call's `harness` and `upstream` (`_place`). `kid` is the id of
         the key the request carried, kept on a session the call makes."""
         self._sweep()
+        earlier = _call_input(body.get("input"))
         session, h, credentials, model, handed = self._place(body, operator, "call",
                                                              "This session is already running a task or a call.", kid)
         greet = self._greet(body, model) if operator else False
@@ -656,13 +678,14 @@ class Server:
         else:
             session.kind = "realtime"
             self.finished.pop(session.id, None)            # a session with a call is never dropped
+        session.items += earlier
         token = secrets.token_urlsafe(32)
         call = Call(session=session, model=model, token=token, token_expires=time.time() + CONNECT_TOKEN_TTL_S,
                     transport=transport, credentials=credentials, greet=greet)
         call.record = CallRecord(session.id, harness_id(h), model, call.publish)
         self.calls[session.id] = call
         self.tokens[token] = session.id
-        acted_on = {"model", "metadata", "transport", "voice", "previous_response_id"} | (
+        acted_on = {"model", "metadata", "transport", "voice", "previous_response_id", "input"} | (
             (OPERATOR_FIELDS | {"greet"}) if operator else set())
         ignored = sorted(k for k in body if k not in acted_on)
         if transport == "websocket":

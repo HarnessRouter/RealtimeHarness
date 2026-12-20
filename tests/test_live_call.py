@@ -104,6 +104,25 @@ def test_the_voice_hands_the_question_to_the_brain_which_runs_the_tool_and_the_v
     assert sorted(creds.released) == list(range(1, creds.minted + 1))
 
 
+def test_a_gpt_live_call_whose_set_up_the_provider_refuses_ends_with_its_reason(mcp_url):
+    fake, brain = FakeLive(["What is the weather in Paris?"], refuse_setup=True), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.until("realtime.session.ended")
+            await p.hang_up()
+            return p, creds
+    p, creds = asyncio.run(go())
+    # the same on every wire: the call ends, and the record says why
+    assert p.events[-1]["type"] == "realtime.session.ended" and p.events[-1]["reason"] == "session_refused"
+    err = next(e["error"] for e in p.events if e["type"] == "error")
+    assert err["code"] == "session_refused" and err["param"] == "session.instructions"
+    assert "Invalid 'session.instructions': string too long." in err["message"]
+    assert creds.minted == 1 and not brain.requests           # not tried again, and the brain never asked
+    assert sorted(creds.released) == [1]
+
+
 def test_a_gpt_live_call_or_typed_turn_needs_the_harness_to_name_a_brain(mcp_url):
     fake, brain = FakeLive([]), FakeBrain()
 

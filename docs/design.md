@@ -464,7 +464,8 @@ few event types. It reuses everything else:
    `realtime_transports` (`["webrtc", "websocket"]`).
 2. **`POST /v1/realtime/sessions`.** Body: `model`, `metadata.harness_id`, optional `voice` (when the
    harness allows a choice), `transport`, `previous_response_id` (start the call with an earlier
-   session's context), and `metadata`. Returns the session with
+   session's context), `input` (the conversation the call starts with: what was said before it, and
+   long context the model should know, which does not fit in instructions), and `metadata`. Returns the session with
    `connect: { transport, url, token, expires_at }`. The `token` is good for one connection, within
    about a minute. The client passes it to the device.
 3. **Connecting.** WebRTC: the device POSTs its SDP offer to `connect.url` with the token, and gets

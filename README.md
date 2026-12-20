@@ -296,7 +296,8 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
     call or text turn, is never logged, and is forgotten when the call ends.
   - **The voice connection**: the upstream's mint answers
     `{"provider": "openai-live", "url": "wss://…/live/sessions", "token": "…", "deployment": "…"}`. The token opens
-    that one connection.
+    that one connection. The url is `wss://`, or `ws://` only on a loopback address (`127.0.0.1`, `::1`, `localhost`),
+    for a server on the same machine as the harness.
 - **Languages.** The GPT-Live session has no field for a language, so the harness's `languages` are told to the voice and to
   the brain, in one line of their instructions.
 - **Usage.** The provider counts the voice in seconds and the brain in tokens, so a GPT-Live call's `usage` has both, on each
@@ -522,7 +523,7 @@ server no longer holds. Neither has a limit of the harness's: a turn whose input
 
 | Endpoint | What it does |
 |---|---|
-| `POST /v1/realtime/sessions` | Makes a call. Body: `model`, `transport` (`websocket` or `webrtc`), `metadata.harness_id`, and `previous_response_id` to start from an earlier session. Returns the session and `connect: {transport, url, token, expires_at}`. The token connects once, within a minute. |
+| `POST /v1/realtime/sessions` | Makes a call. Body: `model`, `transport` (`websocket` or `webrtc`), `metadata.harness_id`, `previous_response_id` to start from an earlier session, and `input` for the conversation the call starts with: a string, or user and assistant messages, as in a text turn. The model has them before anything is said and answers none of them by itself. Long context belongs here, not in the instructions, which a provider takes only up to a length of its own; a message over 20,000 characters is sent as consecutive parts, so any length fits. Returns the session and `connect: {transport, url, token, expires_at}`. The token connects once, within a minute. |
 | `WS /v1/realtime/connect?token=…` | A WebSocket call's device. Binary messages are PCM16 mono audio at 24 kHz, both ways. Text messages are JSON events; the first is `realtime.session.resume_token`. |
 | `POST /v1/realtime/connect?token=…` | A WebRTC call's device, the WHIP pattern: the SDP offer in (`application/sdp`), the answer out (`201`, with the device's resume token in `UHP-Resume-Token`). Audio is Opus; the device opens a data channel named `uhp`, which carries the same events both ways. The token may also come as `Authorization: Bearer`. |
 | `GET /v1/sessions/{id}/events` | The call's events (SSE), with one `sequence_number` from 0 across the whole call, ending with `realtime.session.ended`. |
@@ -539,7 +540,9 @@ words as the provider transcribes them, on the message `.done` then names) and `
 `realtime.tool_result.delivered` {call_id, name, chars, and task_id and status when the operator named the task} (a task's
 result the operator put into the call), `realtime.tool_result.refused` {call_id, name, code, message} (the model's provider
 did not take it after all), `realtime.input_text.refused` {code, message} (nor words the caller typed), and
-`realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed` or `error`. The
+`realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed`, `session_refused`
+(the model's provider refused the call's set-up, its instructions, tools or settings; an `error` event before it has the
+provider's reason) or `error`. The
 device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
 
