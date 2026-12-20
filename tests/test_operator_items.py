@@ -415,12 +415,12 @@ def test_a_session_with_no_live_call_answers_409_call_ended():
     ({"tool": "research", "text": RESULT, "arguments": "[1, 2]"}, "arguments"),
     ({"tool": "research", "text": RESULT, "arguments": '"a string"'}, "arguments"),
     ({"tool": "research", "text": RESULT, "arguments": {"topic": "lisbon"}}, "arguments"),
-    ({"tool": "research", "text": RESULT, "arguments": json.dumps({"q": "x" * 504})}, "arguments"),
+    ({"tool": "research", "text": RESULT, "arguments": json.dumps({"q": "x" * 999_992})}, "arguments"),
     ({"tool": "research", "text": RESULT, "task": "resp_1"}, "task"),
     ({"tool": "research", "text": RESULT, "task": {"id": "../x", "status": "completed"}}, "task"),
     ({"tool": "research", "text": RESULT, "task": {"id": "resp_1", "status": "started"}}, "task"),
 ], ids=["no-tool", "upper", "digit-first", "dash", "33-chars", "newline", "not-a-string", "no-text", "blank-text",
-        "text-object", "args-not-json", "args-list", "args-string", "args-object", "args-513-chars",
+        "text-object", "args-not-json", "args-list", "args-string", "args-object", "args-1000001-chars",
         "task-string", "task-id", "task-not-ended"])
 def test_a_result_that_cannot_be_used_is_refused_with_422_by_name(body, param):
     server, c = _app()
@@ -434,8 +434,8 @@ def test_a_result_that_cannot_be_used_is_refused_with_422_by_name(body, param):
 def test_the_longest_tool_name_and_arguments_are_taken():
     _, c = _app()
     sid = _connecting_call(c)
-    args = json.dumps({"q": "x" * 503})
-    assert len(args) == 512
+    args = json.dumps({"q": "x" * 999_991})
+    assert len(args) == 1_000_000
     r = _put(c, sid, tool="r" + "_9" * 15 + "z", text=RESULT, arguments=args)
     assert r.status_code == 409                                      # past every check of the body: only no call is left
 
@@ -506,3 +506,16 @@ def test_a_result_waits_for_a_device_that_dropped_to_come_back(mcp_url):
     assert kinds == ["realtime.session.resumed", "realtime.tool_result.delivered"]
     assert fake.sessions[0]["creates"] == 1 and len(rec["tool_results"]) == 1
 
+
+
+def test_arguments_past_the_one_bound_are_refused_naming_it_and_their_own_length():
+    """Arguments were cut off at 512 characters; now they go whole up to 1,000,000, and past it the refusal says both numbers."""
+    _, c = _app()
+    sid = _connecting_call(c)
+    taken = _put(c, sid, tool="research", text=RESULT, arguments=json.dumps({"q": "x" * 5_000}))
+    assert taken.status_code == 409                                  # 5,000 characters: past every check of the body
+    over = json.dumps({"q": "x" * 999_992})
+    r = _put(c, sid, tool="research", text=RESULT, arguments=over)
+    assert r.status_code == 422 and r.json()["error"]["param"] == "arguments"
+    assert "at most 1,000,000 characters; this one is 1,000,001." in r.json()["error"]["message"]
+    assert r.json()["error"]["detail"] == {"max_chars": 1_000_000, "chars": 1_000_001}

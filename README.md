@@ -508,7 +508,8 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   underscores. `text` is the result, as long as it is: the model is given all of it, and `truncated` in the answer is always
   false. One the model's provider will not take is refused with its reason, 422 on `text`. GPT-Live and Gemini Live may say so
   only later, after the `200`: then the stream has `realtime.tool_result.refused` {call_id, name, code, message}.
-  `arguments` is optional: a JSON object as a string of at most 512 characters, `"{}"` when left out.
+  `arguments` is optional: a JSON object as a string, `"{}"` when left out. Past 1,000,000 characters it is refused
+  (`422` on `arguments`, with both numbers), never cut.
 - The result goes to the model as a tool's data, never as a system message and never as the caller's words. On the
   OpenAI realtime wire (OpenAI, Azure OpenAI) it is a `function_call` item named `tool`, with `arguments` and a fresh
   `call_id` (`rth_res_…`), then its `function_call_output` holding the text, then a request for the model's answer.

@@ -56,13 +56,14 @@ OPERATOR_FIELDS = {"harness", "upstream", "brain"}
 FINISHED_TTL_S = 600
 FINISHED_MAX = 1000
 # A task's result the operator puts into a live call (POST /v1/sessions/{id}/items): the tool it is the result of is named
-# as a function is; its text goes in whole, however long (the provider may refuse it); its arguments are a short JSON
-# object. A call takes as many as come, in the order they come, one every ITEM_INTERVAL_S seconds: one that comes sooner
+# as a function is; its text goes in whole, however long (the provider may refuse it); its arguments are a JSON object of
+# at most ITEM_ARGUMENTS_MAX characters, the one bound, so that one request cannot hold the server's memory: past it the
+# request is refused, saying so. A call takes as many as come, in the order they come, one every ITEM_INTERVAL_S seconds: one that comes sooner
 # waits for its turn, and is never refused for it (Server.put_tool_result). One that comes while
 # the device is away (the call is paused) or the call is still starting waits for it up to ITEM_WAIT_S, and one that
 # comes while the provider's connection is being replaced waits for that too (call.RESULT_READY_WAIT_S).
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
-ITEM_ARGUMENTS_MAX = 512
+ITEM_ARGUMENTS_MAX = 1_000_000
 ITEM_INTERVAL_S = 2.0
 # Data the model is only to know (`respond` false: what changed on the caller's screen, say) is not a result: it asks for no
 # answer, so it has a pace of its own: one straight after a result, or before it, waits for nothing but its place.
@@ -291,9 +292,12 @@ def _tool_result_item(body: dict) -> tuple[str, str, str, dict | None, bool]:
     arguments = body.get("arguments")
     if arguments is None:
         arguments = "{}"
-    if not isinstance(arguments, str) or len(arguments) > ITEM_ARGUMENTS_MAX:
-        raise UhpError(422, "invalid_input", f"arguments is a JSON object, as a string of at most {ITEM_ARGUMENTS_MAX} "
-                       "characters.", param="arguments")
+    if not isinstance(arguments, str):
+        raise UhpError(422, "invalid_input", "arguments is a JSON object, as a string.", param="arguments")
+    if len(arguments) > ITEM_ARGUMENTS_MAX:
+        raise UhpError(422, "invalid_input", f"arguments is a JSON object, as a string of at most {ITEM_ARGUMENTS_MAX:,} "
+                       f"characters; this one is {len(arguments):,}.", param="arguments",
+                       detail={"max_chars": ITEM_ARGUMENTS_MAX, "chars": len(arguments)})
     try:
         parsed = json.loads(arguments)
     except ValueError:
