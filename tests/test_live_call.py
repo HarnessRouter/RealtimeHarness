@@ -16,7 +16,7 @@ from realtime_harness.config import ConfigError, HarnessConfig, McpServer
 from realtime_harness.credentials import (AzureKey, Brain, ByModel, Connection, CredentialError, Credentials,
                                           GeminiKey, HarnessRouterMint, OpenAIKey, ServerCall)
 from realtime_harness.uhp import Server, create_app
-from test_call_e2e import H, KEY, Phone
+from test_call_e2e import H, KEY, SPEECH, Phone
 
 MODEL = "gpt-live-1.2"
 OPKEY = "live-operator"
@@ -398,3 +398,19 @@ def test_data_the_call_is_only_to_know_is_not_said_and_the_brain_reads_it_with_t
                 and "forecast page" in e["content"]]
     assert "The caller opened the forecast page." in json.dumps(brain.requests[0]["input"])
 
+
+def test_a_mute_right_after_the_last_word_ends_the_turn_on_gpt_live_too(mcp_url):
+    """Hold-to-talk: the device mutes as the caller lets go and sends no audio after it."""
+    fake, brain = FakeLive(["What is the weather in Paris?"]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            for i in range(0, len(SPEECH), 4800):
+                await p.ws.send(SPEECH[i:i + 4800])
+                await asyncio.sleep(0.02)
+            await p.ws.send(json.dumps({"type": "realtime.input.mute"}))
+            await p.answers(1)
+            return await p.hang_up()
+    rec = asyncio.run(go())
+    assert _messages(rec["responses"][0])[-1] == "The weather in Paris: clear, 18 degrees."
