@@ -11,6 +11,7 @@ front of it (HarnessRouter) keeps the durable one.
 from __future__ import annotations
 
 import asyncio
+import urllib.parse
 import hmac
 import json
 import os
@@ -25,12 +26,13 @@ from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
-from . import gemini
+from . import gemini, live
 from .call import TOOL_RESULT_MAX, TYPED_MAX, CallRecord, NotReady, run_call
 from . import webrtc
 from .device import DeviceLink
-from .config import ConfigError, HarnessConfig
-from .credentials import CredentialError, Credentials, ServerCall
+from .config import BRAIN_APIS, BRAIN_EFFORTS, ConfigError, HarnessConfig
+from .credentials import Brain, CredentialError, Credentials, HandedBrain, ServerCall
+from .brainturn import run_brain_turn
 from .textturn import Listener, TurnResult, run_text_turn
 from .tools import TASK_ID, ToolExecutor
 
@@ -45,7 +47,7 @@ KEEPALIVE_S = 15
 # request also acts on OPERATOR_FIELDS (Server._place).
 ACTED_ON = {"input", "model", "metadata", "stream", "previous_response_id", "instructions", "store",
             "background", "max_step", "timeout_seconds"}
-OPERATOR_FIELDS = {"harness", "upstream"}
+OPERATOR_FIELDS = {"harness", "upstream", "brain"}
 # What one text turn's input may hold. The new message is held to what a caller may type on a call (TYPED_MAX,
 # 4,000 characters); a call cuts a longer one, and a request is refused instead, as it can be told why. The
 # conversation an input carries before it (`_turn_input`) is bounded as a whole: its items are counted before any
@@ -415,6 +417,7 @@ class Server:
         prev = body.get("previous_response_id")
         given = body.get("harness") if operator and body.get("harness") is not None else None
         upstream = body.get("upstream") if operator and body.get("upstream") is not None else None
+        brain = body.get("brain") if operator and body.get("brain") is not None else None
         if given is not None and prev:
             raise UhpError(400, "invalid_input", f"A {what} that continues a session keeps that session's harness.",
                            param="harness")
@@ -426,6 +429,8 @@ class Server:
         else:
             h = session.harness if session is not None else self.harness(str(meta.get("harness_id") or self.default_harness))
         credentials = self._handed_upstream(upstream) if upstream is not None else self.credentials
+        if brain is not None:
+            credentials = HandedBrain(credentials, self._handed_brain(brain))
         model = str(body.get("model") or h.default_model or self.models[0])
         if upstream is not None:
             # The operator brings the way to the provider, so the model is the operator's to choose: this server's
@@ -436,7 +441,14 @@ class Server:
         elif model not in self.models:
             raise UhpError(422, "model_unavailable", f"This server does not run {model!r}.", param="model",
                            detail={"available": list(self.models)})
-        handed = ({"harness"} if given is not None else set()) | ({"upstream"} if upstream is not None else set())
+        if live.is_live(model):
+            # GPT-Live speaks and listens only: what the caller asks is worked out by the harness's brain model, and a
+            # typed turn is answered by that brain alone (brainturn.py)
+            if not h.brain_model and brain is None:
+                raise UhpError(422, "brain_model_required", f"{model} hands its reasoning to a brain model, and the "
+                               "harness names none (brain_model).", param="model")
+        handed = (({"harness"} if given is not None else set()) | ({"upstream"} if upstream is not None else set())
+                  | ({"brain"} if brain is not None else set()))
         return session, h, credentials, model, handed
 
     def _handed_harness(self, given) -> HarnessConfig:
@@ -447,6 +459,28 @@ class Server:
             return HarnessConfig.from_dict(given, env=False)
         except (ConfigError, TypeError, ValueError) as e:
             raise UhpError(400, "invalid_input", f"harness: {e}", param="harness") from None
+
+    def _handed_brain(self, given) -> Brain:
+        """The brain an operator hands one call or text turn: {base_url, api_key, model, api?, reasoning_effort?}. The
+        server that placed the call brokers the model, meters it and keeps its own keys; this one only gets a key good
+        for the call. Never logged."""
+        if not isinstance(given, dict):
+            raise UhpError(400, "invalid_input", "brain is an object: {base_url, api_key, model}.", param="brain")
+        base = str(given.get("base_url") or "").strip().rstrip("/")
+        u = urllib.parse.urlsplit(base)
+        key, model = str(given.get("api_key") or "").strip(), str(given.get("model") or "").strip()
+        api = str(given.get("api") or "").strip().lower()
+        effort = given.get("reasoning_effort")
+        effort = None if effort is None else str(effort).strip().lower()
+        why = ("base_url is an http(s) URL" if u.scheme not in ("http", "https") or not u.hostname
+               else "api_key is missing" if not key
+               else "model names one model" if not model or len(model) > 200
+               else f"api is one of {', '.join(BRAIN_APIS)}" if api and api not in BRAIN_APIS
+               else f"reasoning_effort is one of {', '.join(BRAIN_EFFORTS)}, or empty"
+               if effort and effort not in BRAIN_EFFORTS else "")
+        if why:
+            raise UhpError(400, "invalid_input", f"brain: {why}.", param="brain")
+        return Brain(base_url=base, api_key=key, model=model, headers={}, api=api, reasoning_effort=effort)
 
     def _handed_upstream(self, given) -> Credentials:
         if not isinstance(given, dict):
@@ -515,9 +549,20 @@ class Server:
         result = TurnResult(status="failed", error={"code": "harness_error", "message": "The turn did not run."})
         try:
             await executor.open()
-            conn = await credentials.connect(task.model)
-            turn = run_text_turn(conn, instructions=instructions, executor=executor, history=list(session.items) + earlier,
-                                 text=text, listener=StreamListener(task), cancelled=task.cancelled, max_step=max_step)
+            if live.is_live(task.model):
+                # a GPT-Live harness's typed turn: its brain answers, with the tools, and nothing is spoken
+                h = session.harness
+                b = credentials.brain(h.brain_model)
+                turn = run_brain_turn(b, api=b.api or h.brain_api,
+                                      effort=b.reasoning_effort if b.reasoning_effort is not None else h.brain_reasoning_effort,
+                                      instructions=instructions, executor=executor,
+                                      history=list(session.items) + earlier, text=text, listener=StreamListener(task),
+                                      cancelled=task.cancelled, max_step=max_step)
+            else:
+                conn = await credentials.connect(task.model)
+                turn = run_text_turn(conn, instructions=instructions, executor=executor,
+                                     history=list(session.items) + earlier, text=text, listener=StreamListener(task),
+                                     cancelled=task.cancelled, max_step=max_step)
             if timeout:
                 try:
                     async with asyncio.timeout(timeout):
