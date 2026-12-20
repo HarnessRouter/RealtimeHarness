@@ -142,24 +142,42 @@ def _tokens(piece: str) -> int:
     return 3 if piece[0] > "\uffff" else 1
 
 
+def _count(text: str) -> int:
+    return sum(_tokens(p.group()) for p in _PIECE.finditer(text))
+
+
+def _beginning(text: str, room: int) -> str:
+    """As much of the beginning of `text` as `room` tokens hold, never half a word, and then its last line where it has a
+    short one: what puts a text into a call may say there where it ends, and what follows must not read as more of it."""
+    last = "\n…\n" + text.rsplit("\n", 1)[1] if "\n" in text.strip() else ""
+    if _count(last) > room // 4:
+        last = ""
+    room, end = room - _count(last), 0
+    for piece in _PIECE.finditer(text):
+        room -= _tokens(piece.group())
+        if room < 0:
+            break
+        end = piece.end()
+    begins = text[:end]
+    if begins.strip():
+        at = begins.rsplit(None, 1)[0]              # the last space; a language written without any is cut where it falls
+        begins = at if len(begins) - len(at) <= 100 else begins
+    return begins + last if begins.strip() else ""
+
+
 def voice_start(messages: list[dict]) -> list[dict]:
     """What a voice starts with of `messages` (what each side said, oldest first): the latest that fit a session's start,
-    the oldest of those cut to its beginning when only that fits."""
+    each whole. One that no start could hold is cut to its beginning (_beginning)."""
     kept, room = [], START_TOKENS
     for m in reversed(messages[-START_MESSAGES:]):
-        text, room, end = m["content"], room - MESSAGE_TOKENS, 0
-        for piece in _PIECE.finditer(text):
-            room -= _tokens(piece.group())
-            if room < 0:
-                break
-            end = piece.end()
-        else:
-            kept.append(m)
-            continue
-        part = text[:end].rsplit(None, 1)[0] if end else ""      # never half a word
-        if part:
-            kept.append({**m, "content": part})
-        break
+        size = MESSAGE_TOKENS + _count(m["content"])
+        if size > room:
+            part = _beginning(m["content"], room - MESSAGE_TOKENS) if size > START_TOKENS else ""
+            if part:
+                kept.append({**m, "content": part})
+            break
+        kept.append(m)
+        room -= size
     return kept[::-1]
 
 
