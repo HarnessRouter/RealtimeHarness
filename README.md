@@ -523,7 +523,7 @@ server no longer holds. Neither has a limit of the harness's: a turn whose input
 
 | Endpoint | What it does |
 |---|---|
-| `POST /v1/realtime/sessions` | Makes a call. Body: `model`, `transport` (`websocket` or `webrtc`), `metadata.harness_id`, and `previous_response_id` to start from an earlier session. Returns the session and `connect: {transport, url, token, expires_at}`. The token connects once, within a minute. |
+| `POST /v1/realtime/sessions` | Makes a call. Body: `model`, `transport` (`websocket` or `webrtc`), `metadata.harness_id`, `previous_response_id` to start from an earlier session, and `input` for the conversation the call starts with: a string, or user and assistant messages, as in a text turn. The model has them before anything is said and answers none of them by itself. Long context belongs here, not in the instructions, which a provider takes only up to a length of its own. Returns the session and `connect: {transport, url, token, expires_at}`. The token connects once, within a minute. |
 | `WS /v1/realtime/connect?token=…` | A WebSocket call's device. Binary messages are PCM16 mono audio at 24 kHz, both ways. Text messages are JSON events; the first is `realtime.session.resume_token`. |
 | `POST /v1/realtime/connect?token=…` | A WebRTC call's device, the WHIP pattern: the SDP offer in (`application/sdp`), the answer out (`201`, with the device's resume token in `UHP-Resume-Token`). Audio is Opus; the device opens a data channel named `uhp`, which carries the same events both ways. The token may also come as `Authorization: Bearer`. |
 | `GET /v1/sessions/{id}/events` | The call's events (SSE), with one `sequence_number` from 0 across the whole call, ending with `realtime.session.ended`. |
