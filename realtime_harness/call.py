@@ -141,6 +141,7 @@ class CallRecord:
         # who cuts off every answer before its first word still had their speech transcribed and the model's
         # tokens spent, and a server that bills the call reads this total, not only the turns'
         self.call_usage: dict | None = None
+        self._usage_ahead: dict | None = None       # a brain's usage for the turn it is about to open (brain_usage)
         self.ignored_device_events = 0
         # the tasks' results the operator put into the call (tool_result): which tool, under which call_id, how long
         self.tool_results: list[dict] = []
@@ -164,8 +165,9 @@ class CallRecord:
     def open_turn(self) -> Turn:
         if self.current is None:
             prev = self.turns[-1].id if self.turns else None
-            t = Turn(id=_id("resp"), created_at=int(time.time()), previous_response_id=prev, input=self.pending_input)
-            self.pending_input = []
+            t = Turn(id=_id("resp"), created_at=int(time.time()), previous_response_id=prev, input=self.pending_input,
+                     usage=self._usage_ahead)
+            self.pending_input, self._usage_ahead = [], None
             self.turns.append(t)
             self.current = t
             self.event({"type": "response.created", "response": self.response_dict(t)})
@@ -308,6 +310,28 @@ class CallRecord:
         if t is None:
             return                  # counted on the call (call_usage), with no turn to show it on
         t.usage = self._add(t.usage, u)
+
+    def brain_usage(self, u, model: str) -> None:
+        """One response of a GPT-Live call's brain: its tokens, with `brain_model` naming whose they are (the voice counts
+        none). The brain works ahead of the voice, so tokens with no turn open are the next turn's."""
+        def add(total):
+            return {**self._add(total, u), "brain_model": model}
+        self.call_usage = add(self.call_usage)
+        if self.current is None:
+            self._usage_ahead = add(self._usage_ahead)
+        else:
+            self.current.usage = add(self.current.usage)
+
+    def voice_seconds(self, seconds: float) -> None:
+        """`seconds` more of a GPT-Live voice, which its provider counts in time: the whole session's, listening included.
+        On the call, and on the turn they were reported in."""
+        def add(total):
+            total = self._add(total, None)
+            return {**total, "voice_seconds": round(total.get("voice_seconds", 0) + seconds, 3)}
+        self.call_usage = add(self.call_usage)
+        t = self.current or (self.turns[-1] if self.turns else None)
+        if t is not None:
+            t.usage = add(t.usage)
 
     def speech_started(self) -> None:
         self.event({"type": "realtime.speech_started"})
@@ -919,6 +943,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                                               earlier=context_messages(history or []), greet=greet)
         llm._rth_on_greet = record.note_greeted
         record.held = getattr(llm, "rth_busy", None)
+        llm._rth_on_brain_usage, llm._rth_on_voice_seconds = record.brain_usage, record.voice_seconds     # GPT-Live's two
 
         async def run_tool(params) -> None:
             if questions is not None and params.function_name == ask.TOOL_NAME:

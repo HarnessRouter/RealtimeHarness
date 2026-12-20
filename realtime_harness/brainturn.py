@@ -44,11 +44,12 @@ def _history(items: list[dict]) -> list[dict]:
     return out
 
 
-def _usage(total: dict | None, u: dict | None) -> dict | None:
-    """The brain's usage, summed over the turn's requests, in UHP's names. None when it reported none."""
+def _usage(total: dict | None, u: dict | None, model: str) -> dict | None:
+    """The brain's usage, summed over the turn's requests, in UHP's names, with `brain_model` naming whose tokens they are, as
+    on a call (CallRecord.brain_usage). None when it reported none."""
     if not isinstance(u, dict):
         return total
-    total = dict(total or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0})
+    total = dict(total or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0, "brain_model": model})
     total["input_tokens"] += int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
     total["output_tokens"] += int(u.get("output_tokens") or u.get("completion_tokens") or 0)
     total["total_tokens"] += int(u.get("total_tokens") or 0)
@@ -185,13 +186,13 @@ async def _responses(client, brain: Brain, headers: dict, effort: str, instructi
                     await listener.item_done(item)
             elif t == "response.completed":
                 resp = ev.get("response") or {}
-                result.usage = _usage(result.usage, resp.get("usage"))
+                result.usage = _usage(result.usage, resp.get("usage"), brain.model)
                 result.model = str(resp.get("model") or result.model)
                 # what the brain said and called, its reasoning included, goes back in the next request
                 convo.extend(x for x in map(_as_input, resp.get("output") or []) if x)
             elif t in ("response.failed", "response.incomplete"):
                 resp = ev.get("response") or {}
-                result.usage = _usage(result.usage, resp.get("usage"))
+                result.usage = _usage(result.usage, resp.get("usage"), brain.model)
                 if t == "response.incomplete":
                     result.status = "incomplete"
                 else:
@@ -227,7 +228,7 @@ async def _chat(client, brain: Brain, headers: dict, instructions: str, executor
     if r.status_code != 200:
         raise await _refused(r)
     d = r.json()
-    result.usage = _usage(result.usage, d.get("usage"))
+    result.usage = _usage(result.usage, d.get("usage"), brain.model)
     msg = ((d.get("choices") or [{}])[0] or {}).get("message") or {}
     calls = []
     if msg.get("content"):

@@ -286,8 +286,13 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
     that one connection.
 - **Languages.** The GPT-Live session has no field for a language, so the harness's `languages` are told to the voice and to
   the brain, in one line of their instructions.
-- **Not yet:**
-  - The record has no usage for the voice, which the provider counts in seconds.
+- **Usage.** The provider counts the voice in seconds and the brain in tokens, so a GPT-Live call's `usage` has both, on each
+  turn and on the call (`GET /v1/sessions/{id}`). A server that charges for the call needs the two:
+  - `voice_seconds`: the whole session's time, listening included, as the provider reports it while the call runs and once more as
+    it ends. The time between two turns is on the turn before it; the call's `usage` has all of it. A connection that drops
+    reports no last count, so the seconds since its previous report are missing.
+  - `input_tokens`, `output_tokens`, `total_tokens` and `cache_read_tokens` (inside `input_tokens`): the brain's, and
+    `brain_model` names the brain. A text turn on the brain has the same fields and no `voice_seconds`.
 - **The deployment** of a GPT-Live model on Azure is named as the model (`gpt-live-1.2`). `RTH_AZURE_DEPLOYMENT`
   is the realtime model's.
 
@@ -309,7 +314,7 @@ and writes the report.
 | R-07 | A device event that tries to add a tool or change the instructions has no effect. |
 | R-08 | The backend's cancel ends the call with `realtime.session.ended`, and the record stays readable. |
 | R-09 | `sequence_number` is gapless from first event to last, and one terminal event ends the stream. |
-| R-10 | `usage` on each turn is the provider's numbers or `null`, never zero for a turn that produced audio. |
+| R-10 | `usage` on each turn is the provider's numbers or `null`, never zero for a turn that produced audio (GPT-Live's voice counts seconds, not tokens). |
 | R-11 | A device that drops and comes back within the grace continues the same conversation. |
 
 | Run | Harness | Date | Result |

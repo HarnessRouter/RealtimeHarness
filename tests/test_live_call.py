@@ -262,6 +262,7 @@ def test_a_brain_on_chat_completions_still_runs_the_tool_with_no_reasoning_effor
     rec, brain = asyncio.run(go())
     first = brain.requests[0]
     assert "messages" in first and "input" not in first and "reasoning_effort" not in first
+    assert rec["usage"]["input_tokens"] == 80 and rec["usage"]["brain_model"] == "gpt-5.5"     # its tokens count there too
     assert {t["function"]["name"] for t in first["tools"]} >= {"weather"}
 
 
@@ -353,7 +354,8 @@ def test_a_typed_turn_on_a_gpt_live_harness_runs_on_its_brain_with_the_tools_and
     assert first["status"] == "completed", first
     assert [i["type"] for i in first["output"]] == ["function_call", "function_call_output", "message"]
     assert first["output"][0]["name"] == "weather" and "Tokyo" in first["output"][2]["content"][0]["text"]
-    assert first["usage"]["input_tokens"] == 80 and first["usage"]["output_tokens"] == 20      # two brain requests
+    assert first["usage"] == {"input_tokens": 80, "output_tokens": 20, "total_tokens": 100, "cache_read_tokens": 0,
+                              "brain_model": "gpt-5.5"}                                          # two brain requests
     assert creds.minted == 0 and fake.sessions == []                  # no voice
     req = brain.requests[0]
     assert req["model"] == "gpt-5.5" and req["reasoning"] == {"effort": "low"} and req["store"] is False
@@ -437,3 +439,42 @@ def test_the_languages_callers_speak_are_told_to_the_voice_and_the_brain(mcp_url
         assert heard.startswith(f"Answer in English.\n\n{line}\n\n") and f"Answer in English.\n\n{line}" in thought
     else:
         assert "The caller speaks" not in heard + thought
+
+
+def test_a_calls_usage_is_the_voices_seconds_and_the_brains_tokens(mcp_url):
+    """A server charges both against one limit: the seconds the voice's provider counts, up to the one it gives as the session
+    closes, and every token of the brain, under the brain model's name. On the turn that took them, and on the call."""
+    fake, brain = FakeLive(["What is the weather in Paris?"], seconds=[2.25]), FakeBrain()     # closes at 3 seconds
+    brain.cached = 32
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.say()
+            await p.answers(1)
+            return await p.hang_up(), p.events
+    rec, events = asyncio.run(go())
+    tokens = {"input_tokens": 80, "output_tokens": 20, "total_tokens": 100, "cache_read_tokens": 64, "brain_model": "gpt-5.5"}
+    done = next(e for e in events if e["type"] == "response.completed")["response"]
+    assert done["usage"] == {**tokens, "voice_seconds": 2.25} and done["model"] == MODEL      # as the turn ended
+    assert rec["usage"] == {**tokens, "voice_seconds": 3.0}                                   # with the last count
+
+
+def test_the_brains_tokens_for_typed_words_are_the_next_turns_and_a_new_connections_seconds_add_up(mcp_url):
+    fake = FakeLive(["What is the weather in Paris?", "What is the weather in Lisbon?"], drop_after=1, seconds=[4.5])
+    brain = FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.say()
+            await p.answers(1)
+            await p.say()                                             # heard, then the connection goes
+            await p.until("realtime.session.provider_reconnected")
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Tokyo?"}))
+            await p.answers(2)
+            return await p.hang_up()
+    rec = asyncio.run(go())
+    answered = [t for t in rec["responses"] if t["status"] == "completed"]
+    assert [t["usage"]["input_tokens"] for t in answered] == [80, 80]          # two requests each: none on the turn before
+    assert rec["usage"]["input_tokens"] == 160 and rec["usage"]["voice_seconds"] == 7.5        # 4.5, then 3 on the new one

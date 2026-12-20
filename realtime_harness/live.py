@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import secrets
 from typing import TYPE_CHECKING, Awaitable, Callable
@@ -50,6 +51,7 @@ BRAIN_PAIRING = ("You are the backend of a voice assistant on a call. The assist
 # gpt-live-1.1 and not by gpt-live-1.2, which keeps it as context; an instruction to say it is spoken by both at once,
 # and starts no hand-over. A greeting as commentary is spoken by both, so the greeting stays commentary.
 SAY_NOW = "Tell the caller now, in your own words: "
+USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voice's last count of its seconds
 RESULT_READY_WAIT_S = 5.0          # how long a task's result waits for a session that is being set up
 APPEND_MAX = 1800                  # the most of one typed message or result handed on (a few hundred tokens)
 CHUNK_CHARS = 1400                 # one append's text, with room for SAY_NOW, under the wire's 500 tokens
@@ -141,6 +143,9 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         _rth_dropped = None
         _rth_on_greet = None
         _rth_greet = greet
+        _rth_on_brain_usage = None                 # (tokens, model): one response of the brain (CallRecord.brain_usage)
+        _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
+        _rth_seconds = 0.0                         # what this connection's session has reported so far
 
         def register_function(self, function_name, handler, *args, **kwargs):
             # the voice has no tools: the brain runs them (client delegation)
@@ -223,6 +228,19 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             for chunk in chunks(text):
                 await self.send_client_event(ev.SessionInstructionsAppendEvent(delegation_id=None, content=SAY_NOW + chunk))
 
+        async def _report_usage(self, usage):
+            """The voice's seconds, as the wire counts them: each report is the session's total so far."""
+            more, self._rth_seconds = (usage.seconds or 0.0) - self._rth_seconds, max(usage.seconds or 0.0, self._rth_seconds)
+            if more > 0 and self._rth_on_voice_seconds is not None:
+                self._rth_on_voice_seconds(more)
+
+        async def cancel(self, frame):
+            """The call is over. The session is closed in the wire's own way first, because its answer is the voice's
+            last count; Pipecat only drops the connection here, and the seconds since the last report were lost."""
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._close_session(), USAGE_WAIT_S)
+            await super().cancel(frame)
+
         def rth_busy(self) -> bool:
             """Still on the turn: a hand-over the brain has not finished, the brain at work on typed words, or the
             voice mid-sentence. The voice says its short line and goes quiet while the brain works, and the record
@@ -241,7 +259,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """A new session, on a fresh credential, started from `messages` (what each side said)."""
             await self._close_open_turns()
             await self._disconnect()
-            self._rth_seed = list(messages)
+            self._rth_seed, self._rth_seconds = list(messages), 0.0
             await self._connect()
             return self._websocket is not None
 
@@ -321,4 +339,13 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                delegation=ClientDelegation(backend=worker))
     context = LLMContext([])                    # the voice's side: what the aggregators record; no tools
     llm._rth_context = context
+
+    # the brain runs in a pipeline of its own, which the call's recorder does not see: its count is taken at the source
+    report = brain_llm.start_llm_usage_metrics
+
+    async def metered(tokens):
+        if llm._rth_on_brain_usage is not None:
+            llm._rth_on_brain_usage(tokens, brain.model)
+        await report(tokens)
+    brain_llm.start_llm_usage_metrics = metered
     return llm, context

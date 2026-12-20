@@ -38,10 +38,12 @@ def _id(prefix: str) -> str:
 
 
 class FakeLive:
-    def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0):
+    def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
+                 seconds: list[float] | None = None):
         self.utterances = list(utterances)
         self.word_s = word_s                 # seconds between the words it says: a voice slow enough to be stopped
         self.drop_after = drop_after
+        self.seconds = list(seconds or [])   # the session's total so far, reported at each hand-over (session.usage.updated)
         self.sessions: list[dict] = []
         self.dropped = False
         self._server = None
@@ -116,6 +118,8 @@ class FakeLive:
             ws.transport.abort()
             return True
         s["handovers"] += 1
+        if self.seconds:
+            await send({"type": "session.usage.updated", "usage": {"seconds": self.seconds.pop(0)}})
         await send({"type": "session.delegation.created", "offset_ms": 0,
                     "delegation": {"id": _id("item"), "type": "delegation", "target": "client"}})
         return False
@@ -133,6 +137,7 @@ class FakeBrain:
         self.think_s = think_s               # seconds before each answer: a brain slower than the voice's sentence
         self.requests: list[dict] = []
         self.auth: list[str | None] = []
+        self.cached = 0                      # of each request's 40 input tokens
         self._task = self._uv = None
 
     def _answer(self, body: dict) -> dict:
@@ -195,7 +200,7 @@ class FakeBrain:
                 return {"id": rid, "object": "response", "created_at": 0, "model": model, "status": status,
                         "output": output, "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
                         "usage": {"input_tokens": 40, "output_tokens": 10, "total_tokens": 50,
-                                  "input_tokens_details": {"cached_tokens": 0},
+                                  "input_tokens_details": {"cached_tokens": self.cached},
                                   "output_tokens_details": {"reasoning_tokens": 0}}}
 
             async def stream():
