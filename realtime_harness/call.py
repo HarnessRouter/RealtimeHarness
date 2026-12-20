@@ -45,7 +45,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-from . import live
+from . import live, logs
 from .config import transcription_language
 from .credentials import Connection, CredentialError, Credentials
 from .device import SAMPLE_RATE
@@ -565,10 +565,16 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_refused = None         # told (the provider's message, its param) when it refuses the session's own set-up
         # the event ids of the session updates sent on this connection, and of the messages the call starts with
         _rth_setups: frozenset = frozenset()
+        _rth_sid = "-"              # the call's session id, for the log (logs.py: sizes and codes only)
 
         async def send_client_event(self, event):
             if isinstance(event, ev.SessionUpdateEvent):
                 self._rth_setups = self._rth_setups | {event.event_id}
+                s = event.session
+                said = getattr(s, "instructions", None)
+                logs.line("INFO", f"call.sent sid={self._rth_sid} event=session.update "
+                                  + (f"{logs.size(said, 'instructions')}" if said is not None else "instructions=unchanged")
+                                  + f" tools={len(getattr(s, 'tools', None) or [])}")
             await super().send_client_event(event)
 
         async def _auth_headers(self) -> dict[str, str]:
@@ -576,6 +582,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
 
         async def _handle_evt_session_updated(self, evt):
             seed, self._rth_seed = self._rth_seed, []
+            logs.line("INFO", f"call.accepted sid={self._rth_sid} event=session.updated earlier_messages={len(seed or [])}")
             for m in seed:
                 kind = "output_text" if m["role"] == "assistant" else "input_text"
                 for part in seed_parts(m["content"]):         # a long message as consecutive items, in order
@@ -613,6 +620,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             # ends it, and that is handled as a drop. Report it, and keep reading.
             err = getattr(evt, "error", None)
             if answered(getattr(err, "event_id", None), getattr(err, "message", None) or getattr(err, "code", None) or "refused"):
+                logs.line("WARNING", f"call.item_refused sid={self._rth_sid} code={logs.code(getattr(err, 'code', None))} "
+                                     f"param={logs.code(getattr(err, 'param', None))}")
                 return True                   # an item of the harness's: whoever put it in is told (_rth_put)
             if getattr(err, "code", None) == "response_cancel_not_active":
                 return True                   # the response ended as it was cancelled (rth_cancel_response)
@@ -621,9 +630,11 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             if getattr(err, "event_id", None) in self._rth_setups or str(param or "").startswith("session."):
                 # the session's own set-up was refused: going on would leave the caller with a model that has none of
                 # the harness's instructions or tools, so the call ends and says why
+                logs.line("WARNING", f"call.refused sid={self._rth_sid} code={logs.code(code)} param={logs.code(param)}")
                 if self._rth_refused is not None:
                     self._rth_refused(message or str(code), param)
                 return True
+            logs.line("WARNING", f"call.provider_error sid={self._rth_sid} code={logs.code(code)} param={logs.code(param)}")
             await self.push_error(error_msg=f"The provider refused a request ({code}): {message}"
                                             + (f" [{param}]" if param else ""))
             return True
@@ -1186,6 +1197,10 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         instructions = call_instructions(harness.instructions, bool(functions), questions is not None)
         llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
                                               earlier=context_messages(history or []), greet=greet)
+        llm._rth_sid = record.session_id
+        logs.line("INFO", f"call.setup sid={record.session_id} harness={logs.code(record.harness_id)} model={logs.code(model)} "
+                          f"{logs.size(instructions, 'instructions')} tools={len(functions)} earlier_messages={len(history or [])} "
+                          f"greet={str(bool(greet)).lower()} max_minutes={harness.max_call_minutes}")
         llm._rth_on_greet, llm._rth_on_refused = record.note_greeted, record.refused
         record.held = getattr(llm, "rth_busy", None)
         llm._rth_on_failed = record.answer_failed
