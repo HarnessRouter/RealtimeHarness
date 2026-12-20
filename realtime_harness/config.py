@@ -10,6 +10,7 @@ A harness file (YAML) holds one harness or a list of them:
     tool_timeout_seconds: 10
     max_call_minutes: 20
     when_context_is_full: end_call # or drop_oldest: what happens when the model's context fills
+    context_window_tokens: 32000   # the model's context window, as you state it (drop_oldest uses it)
     mcp_servers:
       - name: orders
         url: https://orders.example/mcp
@@ -38,9 +39,19 @@ DEFAULT_TOOL_TIMEOUT_S = 10            # design §13 decision 7, from the Azure 
 DEFAULT_MAX_CALL_MINUTES = 30
 DEFAULT_VOICE = "marin"
 # What a call does when the model's context fills (HarnessConfig.when_context_is_full): `end_call` (the default) asks the
-# provider to drop nothing, so a call whose context is full ends, with reason `context_full`; `drop_oldest` lets the
-# provider drop the oldest of the conversation to go on, and the record says dropping was allowed.
+# provider to drop nothing, so a call whose context is full ends, with reason `context_full`; `drop_oldest` has the harness
+# drop the oldest of the conversation to go on (window.py), never what the call was placed with, and the record says so.
 CONTEXT_FULL = ("end_call", "drop_oldest")
+# Under drop_oldest, with the model's window given (context_window_tokens): the harness starts dropping once the model has
+# read more than the window less a reserve of this share of it, and drops until its estimate is at most the target share.
+# The reserve is room for what the next response reads and writes: the caller's next words, a tool's result, the model's
+# own answer (a realtime model's spoken answer is hundreds to a few thousand tokens). The target is well below the point
+# where dropping starts, so a drop happens once in a while and frees a good part of the window, not a few items before
+# every answer: each drop changes the conversation the provider has cached from the dropped item on, so the next answer
+# reads all after it again uncached, and dropping in large steps keeps that rare. Percentages of the window, so one
+# setting holds for a model with a small window and one with a large one.
+DEFAULT_RESERVE_PERCENT = 20
+DEFAULT_TARGET_PERCENT = 60
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -97,11 +108,21 @@ class HarnessConfig:
     disabled_tools: list[str] = field(default_factory=list)
     tool_timeout_seconds: float = DEFAULT_TOOL_TIMEOUT_S
     max_call_minutes: float = DEFAULT_MAX_CALL_MINUTES
-    # what a call does when the model's context fills: one of CONTEXT_FULL. `end_call` never lets the provider drop part
-    # of the conversation: OpenAI's truncation is "disabled" and Gemini's context window compression is off, and the
-    # call ends with reason `context_full` when the provider says the context is full. `drop_oldest` lets it: OpenAI
-    # truncates the oldest turns ("auto") and Gemini compresses with a sliding window
+    # what a call does when the model's context fills: one of CONTEXT_FULL. `end_call` never drops any of the conversation:
+    # OpenAI's truncation is "disabled" and Gemini's context window compression is off, and the call ends with reason
+    # `context_full` when the provider says the context is full. `drop_oldest` goes on: on the OpenAI realtime wire the
+    # harness deletes the oldest conversation items itself, never the ones the call was placed with (window.py; the
+    # provider's truncation stays "disabled"); on GPT-Live the same for the brain's input; Gemini compresses with a sliding
+    # window, as before
     when_context_is_full: str = "end_call"
+    # the model's context window in tokens, as the operator states it (on GPT-Live, the brain model's): the harness has no
+    # number of its own for any model. 0, not given: under drop_oldest the harness then drops only when the provider
+    # refuses an answer for a full context, and learns the window from the provider's words when they name it
+    context_window_tokens: int = 0
+    # under drop_oldest with a window: dropping starts once the model read more than (100 - reserve)% of the window, and
+    # goes on until the harness's estimate is at most target% of it (DEFAULT_RESERVE_PERCENT, DEFAULT_TARGET_PERCENT)
+    context_reserve_percent: int = DEFAULT_RESERVE_PERCENT
+    context_target_percent: int = DEFAULT_TARGET_PERCENT
     default_model: str = ""
     # the provider's model (on Azure, the deployment) that transcribes the caller's speech for the record;
     # empty leaves the provider session's own setting
@@ -151,16 +172,38 @@ class HarnessConfig:
         if full not in CONTEXT_FULL:
             raise ConfigError(f"harness {hid!r}: when_context_is_full is {CONTEXT_FULL[0]!r} or {CONTEXT_FULL[1]!r}, "
                               f"not {full!r}")
+        window = _count_of(d, "context_window_tokens", 0, hid)
+        reserve = _count_of(d, "context_reserve_percent", DEFAULT_RESERVE_PERCENT, hid, most=99)
+        target = _count_of(d, "context_target_percent", DEFAULT_TARGET_PERCENT, hid, most=99)
+        if target > 100 - reserve:
+            raise ConfigError(f"harness {hid!r}: context_target_percent ({target}) is at most 100 less "
+                              f"context_reserve_percent ({reserve}): dropping goes on until the conversation is below "
+                              "the point where it starts")
         return cls(id=hid, name=str(d.get("name") or hid), instructions=str(d.get("instructions") or ""),
                    voice=str(d.get("voice") or DEFAULT_VOICE),
                    mcp_servers=[McpServer.from_dict(s, env) for s in d.get("mcp_servers") or []],
                    disabled_tools=[str(t) for t in d.get("disabled_tools") or []],
                    tool_timeout_seconds=timeout, max_call_minutes=minutes, when_context_is_full=full,
+                   context_window_tokens=window, context_reserve_percent=reserve, context_target_percent=target,
                    default_model=str(d.get("default_model") or ""),
                    transcription_model=str(d.get("transcription_model") or ""),
                    languages=languages_of(d.get("languages"), hid), brain_model=brain, brain_api=api,
                    brain_reasoning_effort=effort,
                    ask_user=str(d.get("ask_user", False)).strip().lower() in ("true", "1", "yes", "on"))
+
+
+def _count_of(d: dict, name: str, default: int, hid: str, most: int | None = None) -> int:
+    """A harness's whole-number field: an integer, 0 or left out meaning `default`. Anything else (a negative number, a
+    fraction, a string, true or false) is refused naming the field, never read as something near it."""
+    value = d.get(name)
+    if value is None:
+        return default
+    what = f"a whole number from 1 to {most}, or 0 for the default" if most else "a whole number of tokens, or 0 for none"
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"harness {hid!r}: {name} is {what}, not a {type(value).__name__}")
+    if value < 0 or (most is not None and value > most):
+        raise ConfigError(f"harness {hid!r}: {name} is {what}, not {value}")
+    return value or default
 
 
 BRAIN_APIS = ("responses", "chat")
