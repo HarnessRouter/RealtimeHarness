@@ -158,15 +158,16 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             except Exception as e:  # noqa: BLE001  # the connection could not be opened, or failed outside the loop
                 # the provider's own words (its close code and reason); the credential is in a header, never in
                 # the address or the message
-                logger.warning(f"{self}: the Gemini Live connection could not be opened ({type(e).__name__}: {str(e)[:300]})")
+                logger.warning(f"{self}: the Gemini Live connection could not be opened ({type(e).__name__}, "
+                               f"{len(str(e))} chars)")
                 self._rth_lost()
 
         async def _handle_connection_error(self, error: Exception) -> bool:
-            logger.warning(f"{self}: the Gemini Live connection ended ({type(error).__name__}: {str(error)[:300]})")
+            logger.warning(f"{self}: the Gemini Live connection ended ({type(error).__name__}, {len(str(error))} chars)")
             # this wire has no word for a refused text: it closes the connection, and says why as it does
             text, self._rth_text = self._rth_text, None
             if text is not None and getattr(error, "code", None) in REFUSED and self._rth_on_refused is not None:
-                self._rth_on_refused(str(getattr(error, "details", None) or error)[:300], *text)
+                self._rth_on_refused(str(getattr(error, "details", None) or error), *text)
             self._rth_lost()
             return False                             # the call decides: resume, replace, or end
 

@@ -921,7 +921,7 @@ class Server:
                 raise UhpError(422, "invalid_input", "This call's model answers whatever it is given: respond cannot be false.",
                                param="respond") from None
             except TextRefused as r:
-                raise UhpError(422, "invalid_input", f"The model's provider did not take this text: {str(r)[:300]}",
+                raise UhpError(422, "invalid_input", f"The model's provider did not take this text: {r}",
                                param="text") from None
             call.went_in[respond] = self.clock()
         return {"delivered": True, "call_id": call_id, "truncated": False}

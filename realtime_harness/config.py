@@ -184,7 +184,7 @@ def languages_of(value, hid: str = "") -> list[str]:
         if not code:
             continue
         if len(code) > MAX_LANGUAGE_CODE or not _LANGUAGE.fullmatch(code):
-            raise ConfigError(f"harness {hid!r}: {code[:40]!r} is not a language code such as en-US or es")
+            raise ConfigError(f"harness {hid!r}: {code!r} is not a language code such as en-US or es")
         if code not in seen:
             seen.add(code)
             out.append(code)

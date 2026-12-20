@@ -48,6 +48,7 @@ def _id(prefix: str) -> str:
 
 TOO_LONG = "Your input exceeds the context window of this model. Please adjust your input and try again."
 PIECE_TOO_LONG = "Content is over the limit of 500 tokens."
+SETUP_TOO_LONG = "Invalid 'session.instructions': string too long."
 
 
 class FakeLive:
@@ -90,7 +91,7 @@ class FakeLive:
         if self.refuse_setup or len(s["start"].get("input") or []) > 128 or sum(map(len, words)) / 4 > 8192:
             await ws.send(json.dumps({"event_id": _id("event"), "type": "error", "error": {
                 "type": "invalid_request_error", "code": "invalid_value", "param": "session.instructions",
-                "message": "Invalid 'session.instructions': string too long.", "client_event_id": first.get("event_id")}}))
+                "message": SETUP_TOO_LONG, "client_event_id": first.get("event_id")}}))
             await ws.wait_closed()
             return
 

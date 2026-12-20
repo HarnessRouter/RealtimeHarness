@@ -249,7 +249,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         (CallRecord.refused). After any other failure they stay."""
         status = extract_http_status_code(error.exception) if error.exception is not None else None
         body = getattr(error.exception, "body", None)
-        why = str((body.get("message") if isinstance(body, dict) else None) or error.error)[:300]
+        why = str((body.get("message") if isinstance(body, dict) else None) or error.error)
         new = [k for k in held if k in given]
         if new and (status in REFUSED_STATUS or (error.exception is None and TOO_LONG.search(error.error))):
             for key in new:
@@ -425,7 +425,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                     self._rth_again = [*self._rth_again, (result, data)]
                 return
             if result is not None and self._rth_on_refused is not None:      # the voice does not have this piece of it
-                self._rth_on_refused(str(evt.error.message or evt.error.code)[:300], *result)
+                self._rth_on_refused(str(evt.error.message or evt.error.code), *result)
             setup = not self._session_started_on_connection and evt.error.type == "invalid_request_error"
             what = ("call.refused" if setup or str(evt.error.param or "").startswith("session.")
                     else "call.item_refused" if result is not None else "call.provider_error")
@@ -433,7 +433,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             if (setup or str(evt.error.param or "").startswith("session.")) and self._rth_refused is not None:
                 # session.start refused: its instructions or settings, which a new connection would only have refused
                 # again. The call ends and says why, as on the OpenAI wire.
-                self._rth_refused(str(evt.error.message or evt.error.code or "")[:300], evt.error.param)
+                self._rth_refused(str(evt.error.message or evt.error.code or ""), evt.error.param)
                 return
             await super()._handle_evt_error(evt)
 

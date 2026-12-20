@@ -125,7 +125,7 @@ async def _refused(r: httpx.Response) -> _BrainError:
     await r.aread()
     try:
         err = (r.json() or {}).get("error") or {}
-        why = str(err.get("message") or err.get("code") or "")[:300] if isinstance(err, dict) else ""
+        why = str(err.get("message") or err.get("code") or "") if isinstance(err, dict) else ""
     except ValueError:
         why = ""
     return _BrainError(f"The brain model refused the request (HTTP {r.status_code}){': ' + why if why else ''}.")
@@ -197,9 +197,9 @@ async def _responses(client, brain: Brain, headers: dict, effort: str, instructi
                     result.status = "incomplete"
                 else:
                     err = resp.get("error") or {}
-                    raise _BrainError(str(err.get("message") or "The brain model's response failed.")[:300])
+                    raise _BrainError(str(err.get("message") or "The brain model's response failed."))
             elif t == "error":
-                raise _BrainError(str(ev.get("message") or "The brain model reported an error.")[:300])
+                raise _BrainError(str(ev.get("message") or "The brain model reported an error."))
     for item in ours.values():
         if item["status"] == "in_progress":
             item["status"] = "incomplete"

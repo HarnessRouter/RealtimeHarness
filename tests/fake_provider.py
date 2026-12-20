@@ -55,6 +55,7 @@ TOO_LONG = "Invalid 'item': string too long. Expected a string with maximum leng
 NO_ROOM = "Rate limit reached for this deployment. Try again in a moment."
 TOO_LARGE = "Request too large for throttling key. Capacity limit: 150000."
 OVER_WINDOW = "The conversation is longer than the model can read."
+SETUP_TOO_LONG = "Invalid 'session.instructions': string too long."
 
 
 class FakeRealtime:
@@ -118,7 +119,7 @@ class FakeRealtime:
                 if t == "session.update" and self.refuse_setup:
                     await send({"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value",
                                                            "param": "session.instructions", "event_id": m.get("event_id"),
-                                                           "message": "Invalid 'session.instructions': string too long."}})
+                                                           "message": SETUP_TOO_LONG}})
                 elif t == "session.update":
                     sess = m.get("session") or {}
                     s["instructions"] = sess.get("instructions") or s["instructions"]

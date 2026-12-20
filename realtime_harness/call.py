@@ -406,7 +406,7 @@ class CallRecord:
             self.end_turn("completed")              # it had its answer: this one was to what came after
         t = self.open_turn()
         t.error = {"code": str(error.get("code") or error.get("type") or "provider_error"),
-                   "message": str(error.get("message") or "The model gave no answer.")[:300]}
+                   "message": str(error.get("message") or "The model gave no answer.")}
         self.end_turn("failed")
 
     def end_turn(self, status: str = "completed") -> None:
@@ -626,7 +626,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             if getattr(err, "code", None) == "response_cancel_not_active":
                 return True                   # the response ended as it was cancelled (rth_cancel_response)
             code = getattr(err, "code", None) or getattr(err, "type", None)
-            message, param = str(getattr(err, "message", None) or "")[:300], getattr(err, "param", None)
+            message, param = str(getattr(err, "message", None) or ""), getattr(err, "param", None)
             if getattr(err, "event_id", None) in self._rth_setups or str(param or "").startswith("session."):
                 # the session's own set-up was refused: going on would leave the caller with a model that has none of
                 # the harness's instructions or tools, so the call ends and says why
@@ -1180,7 +1180,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                 item, told = questions.answer(e)
             except ask.Refused as r:
                 record.event({"type": "realtime.input_response.refused",
-                              "input_request_id": str(e.get("input_request_id") or "")[:64],
+                              "input_request_id": str(e.get("input_request_id") or ""),
                               "code": "input_response_invalid", "param": r.param, "message": r.detail})
                 return
             record.event(ask.done_event(item, told))
