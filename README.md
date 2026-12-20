@@ -296,7 +296,8 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
     call or text turn, is never logged, and is forgotten when the call ends.
   - **The voice connection**: the upstream's mint answers
     `{"provider": "openai-live", "url": "wss://…/live/sessions", "token": "…", "deployment": "…"}`. The token opens
-    that one connection.
+    that one connection. The url is `wss://`, or `ws://` only on a loopback address (`127.0.0.1`, `::1`, `localhost`),
+    for a server on the same machine as the harness.
 - **Languages.** The GPT-Live session has no field for a language, so the harness's `languages` are told to the voice and to
   the brain, in one line of their instructions.
 - **Usage.** The provider counts the voice in seconds and the brain in tokens, so a GPT-Live call's `usage` has both, on each

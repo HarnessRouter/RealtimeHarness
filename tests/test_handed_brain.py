@@ -51,12 +51,22 @@ def test_a_server_hands_a_gpt_live_connection_to_its_live_endpoint(monkeypatch):
     assert conn.headers == {"Authorization": "Bearer live-once"} and "live-once" not in json.dumps(conn.ref)
 
 
+@pytest.mark.parametrize("url", ["ws://127.0.0.1:8080/v1/realtime/live", "ws://localhost:8080/v1/realtime/live",
+                                 "ws://[::1]:8080/v1/realtime/live"], ids=["ipv4", "localhost", "ipv6"])
+def test_a_server_beside_the_harness_may_relay_gpt_live_over_plain_ws_on_a_loopback_address(monkeypatch, url):
+    _upstream(monkeypatch, {"provider": "openai-live", "url": url, "token": "live-once", "deployment": "gpt-live-1.2-us"})
+    conn = asyncio.run(ServerCall(UPSTREAM["url"], "call-token").connect(MODEL))
+    assert conn.url == url and conn.headers == {"Authorization": "Bearer live-once"}
+
+
 @pytest.mark.parametrize("answer", [
     {"provider": "openai-live", "url": "ws://res.example/live", "token": "t", "deployment": "d"},
+    {"provider": "openai-live", "url": "ws://10.0.0.5:8080/live", "token": "t", "deployment": "d"},
+    {"provider": "openai-live", "url": "ws://127.0.0.1.example/live", "token": "t", "deployment": "d"},
     {"provider": "openai-live", "url": "https://res.example/live", "token": "t", "deployment": "d"},
     {"provider": "openai-live", "url": "wss://res.example/live", "deployment": "d"},
     {"provider": "openai-live", "url": "wss://res.example/live", "token": "t"},
-], ids=["ws", "https", "no-token", "no-deployment"])
+], ids=["ws", "ws-private-address", "ws-lookalike-name", "https", "no-token", "no-deployment"])
 def test_a_gpt_live_mint_answer_that_cannot_be_used_is_refused_without_its_token(monkeypatch, answer):
     _upstream(monkeypatch, answer)
     with pytest.raises(CredentialError) as e:

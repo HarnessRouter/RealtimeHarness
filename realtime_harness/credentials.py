@@ -21,6 +21,7 @@ account by default, or RTH_BRAIN_BASE_URL with RTH_BRAIN_API_KEY.
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 
 import os
 import urllib.parse
@@ -242,6 +243,19 @@ class HarnessRouterMint(Credentials):
             pass        # the server's sweep meters a call nobody ended to its max_minutes
 
 
+def _loopback(host: str | None) -> bool:
+    """A host on this machine: a server beside the harness may relay GPT-Live over plain ws:// to a loopback address,
+    where the bearer never crosses a network. Any other host takes wss:// only."""
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _minted(d, ref: dict) -> Connection:
     """A server's mint answer as a connection: the provider's host, the deployment, and the client secret as
     the bearer that opens the socket. An answer with `provider: "gemini"` is a Gemini Live ephemeral token
@@ -254,7 +268,8 @@ def _minted(d, ref: dict) -> Connection:
         # connection; the session names the voice deployment in session.start (live.py), not in the URL
         u = urllib.parse.urlsplit(str(d.get("url") or ""))
         token, deployment = str(d.get("token") or ""), str(d.get("deployment") or "")
-        if u.scheme != "wss" or not u.hostname or not token or not deployment or len(deployment) > 200:
+        if not (u.scheme == "wss" or (u.scheme == "ws" and _loopback(u.hostname))) or not u.hostname \
+                or not token or not deployment or len(deployment) > 200:
             raise CredentialError("the server's mint answered without a usable GPT-Live credential")
         return Connection(url=u.geturl(), headers={"Authorization": f"Bearer {token}"}, model=deployment, ref=ref,
                           provider="openai-live")
