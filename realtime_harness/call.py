@@ -513,7 +513,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_greet = greet          # the model speaks first on this call, once (cleared when it is asked to)
         _rth_on_greet = None        # told when the greeting is asked for (the record's `greeted`)
         _rth_refused = None         # told (the provider's message, its param) when it refuses the session's own set-up
-        _rth_setups: frozenset = frozenset()     # the event ids of the session updates sent on this connection
+        # the event ids of the session updates sent on this connection, and of the messages the call starts with
+        _rth_setups: frozenset = frozenset()
 
         async def send_client_event(self, event):
             if isinstance(event, ev.SessionUpdateEvent):
@@ -529,7 +530,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 kind = "output_text" if m["role"] == "assistant" else "input_text"
                 item = ev.ConversationItem(type="message", role=m["role"], content=[ev.ItemContent(type=kind, text=m["content"])])
                 self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
-                await self.send_client_event(ev.ConversationItemCreateEvent(item=item))
+                create = ev.ConversationItemCreateEvent(item=item)
+                self._rth_setups = self._rth_setups | {create.event_id}      # refused, the model would not know what came before
+                await self.send_client_event(create)
             await super()._handle_evt_session_updated(evt)
             if self._rth_greet:
                 # configured and seeded: the model speaks first, from its instructions and the earlier messages, with

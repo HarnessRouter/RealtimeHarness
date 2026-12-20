@@ -54,6 +54,21 @@ def test_a_replaced_provider_connection_starts_with_it_again(mcp_url):
     assert _items(fake.sessions[1])[:2] == [("user", LONG.strip()), ("assistant", "I have read it.")]
 
 
+def test_a_message_the_provider_refuses_ends_the_call_with_its_reason(mcp_url):
+    """The model would go on without what the call was started with, and nobody would hear so."""
+    async def go():
+        fake = FakeRealtime(["What is the weather in Paris?"], refuse_over=50_000)
+        async with serving(mcp_url, fake) as (base, _server, _):
+            p = await _greeting_call_with_input(base, TALK)
+            await p.until("realtime.session.ended")
+            await p.hang_up()
+        return p
+    p = asyncio.run(go())
+    assert p.events[-1]["reason"] == "session_refused"
+    err = next(e["error"] for e in p.events if e["type"] == "error")
+    assert err["code"] == "session_refused" and "account says" not in json.dumps(err)
+
+
 async def _greeting_call_with_input(base: str, talk):
     """A greeting call that brings its own input: the session's items are what the request said, nothing set by hand."""
     import httpx
