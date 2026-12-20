@@ -44,9 +44,11 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
+from . import live
 from .config import transcription_language
-from .credentials import Connection, Credentials
+from .credentials import Connection, CredentialError, Credentials
 from .device import SAMPLE_RATE
+from . import ask
 from .tools import ToolExecutor
 
 # The provider says a response is done before Pipecat has started the tool calls it made, so the end of a
@@ -66,7 +68,7 @@ MAX_PROVIDER_RESUMES = 8
 # Design §5.2: the provider waits on a tool in silence, so the caller hears why before the wait starts.
 SAY_BEFORE_A_TOOL = "Before you use a tool, tell the caller in a few words what you are about to check."
 DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end",
-                 "realtime.input.text"}
+                 "realtime.input.text", "realtime.input_response"}
 TYPED_MAX = 4000                  # the most of one typed message the model is given; the rest is not sent
 TOOL_RESULT_MAX = 4000            # the most of one task's result the model is given (POST /v1/sessions/{id}/items)
 # A task's result that comes while the provider's connection is not ready (it is being replaced) waits this long for it,
@@ -139,6 +141,9 @@ class CallRecord:
         self.tool_results: list[dict] = []
         self.tasks: list[str] = []  # the tasks this call's tools started (task_started), by id
         self.greeted = False        # the model was asked to speak first (the operator placed the call with greet)
+        # the provider's service is still working on the turn though it said its part (GPT-Live while its brain works
+        # on a hand-over, live.py): the turn does not end until it is not
+        self.held: Callable[[], bool] | None = None
         self._publish = publish
         self._ending: asyncio.TimerHandle | None = None
 
@@ -320,6 +325,9 @@ class CallRecord:
         self._ending = None
         t = self.current
         if t is None or t.calls_pending():
+            return
+        if self.held is not None and self.held():
+            self._ending = asyncio.get_running_loop().call_later(TURN_END_GRACE_S, self._end_if_settled, waited)
             return
         if not waited and t.output and t.output[-1].get("type") == "function_call_output":
             # the results are in, and the model's answer to them is the rest of this turn
@@ -641,12 +649,18 @@ async def provider_service(credentials: Credentials, model: str, harness, functi
                            instructions: str | None, opened: list[Connection], earlier: list[dict] | None = None,
                            greet: bool = False):
     """The provider's realtime service for one call, and the context its aggregators share: the OpenAI realtime
-    wire's, or Gemini Live's, as the first connection says. Each connection uses a fresh credential from the
-    harness's credentials, and every one is recorded in `opened`, to be released.
+    wire's, GPT-Live's (with the harness's brain model, live.py) or Gemini Live's, as the first connection says. Each
+    connection uses a fresh credential from the harness's credentials, and every one is recorded in `opened`, to be
+    released.
 
     `greet`: the model speaks first, on the OpenAI wire. Gemini Live starts a turn only from the caller's input, so a
     call there does not greet (the server refuses `greet` for a Gemini model; this covers an upstream that answers
     with Gemini for another model's name), and the record says it did not."""
+    brain = None
+    if live.is_live(model):
+        if not harness.brain_model and getattr(credentials, "handed_brain", None) is None:
+            raise CredentialError(f"{model} hands its reasoning to a brain model, and the harness names none")
+        brain = credentials.brain(harness.brain_model)          # before any connection: a call without one never starts
     first = await credentials.connect(model)
     opened.append(first)
     ready = [first]
@@ -660,6 +674,10 @@ async def provider_service(credentials: Credentials, model: str, harness, functi
     if first.provider == "gemini":
         from .gemini_call import gemini_service
         return gemini_service(connections, first.model, harness, functions, instructions, earlier or [])
+    if first.provider == "openai-live":
+        if brain is None:
+            raise CredentialError(f"the provider answered {model!r} with GPT-Live, and the call has no brain model")
+        return live.live_service(connections, first, harness, functions, instructions, earlier or [], greet, brain)
     return _openai_service(first, connections, harness, functions, instructions, earlier or [], greet)
 
 
@@ -671,9 +689,11 @@ def _transcript_source(frame) -> str | None:
 
 
 def _recorder_class():
-    from pipecat.frames.frames import (FunctionCallCancelFrame, FunctionCallInProgressFrame, FunctionCallResultFrame,
-                                       InterimTranscriptionFrame, InterruptionFrame, LLMFullResponseEndFrame,
-                                       MetricsFrame, TranscriptionFrame, TTSTextFrame)
+    from pipecat.frames.frames import (ExternalFunctionCallCancelFrame, ExternalFunctionCallInProgressFrame,
+                                       ExternalFunctionCallResultFrame, FunctionCallCancelFrame,
+                                       FunctionCallInProgressFrame, FunctionCallResultFrame, InterimTranscriptionFrame,
+                                       InterruptionFrame, LLMFullResponseEndFrame, MetricsFrame, TranscriptionFrame,
+                                       TTSTextFrame)
     from pipecat.metrics.metrics import LLMUsageMetricsData
     from pipecat.observers.base_observer import BaseObserver
 
@@ -711,6 +731,15 @@ def _recorder_class():
                 self.record.call_finished(f.tool_call_id, f.result)
             elif isinstance(f, FunctionCallCancelFrame):
                 self.record.call_finished(f.tool_call_id, {"error": "cancelled"})
+            # a GPT-Live call's tools run on its brain, in a pipeline of the brain's own: the voice's service reports
+            # each call here as an external one
+            elif isinstance(f, ExternalFunctionCallInProgressFrame):
+                self.record.call_started(f.tool_call_id, f.function_name, f.arguments)
+            elif isinstance(f, ExternalFunctionCallResultFrame):
+                if getattr(f, "is_final", True):
+                    self.record.call_finished(f.tool_call_id, f.result)
+            elif isinstance(f, ExternalFunctionCallCancelFrame):
+                self.record.call_finished(f.tool_call_id, {"error": "cancelled"})
             elif isinstance(f, MetricsFrame):
                 for d in f.data or []:
                     if isinstance(d, LLMUsageMetricsData):
@@ -736,9 +765,11 @@ def context_messages(history: list[dict]) -> list[dict]:
     return out
 
 
-def call_instructions(owner: str, has_tools: bool) -> str | None:
-    """The owner's instructions, and, when the call has tools, the one line design §5.2 adds."""
-    parts = [p for p in ((owner or "").strip(), SAY_BEFORE_A_TOOL if has_tools else "") if p]
+def call_instructions(owner: str, has_tools: bool, asking: bool = False) -> str | None:
+    """The owner's instructions, and, when the call has tools, the one line design §5.2 adds, and the one on questions
+    on the caller's screen when the call can put them (realtime_harness/ask.py)."""
+    parts = [p for p in ((owner or "").strip(), SAY_BEFORE_A_TOOL if has_tools else "",
+                         ask.INSTRUCTION if asking else "") if p]
     return "\n\n".join(parts) or None
 
 
@@ -799,6 +830,8 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
 
     gate = _gate_class()()
     llm = None
+    # the question standing on the call's screen (realtime_harness/ask.py); None: the call puts none
+    questions = ask.CallQuestions() if harness.ask_user else None
 
     def on_device_event(e: dict) -> None:
         t = str(e.get("type") or "")
@@ -822,18 +855,53 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                 return
             record.user_typed(text)
             loop.create_task(llm.rth_send_text(text))
+        elif t == "realtime.input_response":
+            # the caller's tapped answer to the question on their screen: checked against it, then their words
+            if questions is None or llm is None:
+                record.ignored_device_events += 1
+                return
+            try:
+                item, told = questions.answer(e)
+            except ask.Refused as r:
+                record.event({"type": "realtime.input_response.refused",
+                              "input_request_id": str(e.get("input_request_id") or "")[:64],
+                              "code": "input_response_invalid", "param": r.param, "message": r.detail})
+                return
+            record.event(ask.done_event(item, told))
+            record.user_typed(told)
+            loop.create_task(llm.rth_send_text(told))
 
     try:
         await executor.open()
         functions = executor.functions()
-        instructions = call_instructions(harness.instructions, bool(functions))
+        if questions is not None and any(f.get("name") == ask.TOOL_NAME for f in functions):
+            questions = None            # an MCP server's own ask_user keeps the name, and the call puts no question
+        if questions is not None:
+            functions = [*functions, ask.function()]
+        instructions = call_instructions(harness.instructions, bool(functions), questions is not None)
         llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
                                               earlier=context_messages(history or []), greet=greet)
         llm._rth_on_greet = record.note_greeted
+        record.held = getattr(llm, "rth_busy", None)
 
         async def run_tool(params) -> None:
+            if questions is not None and params.function_name == ask.TOOL_NAME:
+                await params.result_callback(show_question(dict(params.arguments or {})))
+                return
             out = await executor.call(params.function_name, dict(params.arguments or {}), llm.rth_call_id(params.tool_call_id))
             await params.result_callback(out)
+
+        def show_question(args: dict) -> dict:
+            """The model's question, on the caller's screen at once: the tool returns, and the call goes on."""
+            try:
+                item, replaced = questions.ask(args)
+            except ask.Refused as r:
+                return {"error": "refused", "detail": f"{ask.TOOL_NAME}: {r.detail}"}
+            if replaced is not None:
+                record.event({"type": "realtime.input_request.closed", "input_request_id": replaced["id"],
+                              "reason": "replaced"})
+            record.event({"type": "realtime.input_request", "item": item})
+            return ask.tool_output(item)
         # a barge-in does not cancel a running tool (design §5.4): the provider answers the caller while the
         # call is open, and takes the late result afterwards; the result is always recorded
         llm.register_function(None, run_tool, cancel_on_interruption=False)

@@ -303,9 +303,9 @@ conversion, but runs calls through its own executor on the `mcp` SDK. That execu
 Harnesses §4.1 (disabled servers never contacted, unreachable servers don't fail the session), the
 timeout and the record live.
 
-**Packaging.** Python 3.11 or newer, and 3.12 for the Nova Sonic extra. Two core dependencies are
-LGPL (`soxr`, `num2words`). They are used as unmodified libraries, which LGPL permits in an Apache-2.0
-project, and the NOTICE file names them. The extras a realtime build needs are permissive:
+**Packaging.** Python 3.11 or newer, and 3.12 for the Nova Sonic extra. One core dependency is
+LGPL (`num2words`; Pipecat dropped `soxr` in 1.19). It is used as an unmodified library, which LGPL permits in an Apache-2.0
+project. The extras a realtime build needs are permissive:
 google-genai and the Bedrock SDK are Apache-2.0, `mcp` and FastAPI are MIT, and aiortc is BSD-3.
 
 ### 3.2 What this harness builds
@@ -489,7 +489,10 @@ few event types. It reuses everything else:
    speech is: `realtime.input.text` {text}, words the caller typed during the call, which the model
    answers aloud and the record keeps as the caller's message (on the stream as
    `realtime.input_transcript.done` with `typed: true`). It widens nothing: the same caller says the
-   same thing another way. The server ignores any other event from the device, and counts it in the
+   same thing another way. So does `realtime.input_response` {input_request_id, answer | answers}, the
+   caller's tap on a question the model put on their screen (README, "A question on the caller's
+   screen"). It answers only the question standing, is checked against it, and reaches the model as
+   the caller's words. The server ignores any other event from the device, and counts it in the
    record.
 
 ### 6.3 Checked against VERSIONING

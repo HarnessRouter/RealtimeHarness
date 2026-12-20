@@ -96,7 +96,26 @@ class WebRTCDevice:
             if self.on_heard is not None:
                 self.on_heard()
         self._client = getattr(t, "_client", None)
+        self._hear_reconnections(t, _here)
         return t
+
+    def _hear_reconnections(self, t, here) -> None:
+        """From Pipecat 1.19 a transport says on_client_connected once per call: a peer connection that a
+        `restart_pc` renegotiation brings up gets its new tracks, "but isn't a new client", and no callback. The
+        call still has to hear that its device is back, or a resumed call stays paused until the grace ends it.
+        So the client's own connected step is wrapped: Pipecat makes the new tracks first, then a call that was
+        paused takes the peer connection as its device coming back. A first connection still comes through
+        on_client_connected alone (it is never paused), so nothing is said twice."""
+        client = self._client
+        step = getattr(client, "_handle_client_connected", None)
+        if step is None:
+            return
+
+        async def connected():
+            await step()
+            if self.paused and getattr(client, "_client_connected", False):
+                await here(t, self.connection)
+        client._handle_client_connected = connected
 
     def _lost(self) -> None:
         _settle(self._out_track)

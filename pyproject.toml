@@ -1,6 +1,6 @@
 [project]
 name = "realtime-harness"
-version = "0.2.8"
+version = "0.4.0"
 description = "A harness for realtime speech models: the configuration, every tool call, the record and the meter, served over UHP."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,16 +12,16 @@ dependencies = [
     "websockets>=13.1",
     "pyyaml>=6.0",
     "mcp>=2.3,<3",
-    "pipecat-ai[websocket]==1.14.0",
+    "pipecat-ai[websocket]==1.19.0",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.23"]
 # calls over WebRTC (Opus audio, a data channel for events): Pipecat's SmallWebRTC transport, on aiortc
-webrtc = ["aiortc>=1.14,<2"]
+webrtc = ["aiortc>=1.17,<2"]
 # calls on Gemini Live: Pipecat's Gemini Live service, on Google's client library (Apache-2.0), in the range
-# Pipecat 1.14.0 takes. A typed turn on Gemini Live needs nothing more than the core install.
-gemini = ["google-genai>=2.25,<3"]
+# Pipecat 1.19.0 takes. A typed turn on Gemini Live needs nothing more than the core install.
+gemini = ["google-genai>=3.2,<4"]
 
 [project.scripts]
 rth = "realtime_harness.cli:main"

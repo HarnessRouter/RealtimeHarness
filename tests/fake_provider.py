@@ -4,6 +4,8 @@ order. It answers from what its conversation holds, so a test can tell whether t
 
 - a question about the weather, with a weather tool offered: it calls the tool, then answers from the result;
   a question that names several cities asks about one city per response, so it is a chain of that many rounds
+- "ask me" with ask_user offered: it puts a question on the caller's screen (a set of two when it hears "two things"),
+  says so when the tool returns, and repeats what it is told the caller answered
 - "which city": it names the last city its conversation mentions, or says it does not know
 - anything else: "Hello."
 
@@ -171,6 +173,9 @@ class FakeRealtime:
 
     async def _respond(self, s: dict, send, modalities: list[str]) -> None:
         last = s["items"][-1] if s["items"] else {}
+        if last.get("type") == "function_call_output" and '"shown"' in str(last.get("output") or ""):
+            await self._say(s, send, "Pick one on your screen, or just tell me.", modalities)   # ask_user returned at once
+            return
         if last.get("type") == "function_call_output":
             asked = next((self._text(it) for it in reversed(s["items"]) if it.get("role") == "user"), "")
             called = " ".join(str(it.get("arguments") or "") for it in s["items"] if it.get("type") == "function_call")
@@ -187,6 +192,16 @@ class FakeRealtime:
         if "weather" in heard.lower() and "weather" in s["tools"]:
             city = next((c for c in CITIES if c in heard), "Paris")
             await self._call(s, send, "weather", {"city": city})
+            return
+        if "ask me" in heard.lower() and "ask_user" in s["tools"]:
+            sets = "two things" in heard.lower()
+            await self._call(s, send, "ask_user", {"title": "Trip", "questions": [
+                {"question": "Which city?", "options": ["Paris", "Lisbon"]},
+                {"question": "How many nights?", "kind": "number", "min": 1, "max": 14}]} if sets else
+                {"question": "Which city?", "options": [{"label": "Paris", "description": "The capital"}, "Lisbon"]})
+            return
+        if heard.startswith("The caller answered") or heard.startswith("The caller skipped"):
+            await self._say(s, send, "Noted: " + heard.split(":", 1)[-1].strip()[:200], modalities)
             return
         if "which city" in heard.lower():
             said = [c for it in s["items"][:-1] for c in CITIES if c in self._text(it) or c in str(it.get("arguments") or "")]

@@ -10,10 +10,17 @@ Azure OpenAI (design §1.7): a client secret minted by the server opens the WebS
 WebRTC. Measured on Gemini (design §1.8): an ephemeral token minted with the key opens the Live API's
 constrained method, and a session it opened can be resumed on it.
 
-Which wire a session speaks follows its model: a `gemini-…` model is Gemini Live, any other the OpenAI
-realtime wire (`ByModel`). Behind a server, the server's answer says which (`provider: "gemini"`).
+Which wire a session speaks follows its model: a `gemini-…` model is Gemini Live, a `gpt-live-…` model the GPT-Live
+wire (live.py), any other the OpenAI realtime wire (`ByModel`). Behind a server, the server's answer says which
+(`provider: "gemini"`).
+
+A GPT-Live model only speaks: it hands what the caller asks to a brain model, which holds the tools (live.py). The
+brain is any model an OpenAI-compatible endpoint serves (`brain()`): the same Azure OpenAI resource or OpenAI
+account by default, or RTH_BRAIN_BASE_URL with RTH_BRAIN_API_KEY.
 """
 from __future__ import annotations
+
+import dataclasses
 
 import os
 import urllib.parse
@@ -21,7 +28,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from . import gemini
+from . import gemini, live
 
 
 class CredentialError(RuntimeError):
@@ -34,12 +41,45 @@ class Connection:
     headers: dict[str, str]
     model: str                      # what the provider runs (a deployment name on Azure)
     ref: dict                       # ids the server gave the connection (for ending it), never a secret
-    provider: str = "openai"        # the wire: "openai" (OpenAI, Azure OpenAI) or "gemini" (Gemini Live)
+    provider: str = "openai"        # the wire: "openai" (OpenAI, Azure OpenAI), "openai-live" (GPT-Live) or "gemini"
+
+
+@dataclass
+class Brain:
+    """Where a GPT-Live call's brain model runs: an OpenAI-compatible API (`base_url` ends in /v1), the key it takes,
+    and the model. `headers` are sent besides the key (Azure OpenAI's own `api-key`). Never logged."""
+    base_url: str
+    api_key: str
+    model: str
+    headers: dict[str, str]
+    # set by an operator's per-call `brain` (uhp.Server._handed_brain): how it is asked and how much it reasons, over
+    # the harness's own brain_api and brain_reasoning_effort. Empty / None: the harness's
+    api: str = ""
+    reasoning_effort: str | None = None
+
+
+def brain_from_env(model: str) -> Brain | None:
+    """The brain endpoint this process was given on its own: RTH_BRAIN_BASE_URL and RTH_BRAIN_API_KEY, any
+    OpenAI-compatible API. None when RTH_BRAIN_BASE_URL is not set."""
+    base = (os.environ.get("RTH_BRAIN_BASE_URL") or "").strip().rstrip("/")
+    if not base:
+        return None
+    u = urllib.parse.urlsplit(base)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise CredentialError("RTH_BRAIN_BASE_URL is not an http(s) URL")
+    key = (os.environ.get("RTH_BRAIN_API_KEY") or "").strip()
+    if not key:
+        raise CredentialError("RTH_BRAIN_BASE_URL needs RTH_BRAIN_API_KEY")
+    return Brain(base_url=base, api_key=key, model=model, headers={})
 
 
 class Credentials:
     async def connect(self, model: str) -> Connection:  # pragma: no cover - interface
         raise NotImplementedError
+
+    def brain(self, model: str) -> Brain:
+        """Where `model` runs as a GPT-Live call's brain. Refused unless the credentials say."""
+        raise CredentialError("this server has no brain model endpoint for a GPT-Live call")
 
     async def release(self, conn: Connection) -> None:
         """Tell the server a connection is over (it stops the meter). Nothing to do standalone."""
@@ -66,9 +106,19 @@ class AzureKey(Credentials):
         self.host = host
 
     async def connect(self, model: str) -> Connection:
+        if live.is_live(model):
+            # GPT-Live: the session names its deployment in session.start, not in the URL. The deployment is named as
+            # the model (RTH_AZURE_DEPLOYMENT names the realtime model's, and a server may run both)
+            return Connection(url=f"wss://{self.host}/openai/v1/live/sessions", headers={"api-key": self._key},
+                              model=model, ref={}, provider="openai-live")
         deployment = os.environ.get("RTH_AZURE_DEPLOYMENT") or model
         url = f"wss://{self.host}/openai/v1/realtime?model={urllib.parse.quote(deployment)}"
         return Connection(url=url, headers={"api-key": self._key}, model=deployment, ref={})
+
+    def brain(self, model: str) -> Brain:
+        """The resource's own OpenAI-compatible API (/openai/v1), the brain model naming a deployment on it."""
+        return brain_from_env(model) or Brain(base_url=f"https://{self.host}/openai/v1", api_key=self._key,
+                                              model=model, headers={"api-key": self._key})
 
 
 class OpenAIKey(Credentials):
@@ -80,8 +130,16 @@ class OpenAIKey(Credentials):
             raise CredentialError("OpenAI needs OPENAI_API_KEY")
 
     async def connect(self, model: str) -> Connection:
+        if live.is_live(model):
+            return Connection(url="wss://api.openai.com/v1/live/sessions",
+                              headers={"Authorization": f"Bearer {self._key}"}, model=model, ref={},
+                              provider="openai-live")
         url = f"wss://api.openai.com/v1/realtime?model={urllib.parse.quote(model)}"
         return Connection(url=url, headers={"Authorization": f"Bearer {self._key}"}, model=model, ref={})
+
+    def brain(self, model: str) -> Brain:
+        return brain_from_env(model) or Brain(base_url="https://api.openai.com/v1", api_key=self._key, model=model,
+                                              headers={})
 
 
 class GeminiKey(Credentials):
@@ -119,6 +177,14 @@ class ByModel(Credentials):
     async def connect(self, model: str) -> Connection:
         return await self._for(model).connect(model)
 
+    def brain(self, model: str) -> Brain:
+        own = brain_from_env(model)
+        if own is not None:
+            return own
+        if self.openai is None:
+            raise CredentialError("a GPT-Live call's brain needs AZURE_OPENAI_ENDPOINT, OPENAI_API_KEY or RTH_BRAIN_BASE_URL")
+        return self.openai.brain(model)
+
     async def release(self, conn: Connection) -> None:
         side = self.gemini if conn.provider == "gemini" else self.openai
         if side is not None:
@@ -150,6 +216,8 @@ class HarnessRouterMint(Credentials):
         return {"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"}
 
     async def connect(self, model: str) -> Connection:
+        if live.is_live(model):
+            raise CredentialError("a HarnessRouter server's mint does not hand over GPT-Live yet")
         async with httpx.AsyncClient(timeout=20) as c:
             r = await c.post(f"{self.base}/v1/harnesses/{urllib.parse.quote(self.harness)}/realtime/sessions",
                              headers=self._headers(), json={"max_minutes": self.max_minutes})
@@ -181,6 +249,15 @@ def _minted(d, ref: dict) -> Connection:
     d = d if isinstance(d, dict) else {}
     if str(d.get("provider") or "").lower() == "gemini":
         return gemini.minted_connection(d, ref)
+    if str(d.get("provider") or "").lower() == "openai-live":
+        # GPT-Live: the server hands the live endpoint (the provider's, or its own relay of it) and a bearer good for this
+        # connection; the session names the voice deployment in session.start (live.py), not in the URL
+        u = urllib.parse.urlsplit(str(d.get("url") or ""))
+        token, deployment = str(d.get("token") or ""), str(d.get("deployment") or "")
+        if u.scheme != "wss" or not u.hostname or not token or not deployment or len(deployment) > 200:
+            raise CredentialError("the server's mint answered without a usable GPT-Live credential")
+        return Connection(url=u.geturl(), headers={"Authorization": f"Bearer {token}"}, model=deployment, ref=ref,
+                          provider="openai-live")
     host = urllib.parse.urlsplit(str(d.get("webrtc_url") or "")).hostname or ""
     secret = str(d.get("client_secret") or "")
     deployment = str(d.get("deployment") or "")
@@ -249,3 +326,25 @@ def from_env() -> Credentials:
         raise CredentialError("no provider credentials: set RTH_SERVER_URL (a HarnessRouter server), "
                               "AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY")
     return ByModel(openai, gem)
+
+
+class HandedBrain(Credentials):
+    """A call's credentials with the brain the operator handed it (uhp.Server._handed_brain): the way to the voice is
+    the inner credentials', and the brain is this one whatever model the harness names. The key is for this call
+    alone, never logged, and forgotten with the call."""
+
+    def __init__(self, inner: Credentials, brain: Brain):
+        self.inner, self.handed_brain = inner, brain
+
+    async def connect(self, model: str) -> Connection:
+        return await self.inner.connect(model)
+
+    def brain(self, model: str) -> Brain:
+        return self.handed_brain
+
+    async def release(self, conn: Connection) -> None:
+        await self.inner.release(conn)
+
+    def forget(self) -> None:
+        self.handed_brain = dataclasses.replace(self.handed_brain, api_key="", headers={})
+        self.inner.forget()

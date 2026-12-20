@@ -4,9 +4,4 @@ A realtime model already runs its own conversation loop. The harness owns what t
 configuration against the caller, every tool call, the record of the call as a UHP session, and the
 credential and the meter (docs/design.md §2).
 """
-__version__ = "0.2.8"
-
-from . import standins
-
-# before anything imports Pipecat: an install without the LGPL `soxr` package still imports it (standins.py)
-standins.install()
+__version__ = "0.4.0"

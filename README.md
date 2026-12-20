@@ -231,10 +231,64 @@ A session's model picks its provider. One server with both credentials serves bo
 | Azure OpenAI | `gpt-realtime-2.1` (a deployment), on the OpenAI realtime wire | `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`, or a server's short-lived credential | **R-01 to R-11, 11/11**, over WebSocket and WebRTC, through a server's short-lived credential, 2026-10-27 ([report](docs/reports/realtime-checks-2026-10-27.json)) |
 | Gemini Live | `gemini-3.8-live`, on Google's Live API (Gemini API, `v1beta`) | `GEMINI_API_KEY`, or an ephemeral token per connection from a server | **R-01 to R-11, 11/11**, over WebSocket and WebRTC, with a key ([report](docs/reports/realtime-checks-gemini-3.8-live-2026-11-30.json)) and with an ephemeral token per connection ([report](docs/reports/realtime-checks-gemini-3.8-live-token-2026-11-30.json)), 2026-11-30 |
 | OpenAI | the OpenAI realtime wire | `OPENAI_API_KEY` | Not measured. It uses the same wire as Azure OpenAI. |
+| Azure OpenAI, OpenAI | `gpt-live-1.2`, `gpt-live-1.1` (GPT-Live: a voice, with a brain model, [below](#gpt-live-a-voice-and-a-brain)) | as above, for the voice and the brain; or `RTH_BRAIN_BASE_URL` for the brain | A live check on Azure OpenAI, 2026-12-19, both models with a gpt-5.5 brain: a spoken question and typed words, each answered with an MCP tool, recorded as one turn each. R-01 to R-11 not run on it yet. |
 
 Not supported yet: Vertex AI for Gemini, Nova Sonic, Grok Voice and the other providers in
 [design §10](docs/design.md), each until it is measured. A Gemini Live model answers in audio only, so a typed
 turn on it is spoken, its text is the provider's transcript, and it is billed as audio output.
+
+### GPT-Live: a voice and a brain
+
+A GPT-Live model speaks and listens, and hands the reasoning to another model. It holds the conversation, says a
+short line of its own when a request needs work ("let me check"), and hands the request over. The harness's
+**brain model** works it out with the harness's tools (every MCP server of the harness, memory and plugins among
+them), and the voice says the answer in its own words. Name the brain in the harness file:
+
+```yaml
+default_model: gpt-live-1.2
+brain_model: gpt-5.5            # any model an OpenAI-compatible API serves
+brain_api: responses            # default; "chat" for an endpoint that serves only chat completions
+brain_reasoning_effort: low     # default low: none, minimal, low, medium, high, xhigh, max, or "" for the model's own
+```
+
+- **How the brain is asked.** On the OpenAI Responses API by default, with nothing stored at the provider. Use
+  `brain_api: chat` for an endpoint that serves only chat completions; it sends no reasoning effort. A reasoning
+  model takes tools and a reasoning effort together only on Responses: Azure refuses the pair on chat completions.
+- **Where the brain runs.**
+  - By default: on the same Azure OpenAI resource as the voice (`/openai/v1`, the brain naming a deployment) or
+    the same OpenAI account.
+  - With `RTH_BRAIN_BASE_URL` and `RTH_BRAIN_API_KEY`: on any OpenAI-compatible API.
+  - A server that places the call can hand it a brain of its own, for that call alone (below).
+- **Measured on Azure OpenAI**, 2026-12-19, with a gpt-5.5 brain:
+  - The hand-over comes 0.7 to 1.0 s after the caller stops. It names no task, so the brain reads what the
+    caller said since the last one.
+  - The voice's own line comes at about 1 s.
+  - Its first words of the answer come 0.55 to 0.85 s after the brain's answer reaches it.
+  - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
+    sooner.
+- **Typed words** (`realtime.input.text`) go to the brain, since GPT-Live takes no typed turn, and the voice says
+  its answer. So does a task's result put into the call (`POST /v1/sessions/{id}/items`).
+- **A text turn** (`POST /v1/responses`) on a GPT-Live model is answered by the brain alone, with the harness's tools,
+  and nothing is spoken. One harness serves a product's calls and its typed messages.
+- **Stop** (`realtime.response.cancel`). The GPT-Live wire has no cancel, so the harness stops the voice itself:
+  - its audio goes on as silence of the same length, so the stream keeps its pace;
+  - its words are dropped, and its turn ends where the caller stopped it;
+  - the voice is heard again once the caller speaks or types, or a new result comes into the call.
+- **The brain's answer is always said.** Everything the brain writes, other than its reasoning, is for the
+  caller; it is told to write nothing else.
+- **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.
+- **A call placed by a server** (an operator key) may bring, beside its `harness` and `upstream`:
+  - **`brain`** {base_url, api_key, model, api?, reasoning_effort?}: an endpoint that server brokers and meters, and
+    a key good for the call alone. It is sent as `Authorization: Bearer`. It replaces the harness's brain for that
+    call or text turn, is never logged, and is forgotten when the call ends.
+  - **The voice connection**: the upstream's mint answers
+    `{"provider": "openai-live", "url": "wss://…/live/sessions", "token": "…", "deployment": "…"}`. The token opens
+    that one connection.
+- **Not yet:**
+  - The harness's `languages` are not passed to GPT-Live, which detects the caller's language itself.
+  - The record has no usage for the voice, which the provider counts in seconds.
+- **The deployment** of a GPT-Live model on Azure is named as the model (`gpt-live-1.2`). `RTH_AZURE_DEPLOYMENT`
+  is the realtime model's.
 
 ## Measured, not implied
 
@@ -297,6 +351,8 @@ tool_timeout_seconds: 10        # default 10
 max_call_minutes: 20            # default 30; the call ends with reason "budget"
 transcription_model: ""         # the provider's model that transcribes the caller; empty: the provider's default
 languages: [en-US]              # what callers speak (BCP-47), the most likely first; left out, detected per line
+brain_model: gpt-5.5            # GPT-Live only: the model it hands the reasoning to, with the tools
+ask_user: true                  # default true: the model may put a question on the caller's screen; false: none
 disabled_tools: [delete_account]
 mcp_servers:
   - name: orders
@@ -321,6 +377,7 @@ this server runs (repeat it); the first is the default, `gpt-realtime-2.1` when 
 | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` | Azure OpenAI. `RTH_AZURE_DEPLOYMENT` names the deployment when it is not the model id. |
 | `OPENAI_API_KEY` | OpenAI (used when there is no Azure endpoint). |
 | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | Gemini Live. |
+| `RTH_BRAIN_BASE_URL`, `RTH_BRAIN_API_KEY` | Where a GPT-Live call's brain model runs: any OpenAI-compatible API. Left out, the brain runs on the Azure OpenAI resource or OpenAI account above. |
 | `RTH_SERVER_URL`, `RTH_SERVER_HARNESS`, `RTH_SERVER_TOKEN` or `RTH_SERVER_TOKEN_FILE` | A HarnessRouter server's mint, in place of any provider key ([below](#behind-a-harnessrouter-server)). |
 | `RTH_ICE_SERVERS` | STUN servers for WebRTC, comma separated, for a server behind a NAT. |
 
@@ -457,10 +514,34 @@ result the operator put into the call), and
 device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
 
-**From the device**, five events are honoured: `realtime.input.mute`, `realtime.input.unmute`,
-`realtime.response.cancel`, `realtime.session.end`, and `realtime.input.text` {text}: words the caller typed during
-the call, answered aloud as their speech is and kept as their message (`realtime.input_transcript.done` with
-`typed: true`). Any other event is ignored and counted in the record.
+**From the device**, six events are honoured:
+- `realtime.input.mute` and `realtime.input.unmute`;
+- `realtime.response.cancel` and `realtime.session.end`;
+- `realtime.input.text` {text}: words the caller typed during the call. They are answered aloud, as speech is, and
+  kept as the caller's message (`realtime.input_transcript.done` with `typed: true`).
+- `realtime.input_response`: the caller's answer to a question on their screen (below).
+
+Any other event is ignored and counted in the record.
+
+**A question on the caller's screen.** A typed task ends its turn on a question and waits for the answer (UHP Tasks
+§3.2). A call cannot do that, because ending the turn would hang up on the caller. So on a call the model's
+`ask_user` tool puts the question on the caller's screen and returns at once, and the voice asks it aloud as well.
+The caller taps the answer or says it.
+- The tool takes what a task's `ask_user` takes:
+  - a `choice` (several options with `multiple`, the caller's own words unless `allow_other` is false);
+  - a `confirm`, a `number` (`min`, `max`, `step`) or `free_text`;
+  - or `title` and up to 8 `questions`, asked as one set.
+  - Never a `secret`: what the caller types would reach the model as their words.
+- The question is `realtime.input_request` {item} on the stream, in a task's `input_request` shape, with its `id`.
+- The device answers with `realtime.input_response`:
+  - for one question, {input_request_id, answer}, where `null` skips it;
+  - for a set, {input_request_id, answers: {q1: …}}, where a question left out is skipped.
+- The answer is checked as a task's is:
+  - One that fits reaches the model as the caller's words: `realtime.input_response.done` {input_request_id, told}.
+  - One that does not is `realtime.input_response.refused` {input_request_id, code, param, message}, and the
+    question still stands.
+- The model's next question replaces the standing one (`realtime.input_request.closed`, reason `replaced`).
+- The harness's `ask_user: false` takes the tool away, and the call is a conversation only.
 
 **A dropped connection** pauses the call, and the device comes back with its resume token. A provider
 connection that drops is resumed or replaced. Both are in [When a connection drops](#when-a-connection-drops).
@@ -521,19 +602,18 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 ### An install without LGPL packages
 
-Pipecat is BSD-2-Clause, and its core install requires two LGPL packages: `soxr` (LGPL-2.1-or-later) and
-`num2words` (LGPL), which brings `docopt` with it. The harness uses neither, and runs without them:
+Pipecat is BSD-2-Clause, and its core install requires one LGPL package, `num2words` (LGPL), which brings
+`docopt` with it. The harness doesn't use it, and runs without it:
 
 ```bash
-.venv/bin/pip uninstall -y soxr num2words docopt
+.venv/bin/pip uninstall -y num2words docopt
 ```
 
-- `num2words` is used only by Pipecat's text transforms for speech synthesis, which the harness never imports.
-- `soxr` changes a sample rate. The harness runs every path at 24 kHz, the rate the model speaks, so it is never
-  called. Pipecat still imports it by name, so where it is absent the harness puts a stand-in of that name in its
-  place ([realtime_harness/standins.py](realtime_harness/standins.py)). A call to the stand-in raises and says why.
+`num2words` is used only by Pipecat's text transforms for speech synthesis, which the harness never imports.
+Pipecat up to 1.18 also required `soxr` (LGPL-2.1-or-later); from 1.19 it resamples with its own BSD-2-Clause
+package and imports `soxr` nowhere.
 
-pip installs both again whenever it resolves Pipecat's requirements, so the uninstall follows every install or
+pip installs them again whenever it resolves Pipecat's requirements, so the uninstall follows every install or
 upgrade. An install from a hashed lock with `--no-deps` leaves them out of the lock instead. CI runs the whole
 suite both ways.
 
