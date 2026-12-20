@@ -495,7 +495,9 @@ the provider's silence.
 A tool server whose connection closes or breaks is connected to again once, before the next call to it runs; a call
 that was under way when it broke is answered with its error and never run again, since the server may have run it. A
 tool the server no longer offers after that, or whose inputs changed, is refused in words, and its other tools go on
-(`call.tool_server_reconnect` in the log).
+(`call.tool_server_reconnect` in the log). Since 0.4.14 the harness needs the MCP SDK 2.4 or later, whose Streamable
+HTTP client keeps its connection open when one request meets a network error, so other calls under way go on; an older
+SDK installed anyway still connects, and a broken connection is connected to again before the next call.
 
 A proxy in front of a tool server may have its own limit on one request; keep `tool_timeout_seconds` under it, or have a
 long tool start a task and answer at once.
