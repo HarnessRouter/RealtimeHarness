@@ -14,7 +14,7 @@ On the session's event stream the question is `realtime.input_request` {item}, a
 question is replaced by the model's next one (`realtime.input_request.closed`, reason `replaced`), and goes with the call.
 
 A call takes no `secret`: what the caller typed would reach the model as their words, so it would be in the
-conversation. A harness whose owner set `ask_user: false` is given no such tool.
+conversation. Only a harness whose owner set `ask_user: true` is given the tool.
 """
 from __future__ import annotations
 
