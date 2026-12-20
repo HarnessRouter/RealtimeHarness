@@ -464,8 +464,8 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   of it read from a tool's answer. A result can end a task an earlier call started.
 
 - `"respond": false` gives the model data it is only to know (what changed on the caller's screen, say): no answer is asked
-  for, and the model knows it from its next answer on. Such data has a count and a pace of its own (60 a call, one every half
-  second) and its event carries `"respond": false`. On GPT-Live the voice keeps it to itself, and the brain has it with
+  for, and the model knows it from its next answer on. Such data has a pace of its own (one every half second) and its event
+  carries `"respond": false`. On GPT-Live the voice keeps it to itself, and the brain has it with
   the caller's next request, spoken or typed. Not for a result that names a `task`, which is always answered, and not on Gemini Live, which
   answers whatever it is given (422).
 - `tool` names the tool the result is from: a lowercase letter, then at most 31 lowercase letters, digits or
@@ -483,6 +483,9 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
 - The record keeps it apart from what the caller said: the session's `tool_results` lists each one (`call_id`,
   `name`, `chars`, `created_at`, and `task_id` and `status` when named, never the text), the event stream has `realtime.tool_result.delivered`, and the turn
   that answers it has no input.
+- A call takes as many as you send. They go in one after another, in the order they came, a result every 2 seconds: one
+  that comes sooner waits for its turn and is never refused for it. Give the request a timeout that allows for the ones
+  before it: an item that waits still goes in after the client that sent it has stopped waiting.
 - The answer comes once the result is in the call, without waiting for the model's answer:
 
 | Status | Body or `error.code` | When |
@@ -491,9 +494,8 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
 | `401` | `missing_credential`, `invalid_credential` | No key, or not one of the server's (a device's connect token is no key). |
 | `403` | `operator_only` | An API key, even on a call it made. |
 | `404` | `session_not_found` | No such session, or another key's, as for an id the server never had. |
-| `409` | `call_ended` | The session has no live call: it ended, its device never connected, or it was never a call. |
+| `409` | `call_ended` | The session has no live call: it ended (also while the item waited for its turn), its device never connected, or it was never a call. |
 | `422` | `invalid_input`, with `param` | `tool`, `text` or `arguments` cannot be used. |
-| `429` | `rate_limited` | Past 6 results in one call, or within 2 seconds of the last one. |
 | `503` | `not_ready` | Nothing was delivered: the device was away, or the provider connection was being replaced, and it was not back within 10 seconds (each). Try again. |
 
 ## The API

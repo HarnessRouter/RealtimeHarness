@@ -2,7 +2,7 @@
 operator's alone; on the OpenAI realtime wire a function call and its output, never a system message or the caller's
 words; answered once, when the model is free to answer; kept in the record as a tool result. The route's refusals:
 403 for any other key, 404 for a session the key does not have, 409 for a session with no live call, 422 for a
-result that cannot be used, 429 past six per call or one every two seconds, 503 when the call is not back in time."""
+result that cannot be used, 503 when the call is not back in time. None is refused for its number or its pace: it waits."""
 import asyncio
 import contextlib
 import json
@@ -159,25 +159,74 @@ def test_data_that_asks_for_no_answer_is_given_to_the_model_and_nothing_is_said(
     assert [r.get("respond") for r in rec["tool_results"]] == [False, None]
 
 
-def test_data_without_an_answer_has_a_count_and_a_pace_of_its_own(mcp_url):
+async def _in_order(c, sid: str, items: list[dict]) -> list[tuple[int, float]]:
+    """The items sent without waiting for one another, in this order; each one's status and when its answer came."""
+    loop = asyncio.get_running_loop()
+
+    async def one(item):
+        r = await _put(c, sid, **item)
+        return r.status_code, loop.time()
+    sent = []
+    for item in items:
+        sent.append(asyncio.create_task(one(item)))
+        await asyncio.sleep(0.02)                            # the order they come in is the order they are sent in
+    return await asyncio.gather(*sent)
+
+
+def test_items_go_in_one_after_another_in_the_order_they_came_and_none_is_refused_for_its_number(mcp_url, monkeypatch):
+    monkeypatch.setattr(uhp_mod, "ITEM_INTERVAL_S", 0.4)
+    monkeypatch.setattr(uhp_mod, "NOTE_INTERVAL_S", 0.1)
+    items = [{"tool": "research", "text": f"result {i}"} for i in range(8)]             # more than a call once took
+    items[2:2] = [{"tool": "screen", "text": f"fact {i}", "respond": False} for i in range(3)]
+
+    async def go():
+        fake = FakeRealtime([])
+        async with serving(mcp_url, fake) as (base, server, c):
+            p = await Phone(base).call()
+            answers = await _in_order(c, p.id, items)
+            rec = await p.hang_up()
+        return fake, answers, rec
+    fake, answers, rec = asyncio.run(go())
+    assert [s for s, _ in answers] == [200] * len(items)
+    outputs = [m["item"]["output"] for m in _creates(fake) if m.get("item", {}).get("type") == "function_call_output"]
+    assert outputs == [i["text"] for i in items] and len(rec["tool_results"]) == len(items)
+    at = [t for _, t in answers]
+    assert at == sorted(at)                                                              # each answered when it is in
+    for kind, gap in (("research", 0.4), ("screen", 0.1)):                               # and each kind keeps its pace
+        mine = [t for i, t in zip(items, at) if i["tool"] == kind]
+        assert min(b - a for a, b in zip(mine, mine[1:])) >= gap * 0.9
+
+
+def test_data_the_model_is_only_to_know_has_no_count(mcp_url, monkeypatch):
+    monkeypatch.setattr(uhp_mod, "NOTE_INTERVAL_S", 0.0)
+
     async def go():
         async with serving(mcp_url, FakeRealtime([])) as (base, server, c):
             p = await Phone(base).call()
-            now = [100.0]
-            server.clock = lambda: now[0]
-            said = []
-            for _ in range(uhp_mod.NOTES_PER_CALL):
-                said.append((await _put(c, p.id, tool="screen", text="x", respond=False)).status_code)
-                now[0] += uhp_mod.NOTE_INTERVAL_S
-            over = await _put(c, p.id, tool="screen", text="x", respond=False)
-            result = await _put(c, p.id, tool="research", text=RESULT)
+            said = [(await _put(c, p.id, tool="screen", text="x", respond=False)).status_code for _ in range(70)]
             await p.hang_up()
-            return said, over, result
-    said, over, result = asyncio.run(go())
-    assert set(said) == {200} and over.status_code == 429
-    assert over.json()["error"]["detail"] == {"max_per_call": uhp_mod.NOTES_PER_CALL,
-                                              "min_interval_seconds": uhp_mod.NOTE_INTERVAL_S}
-    assert result.status_code == 200, "a task's result still has its whole count"
+            return said
+    assert asyncio.run(go()) == [200] * 70
+
+
+def test_items_still_waiting_when_the_call_ends_are_answered_409(mcp_url, monkeypatch):
+    monkeypatch.setattr(uhp_mod, "ITEM_INTERVAL_S", 60.0)
+
+    async def go():
+        fake = FakeRealtime([])
+        async with serving(mcp_url, fake) as (base, server, c):
+            p = await Phone(base).call()
+            first = await _put(c, p.id, tool="research", text="in")
+            waiting = [asyncio.create_task(_put(c, p.id, tool="research", text="came after the end")) for _ in range(3)]
+            await asyncio.sleep(0.3)
+            assert not any(w.done() for w in waiting)
+            rec = await p.hang_up()
+            late = await asyncio.wait_for(asyncio.gather(*waiting), 10)
+        return fake, first, late, rec
+    fake, first, late, rec = asyncio.run(go())
+    assert first.status_code == 200
+    assert [(r.status_code, r.json()["error"]["code"]) for r in late] == [(409, "call_ended")] * 3
+    assert "came after the end" not in json.dumps(fake.sessions[0]["sent"]) and len(rec["tool_results"]) == 1
 
 
 @pytest.mark.parametrize("body", [{"respond": "no"}, {"respond": None}, {"respond": 0},
@@ -264,7 +313,7 @@ def test_only_the_operator_may_put_a_result_into_a_call():
     assert r.status_code == 403 and r.json()["error"] == {
         "type": "permission_error", "code": "operator_only",
         "message": "Only the server this harness works for puts items into a call.", "param": None, "detail": None}
-    assert all(not call.items_at and not call.record.tool_results for call in server.calls.values())
+    assert all(not call.went_in and not call.record.tool_results for call in server.calls.values())
 
 
 def test_an_unknown_session_or_another_keys_answers_404_as_one_never_had():
@@ -287,7 +336,7 @@ def test_a_session_with_no_live_call_answers_409_call_ended():
     assert r.status_code == 409 and r.json()["error"] == {
         "type": "invalid_request_error", "code": "call_ended", "message": "This session has no live call.",
         "param": None, "detail": None}
-    assert server.calls[sid].record.tool_results == [] and server.calls[sid].items_at == []
+    assert server.calls[sid].record.tool_results == [] and server.calls[sid].went_in == {}
 
 
 @pytest.mark.parametrize("body, param", [
@@ -318,7 +367,7 @@ def test_a_result_that_cannot_be_used_is_refused_with_422_by_name(body, param):
     r = _put(c, sid, **body)
     assert r.status_code == 422, r.text
     assert r.json()["error"]["code"] == "invalid_input" and r.json()["error"]["param"] == param
-    assert server.calls[sid].items_at == []
+    assert server.calls[sid].went_in == {}
 
 
 def test_the_longest_tool_name_and_arguments_are_taken():
@@ -330,33 +379,7 @@ def test_the_longest_tool_name_and_arguments_are_taken():
     assert r.status_code == 409                                      # past every check of the body: only no call is left
 
 
-# ── how many, how often, and when the call is not ready ────────────────────────────────────────────
-def test_a_call_takes_six_results_at_most_one_every_two_seconds(mcp_url):
-    async def go():
-        fake = FakeRealtime([])
-        async with serving(mcp_url, fake) as (base, server, c):
-            now = [1000.0]
-            server.clock = lambda: now[0]
-            p = await Phone(base).call()
-            got = []
-            for step in (0, 1.5, 0.5, 2, 2, 2, 2, 5):            # 1.5 s after the first: too soon
-                now[0] += step
-                got.append(await _put(c, p.id, tool="research", text=f"Result {len(got) + 1}."))
-            await asyncio.sleep(1.5)
-            rec = await p.hang_up()
-        return fake, got, rec
-    fake, got, rec = asyncio.run(go())
-    assert [r.status_code for r in got] == [200, 429, 200, 200, 200, 200, 200, 429]
-    for refused in (got[1], got[7]):
-        assert refused.json()["error"] == {
-            "type": "rate_limit_error", "code": "rate_limited",
-            "message": "A call takes at most 6 results, at most one every 2 seconds.", "param": None,
-            "detail": {"max_per_call": 6, "min_interval_seconds": 2.0}}
-    outputs = [m["item"]["output"] for m in _creates(fake) if m.get("item", {}).get("type") == "function_call_output"]
-    assert outputs == ["Result 1.", "Result 3.", "Result 4.", "Result 5.", "Result 6.", "Result 7."]
-    assert len(rec["tool_results"]) == 6 and len({r["call_id"] for r in rec["tool_results"]}) == 6
-
-
+# ── when the call is not ready ────────────────────────────────────────────
 def test_a_result_waits_for_a_provider_connection_being_replaced_and_goes_on_the_new_one(mcp_url):
     async def go():
         fake = FakeRealtime(["Hello there."], drop_after=1, session_delays=[0.0, 1.0])
@@ -390,7 +413,7 @@ def test_a_result_is_not_delivered_when_the_provider_is_not_ready_in_time(mcp_ur
         async with serving(mcp_url, fake) as (base, server, c):
             p = await Phone(base).call()
             first = await _put(c, p.id, tool="research", text=RESULT)
-            again = await _put(c, p.id, tool="research", text=RESULT)   # at once: nothing was taken, so no 429
+            again = await _put(c, p.id, tool="research", text=RESULT)   # at once: nothing went in, so it waits for no pace
             rec = await p.hang_up()
         return fake, first, again, rec
     fake, first, again, rec = asyncio.run(go())

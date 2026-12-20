@@ -11,6 +11,7 @@ front of it (HarnessRouter) keeps the durable one.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import urllib.parse
 import hmac
 import json
@@ -62,16 +63,15 @@ FINISHED_TTL_S = 600
 FINISHED_MAX = 1000
 # A task's result the operator puts into a live call (POST /v1/sessions/{id}/items): the tool it is the result of is named
 # as a function is; its text is cut at TOOL_RESULT_MAX characters (the answer says so); its arguments are a short JSON
-# object. A call takes at most ITEMS_PER_CALL of them, at most one every ITEM_INTERVAL_S seconds. One that comes while
+# object. A call takes as many as come, in the order they come, one every ITEM_INTERVAL_S seconds: one that comes sooner
+# waits for its turn, and is never refused for it (Server.put_tool_result). One that comes while
 # the device is away (the call is paused) or the call is still starting waits for it up to ITEM_WAIT_S, and one that
 # comes while the provider's connection is being replaced waits for that too (call.RESULT_READY_WAIT_S).
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 ITEM_ARGUMENTS_MAX = 512
-ITEMS_PER_CALL = 6
 ITEM_INTERVAL_S = 2.0
 # Data the model is only to know (`respond` false: what changed on the caller's screen, say) is not a result: it asks for no
-# answer, so it has a count and a pace of its own and takes none of a result's.
-NOTES_PER_CALL = 60
+# answer, so it has a pace of its own: one straight after a result, or before it, waits for nothing but its place.
 NOTE_INTERVAL_S = 0.5
 ITEM_WAIT_S = 10.0
 STATUS_HTTP = {"invalid_request_error": 400, "authentication_error": 401, "permission_error": 403,
@@ -169,8 +169,10 @@ class Call:
     end_reason: list[str] = field(default_factory=list)
     # the running call's way in for a task's result (run_call's `attach`): set while it runs, None before and after
     deliver: Callable[[str, str, str], Awaitable[str]] | None = None
-    items_at: list[float] = field(default_factory=list)   # when each task's result was taken for it (Server.clock)
-    notes_at: list[float] = field(default_factory=list)   # and each piece of data that asks for no answer
+    # one item at a time goes in, the first to come first (an asyncio.Lock is handed on in the order it was asked for)
+    items: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # when the last one went in (Server.clock), by `respond`: a result, and data that asks for no answer
+    went_in: dict[bool, float] = field(default_factory=dict)
     greet: bool = False                           # the model speaks first (an operator's `greet`)
 
     def publish(self, ev: dict) -> None:
@@ -871,38 +873,38 @@ class Server:
         model is given the data and no answer is asked for: it knows it from its next answer on. 422 on a model that answers
         whatever it is given (Gemini Live).
 
-        409 call_ended for a session with no live call (ended, still connecting, or never a call); 429 rate_limited
-        past ITEMS_PER_CALL or ITEM_INTERVAL_S (NOTES_PER_CALL, NOTE_INTERVAL_S without an answer); 503 not_ready, with nothing delivered, when the device or the provider
-        connection is not back within its wait."""
+        Items go in one after another, in the order they came, each kind at its own pace (ITEM_INTERVAL_S, NOTE_INTERVAL_S):
+        one that comes sooner waits here, however many wait before it, and is answered when it is in.
+
+        409 call_ended for a session with no live call (ended, still connecting, or never a call), and for every item still
+        waiting when its call ends; 503 not_ready, with nothing delivered, when the device or the provider connection is not
+        back within its wait, which starts with the item's turn."""
         self.session(sid, kid)
         tool, text, arguments, truncated, task, respond = _tool_result_item(body)
         call = self.calls.get(sid)
+        ended = UhpError(409, "call_ended", "This session has no live call.")
         if call is None or call.status not in ("live", "paused") or call.end_reason:
-            raise UhpError(409, "call_ended", "This session has no live call.")
-        now, taken = self.clock(), call.items_at if respond else call.notes_at
-        most, gap = (ITEMS_PER_CALL, ITEM_INTERVAL_S) if respond else (NOTES_PER_CALL, NOTE_INTERVAL_S)
-        if len(taken) >= most or (taken and now - taken[-1] < gap):
-            raise UhpError(429, "rate_limited", f"A call takes at most {most} {'results' if respond else 'pieces of data'}, "
-                           f"at most one every {gap:g} seconds.", etype="rate_limit_error",
-                           detail={"max_per_call": most, "min_interval_seconds": gap})
-        taken.append(now)              # held at once, so two at the same moment cannot both pass; given back if not delivered
-        try:
-            deliver = await self._deliverable(call)
-            # its own task: a client that goes away mid-delivery does not leave half of it sent
-            call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments, task, respond)))
-        except NotReady:
-            taken.remove(now)
+            raise ended
+        async with call.items:
+            if respond in call.went_in:
+                gap = ITEM_INTERVAL_S if respond else NOTE_INTERVAL_S
+                with contextlib.suppress(asyncio.TimeoutError):          # the pace, or the call's end if that is sooner
+                    await asyncio.wait_for(call.closed.wait(), max(call.went_in[respond] + gap - self.clock(), 0))
             if call.status == "ended" or call.end_reason:
-                raise UhpError(409, "call_ended", "This session has no live call.") from None
-            raise UhpError(503, "not_ready", "The call is not ready to take it; nothing was delivered.",
-                           etype="server_error") from None
-        except AnswersAll:
-            taken.remove(now)
-            raise UhpError(422, "invalid_input", "This call's model answers whatever it is given: respond cannot be false.",
-                           param="respond") from None
-        except Exception:
-            taken.remove(now)
-            raise
+                raise ended
+            try:
+                deliver = await self._deliverable(call)
+                # its own task: a client that goes away mid-delivery does not leave half of it sent
+                call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments, task, respond)))
+            except NotReady:
+                if call.status == "ended" or call.end_reason:
+                    raise ended from None
+                raise UhpError(503, "not_ready", "The call is not ready to take it; nothing was delivered.",
+                               etype="server_error") from None
+            except AnswersAll:
+                raise UhpError(422, "invalid_input", "This call's model answers whatever it is given: respond cannot be false.",
+                               param="respond") from None
+            call.went_in[respond] = self.clock()
         return {"delivered": True, "call_id": call_id, "truncated": truncated}
 
     async def _deliverable(self, call: Call):
