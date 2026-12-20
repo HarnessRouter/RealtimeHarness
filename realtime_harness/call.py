@@ -585,6 +585,27 @@ def no_room(error: dict) -> bool:
     return "rate_limit" in str(error.get("code") or error.get("type") or "") and "too large" not in str(error.get("message") or "")
 
 
+# A provider's own failure, as its error names it: what a new request (an answer asked for once more, a typed turn on a
+# new connection) may not meet again.
+SERVER_CODES = frozenset({"server_error", "internal_error", "internal_server_error", "service_unavailable"})
+
+
+def transient(error: dict) -> bool:
+    """Whether the provider's error is its own failure (`server_error`), which the same request asked once more may not
+    meet. Never the request's own fault (`invalid_request_error`, a conversation longer than the model reads), and never a
+    lack of room, which is waited out where it comes (ROOM_WAITS_S)."""
+    if context_full(error) or no_room(error):
+        return False
+    return str(error.get("type") or "") == "server_error" or str(error.get("code") or "") in SERVER_CODES
+
+
+def billed(usage: dict | None) -> bool:
+    """Whether a response's usage, as the provider sent it, counts any token: one that does was billed."""
+    if not isinstance(usage, dict):
+        return False
+    return any(int(usage.get(k) or 0) > 0 for k in ("input_tokens", "output_tokens", "total_tokens"))
+
+
 def seed_parts(text: str, most: int = SEED_PART) -> list[str]:
     """`text` in consecutive parts of at most `most` characters that join back to it, each cut after a line's end, else a
     sentence's, else a space, where one falls in the part's second half."""

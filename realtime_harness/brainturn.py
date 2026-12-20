@@ -17,8 +17,9 @@ import json
 
 import httpx
 
+from .call import SERVER_CODES, context_full
 from .credentials import Brain
-from .textturn import EVENT_TIMEOUT_S, Listener, TurnResult, item_id
+from .textturn import EVENT_TIMEOUT_S, Listener, TurnResult, failure, item_id
 
 REASONING_OFF = ("", "none")
 
@@ -76,7 +77,23 @@ def _as_input(it) -> dict | None:
 
 
 class _BrainError(Exception):
-    pass
+    """The brain's provider refused or failed a request: its words (the response's message), and for the turn's one
+    retry (uhp.Server._run) its own type, code and param, and whether a new request may not meet it (`retry`)."""
+
+    def __init__(self, message: str, error: dict | None = None, retry: bool = False):
+        super().__init__(message)
+        self.error, self.retry = (error if isinstance(error, dict) else {}), retry
+
+
+def _server_side(error: dict, status: int | None = None) -> bool:
+    """Whether the brain's provider failed on its own side, or had no room just now: an HTTP 5xx or 429, or an error in
+    the answer's stream that says so. Never a conversation longer than the model reads, never another 4xx."""
+    if context_full(error):
+        return False
+    if status is not None:
+        return status >= 500 or status == 429
+    return (str(error.get("type") or "") == "server_error" or str(error.get("code") or "") in SERVER_CODES
+            or str(error.get("code") or "") == "rate_limit_exceeded")
 
 
 async def run_brain_turn(brain: Brain, *, api: str, effort: str, instructions: str, executor, history: list[dict],
@@ -87,6 +104,7 @@ async def run_brain_turn(brain: Brain, *, api: str, effort: str, instructions: s
     convo = _history(history) + [{"role": "user", "content": [{"type": "input_text", "text": text}]}]
     headers = {"Authorization": f"Bearer {brain.api_key}", **(brain.headers or {})}
     steps = 0
+    asked = [False]                         # the first request was answered at all: the brain was reached (connected)
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(EVENT_TIMEOUT_S, connect=15)) as client:
             while True:
@@ -94,13 +112,14 @@ async def run_brain_turn(brain: Brain, *, api: str, effort: str, instructions: s
                     result.status = "cancelled"
                     return result
                 if api == "chat":
-                    calls = await _chat(client, brain, headers, instructions, executor, convo, listener, result)
+                    calls = await _chat(client, brain, headers, instructions, executor, convo, listener, result, asked)
                 else:
                     calls = await _responses(client, brain, headers, effort, instructions, executor, convo, listener,
-                                             result, cancelled)
+                                             result, cancelled, asked)
                 if result.status != "completed" or not calls:
                     return result
                 steps += 1
+                await listener.stepped(steps, len(calls))
                 if max_step is not None and steps > max_step:
                     result.status = "incomplete"          # the step budget ended the turn (Tasks §1.4)
                     return result
@@ -114,10 +133,15 @@ async def run_brain_turn(brain: Brain, *, api: str, effort: str, instructions: s
                     await listener.item_done(item)
                     convo.append({"type": "function_call_output", "call_id": call["call_id"], "output": item["output"]})
     except _BrainError as e:
-        result.status, result.error = "failed", {"code": "provider_error", "message": str(e)}
+        result.status, result.error = "failed", failure("provider_error", str(e), e.retry, e.error)
     except httpx.HTTPError as e:
+        # the brain could not be reached, or its connection broke: a new request may get through. Never after it went
+        # silent past its time (a read timeout), which a new request would wait out as long
+        if not asked[0]:
+            await listener.connected("provider_unavailable")
+        again = not isinstance(e, httpx.TimeoutException) or isinstance(e, httpx.ConnectTimeout)
         result.status = "failed"
-        result.error = {"code": "provider_unavailable", "message": f"The brain model could not be reached ({type(e).__name__})."}
+        result.error = failure("provider_unavailable", f"The brain model could not be reached ({type(e).__name__}).", again)
     return result
 
 
@@ -125,14 +149,24 @@ async def _refused(r: httpx.Response) -> _BrainError:
     await r.aread()
     try:
         err = (r.json() or {}).get("error") or {}
-        why = str(err.get("message") or err.get("code") or "") if isinstance(err, dict) else ""
+        err = err if isinstance(err, dict) else {}
     except ValueError:
-        why = ""
-    return _BrainError(f"The brain model refused the request (HTTP {r.status_code}){': ' + why if why else ''}.")
+        err = {}
+    why = str(err.get("message") or err.get("code") or "")
+    return _BrainError(f"The brain model refused the request (HTTP {r.status_code}){': ' + why if why else ''}.", err,
+                       _server_side(err, r.status_code))
+
+
+async def _reached(listener: Listener, asked: list[bool], status: int) -> None:
+    """The first request of the turn was answered: the brain was reached (`connected`), with the HTTP status as the code
+    when it refused."""
+    if not asked[0]:
+        asked[0] = True
+        await listener.connected(None if status == 200 else f"http_{status}")
 
 
 async def _responses(client, brain: Brain, headers: dict, effort: str, instructions: str, executor, convo: list[dict],
-                     listener: Listener, result: TurnResult, cancelled: asyncio.Event) -> list[dict]:
+                     listener: Listener, result: TurnResult, cancelled: asyncio.Event, asked: list[bool]) -> list[dict]:
     body = {"model": brain.model, "input": convo, "stream": True, "store": False}
     if instructions:
         body["instructions"] = instructions
@@ -146,6 +180,7 @@ async def _responses(client, brain: Brain, headers: dict, effort: str, instructi
     ours: dict[str, dict] = {}                                         # the provider's item id -> our item
     calls: list[dict] = []
     async with client.stream("POST", f"{brain.base_url}/responses", json=body, headers=headers) as r:
+        await _reached(listener, asked, r.status_code)
         if r.status_code != 200:
             raise await _refused(r)
         async for line in r.aiter_lines():
@@ -196,10 +231,11 @@ async def _responses(client, brain: Brain, headers: dict, effort: str, instructi
                 if t == "response.incomplete":
                     result.status = "incomplete"
                 else:
-                    err = resp.get("error") or {}
-                    raise _BrainError(str(err.get("message") or "The brain model's response failed."))
+                    err = resp.get("error") if isinstance(resp.get("error"), dict) else {}
+                    raise _BrainError(str(err.get("message") or "The brain model's response failed."), err, _server_side(err))
             elif t == "error":
-                raise _BrainError(str(ev.get("message") or "The brain model reported an error."))
+                said = {"code": ev.get("code"), "param": ev.get("param")}      # its own "type" is the event's
+                raise _BrainError(str(ev.get("message") or "The brain model reported an error."), said, _server_side(said))
     for item in ours.values():
         if item["status"] == "in_progress":
             item["status"] = "incomplete"
@@ -208,7 +244,7 @@ async def _responses(client, brain: Brain, headers: dict, effort: str, instructi
 
 
 async def _chat(client, brain: Brain, headers: dict, instructions: str, executor, convo: list[dict],
-                listener: Listener, result: TurnResult) -> list[dict]:
+                listener: Listener, result: TurnResult, asked: list[bool]) -> list[dict]:
     """The same turn on chat completions (`brain_api: chat`), unstreamed: the conversation as messages."""
     msgs = [{"role": "system", "content": instructions}] if instructions else []
     for it in convo:
@@ -225,6 +261,7 @@ async def _chat(client, brain: Brain, headers: dict, instructions: str, executor
     if tools:
         body["tools"] = tools
     r = await client.post(f"{brain.base_url}/chat/completions", json=body, headers=headers)
+    await _reached(listener, asked, r.status_code)
     if r.status_code != 200:
         raise await _refused(r)
     d = r.json()

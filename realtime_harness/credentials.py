@@ -91,6 +91,12 @@ class Credentials:
         credentials keep theirs."""
         return None
 
+    def again(self) -> None:
+        """A typed turn is asked once more, on a new connection (uhp.Server._run): the next `connect` is that one. Most
+        credentials open a new one each time as it is; an operator's two upstreams move on to the second
+        (HandedUpstreams)."""
+        return None
+
 
 class AzureKey(Credentials):
     """Azure OpenAI, the resource key from the environment: AZURE_OPENAI_ENDPOINT (https://<resource>.openai.azure.com)
@@ -363,3 +369,37 @@ class HandedBrain(Credentials):
     def forget(self) -> None:
         self.handed_brain = dataclasses.replace(self.handed_brain, api_key="", headers={})
         self.inner.forget()
+
+    def again(self) -> None:
+        self.inner.again()
+
+
+class HandedUpstreams(Credentials):
+    """A typed turn's ways to the provider as an operator handed them: one or two upstreams (ServerCall). The turn's
+    first attempt connects on the first; its one retry (uhp.Server._run) on the second when there is one, else on the
+    first again, on a new connection. All of them are this turn's alone, and forgotten together when it ends."""
+
+    def __init__(self, upstreams: list[Credentials]):
+        if not 1 <= len(upstreams) <= 2:
+            raise CredentialError("a turn's upstream is one or two {url, token} objects")
+        self.upstreams, self.at = list(upstreams), 0
+
+    @property
+    def current(self) -> Credentials:
+        return self.upstreams[self.at]
+
+    async def connect(self, model: str) -> Connection:
+        return await self.current.connect(model)
+
+    def brain(self, model: str) -> Brain:
+        return self.current.brain(model)
+
+    async def release(self, conn: Connection) -> None:
+        await self.current.release(conn)
+
+    def again(self) -> None:
+        self.at = min(self.at + 1, len(self.upstreams) - 1)
+
+    def forget(self) -> None:
+        for u in self.upstreams:
+            u.forget()

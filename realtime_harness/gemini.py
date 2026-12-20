@@ -275,7 +275,17 @@ def setup_message(model: str, instructions: str, functions: list[dict], *, voice
 
 class ProviderClosed(Exception):
     """The provider closed the connection; the message is its own close reason, which names the request, never
-    our credential."""
+    our credential. `code` is its close code."""
+
+    def __init__(self, message: str, code: int = 1006):
+        super().__init__(message)
+        self.code = code
+
+
+# The close codes of a connection that ended on the provider's side, not for what the request asked: the connection was
+# lost (1006), the server failed (1011), restarted (1012), was too busy (1013) or its gateway failed (1014). A typed turn
+# that ended so before anything reached the caller is asked once more on a new connection (uhp.Server._run)
+SERVER_CLOSES = frozenset({1006, 1011, 1012, 1013, 1014})
 
 
 def _new_item(kind: str) -> dict:
@@ -294,7 +304,8 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
     and answered; the turn ends when the model has answered without a call still open."""
     import websockets
 
-    from .textturn import TurnResult
+    from .call import context_full
+    from .textturn import TurnResult, failure
     # the served model is left unsaid: the Live API's setupComplete names none (a token minted for the model holds
     # the session to it, but that is the mint's promise, not the provider's report)
     result = TurnResult()
@@ -304,8 +315,10 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
     try:
         ws = await websockets.connect(conn.url, additional_headers=conn.headers, max_size=None, open_timeout=OPEN_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001  # the provider could not be reached; the message names no secret
-        return TurnResult(status="failed", error={"code": "provider_unavailable",
-                                                  "message": f"The model could not be reached ({type(e).__name__})."})
+        await listener.connected("provider_unavailable")
+        return TurnResult(status="failed", error=failure("provider_unavailable",
+                                                         f"The model could not be reached ({type(e).__name__}).", True))
+    await listener.connected(None)
     loop = asyncio.get_running_loop()
 
     async def send(m: dict) -> None:
@@ -316,7 +329,8 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
             raw = await asyncio.wait_for(ws.recv(), timeout)
         except websockets.ConnectionClosed as e:
             why = (e.rcvd.reason if e.rcvd else "") or ""
-            raise ProviderClosed(f"{e.rcvd.code if e.rcvd else 1006}{': ' + why if why else ''}") from None
+            raise ProviderClosed(f"{e.rcvd.code if e.rcvd else 1006}{': ' + why if why else ''}",
+                                 e.rcvd.code if e.rcvd else 1006) from None
         try:
             m = json.loads(raw)
         except ValueError:
@@ -393,6 +407,7 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                     calls.append(item)
                 if calls:
                     steps += 1
+                    await listener.stepped(steps, len(calls))
                     if max_step is not None and steps > max_step:
                         result.status = "incomplete"            # the step budget ended the turn (Tasks §1.4)
                         return result
@@ -421,11 +436,18 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
             elif sc.get("interrupted") and cancel_sent is not None:
                 await close_message("incomplete")
     except ProviderClosed as e:
+        # closed on the provider's side (SERVER_CLOSES), and not for a conversation longer than the model reads: a new
+        # connection may not meet it. Its close code is the provider's code
+        again = e.code in SERVER_CLOSES and not context_full({"message": str(e)})
         return TurnResult(status="failed", output=result.output, usage=result.usage, model=result.model,
-                          error={"code": "provider_error", "message": f"The model's connection was closed ({e})."})
-    except (asyncio.TimeoutError, OSError) as e:
+                          error=failure("provider_error", f"The model's connection was closed ({e}).", again,
+                                        {"code": e.code}))
+    except asyncio.TimeoutError as e:
         return TurnResult(status="failed", output=result.output, usage=result.usage, model=result.model,
-                          error={"code": "provider_error", "message": f"The model's connection ended ({type(e).__name__})."})
+                          error=failure("provider_error", f"The model's connection ended ({type(e).__name__}).", False))
+    except OSError as e:
+        return TurnResult(status="failed", output=result.output, usage=result.usage, model=result.model,
+                          error=failure("provider_error", f"The model's connection ended ({type(e).__name__}).", True))
     finally:
         await ws.close()
 

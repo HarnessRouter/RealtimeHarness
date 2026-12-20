@@ -196,7 +196,8 @@ class FakeLive:
 
 class FakeBrain:
     def __init__(self, think_s: float = 0.0, refuse_over: int | None = None, refuse_in_stream: bool = False,
-                 fail: int = 0, count=None, window: int | None = None, says_limit: bool = False):
+                 fail: int = 0, count=None, window: int | None = None, says_limit: bool = False, fail_status: int = 503):
+        self.fail_status = fail_status       # what each of the `fail` requests is answered with: 503, 429, or a 400
         self.count, self.window, self.says_limit = count, window, says_limit
         self.reads: list[int] = []           # with `count`: what each request read, in tokens
         self.refusals = 0                    # requests refused for the window
@@ -271,7 +272,10 @@ class FakeBrain:
                 await asyncio.sleep(self.think_s)
             if self.failed < self.fail:
                 self.failed += 1
-                return JSONResponse({"error": {"type": "server_error", "message": "Overloaded."}}, 503, {"x-should-retry": "false"})
+                kind = ("server_error" if self.fail_status >= 500 else "rate_limit_error" if self.fail_status == 429
+                        else "invalid_request_error")
+                return JSONResponse({"error": {"type": kind, "message": "Overloaded." if self.fail_status >= 500 else "No."}},
+                                    self.fail_status, {"x-should-retry": "false"})
             read = self._read(body) if self.count is not None else 40
             if self.count is not None:
                 self.reads.append(read)

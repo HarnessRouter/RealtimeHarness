@@ -20,6 +20,8 @@ can lag the model), and `barge_in` sends `interrupted` when the caller speaks wh
 `call_ids` False sends each function call without an id, as Vertex AI does. `window` is how many characters a
 session's turns may hold: past it, a setup that asked for context window compression has the oldest turns dropped
 (`compressed` counts them), and one that did not has its connection closed, with why, as a model's context fills.
+`close_with` closes the next connections that many times, as a client turn arrives, with that close code (1011, the
+server's own failure; 1007, a request it will not take), before anything is said.
 """
 from __future__ import annotations
 
@@ -71,7 +73,9 @@ class FakeGemini:
     def __init__(self, utterances: list[str] | None = None, drop_after: int | None = None, resumable: bool = True,
                  go_away_after: int | None = None, setup_delay: float = 0.0, late_transcript: bool = False,
                  barge_in: bool = False, usage_extra: dict | None = None, call_ids: bool = True, refuse_over: int | None = None,
-                 slow: list[float] | None = None, tone_s: float = 0.4, window: int | None = None):
+                 slow: list[float] | None = None, tone_s: float = 0.4, window: int | None = None,
+                 close_with: int | None = None, closes: int = 1):
+        self.close_with, self.closes = close_with, closes if close_with is not None else 0
         self.window, self.compressed = window, 0
         self.slow = list(slow or [])              # how many seconds each next answer takes to come, as it is spoken
         self.tone_s = tone_s                      # how long the audio of an answer is that comes at once
@@ -121,6 +125,11 @@ class FakeGemini:
                 elif "clientContent" in m:
                     cc = m["clientContent"]
                     turns = cc.get("turns") or []
+                    if turns and self.closes:
+                        self.closes -= 1
+                        await ws.close(self.close_with, "Internal error encountered." if self.close_with == 1011
+                                       else "Request contains an invalid argument.")
+                        return
                     conn["turns"] += turns
                     if cc.get("turnComplete"):
                         if not turns and conn["generating"]:
