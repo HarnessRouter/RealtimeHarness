@@ -529,7 +529,13 @@ counts, codes and reasons:
 | `call.context_full` | The provider said the conversation is longer than the model can read, with its `code` (and `context=brain` for a GPT-Live call's brain). On `end_call` the call ends with `context_full`. |
 | `call.context_dropped` | `drop_oldest` dropped the oldest of the model's conversation: `context` (`realtime` or `brain`), `trigger` (`proactive` or `refused`), `items`, `freed_tokens_est`, `window_tokens`, `window_from`, `read_tokens`, `estimate_tokens`, `placed_items`. |
 | `call.drop_refused` | The provider would not delete an item the harness dropped, with its `code` and `param`. The call goes on. |
+| `call.answer_retry` | The provider failed an answer on its own side before it began, with its `type` and `code`: the answer is asked for once more. |
 | `call.ended` | The reason, the minutes, the turns, the transport, the usage numbers, and what never reached the model because the call ended first: `undelivered_typed`, `undelivered_results`, `dropped_audio_ms`. |
+| `turn.start` | A text turn (`sid`, `response`): `kind` (`text`, or `brain` on a GPT-Live harness), the `model`, `upstream=yes` when an operator handed it, and `earlier_items`, the conversation it carries. |
+| `turn.connect` | Per `attempt`: `result=ok`, or `result=failed` with its `code` (`provider_unavailable`, or the brain's `http_<status>`). |
+| `turn.step` | Per `attempt`: each round of tool calls, `step` and `tool_calls`. |
+| `turn.retry` | `attempt=2`, with the first failure's `first_type` and `first_code`. |
+| `turn.end` | `status`, `code` (when failed), `attempts`, `input_tokens`, `output_tokens`. |
 
 `tokens_est` is the exact `o200k_base` count when the `tokens` extra is installed (the `serve token_count=exact` line
 says it is loaded). Without it, it is an estimate that runs high on most text and at most 12% low. No line holds what
@@ -585,6 +591,11 @@ POST /v1/realtime/sessions        Authorization: Bearer <operator key>
   and `upstream` runs one typed turn on that configuration, through that upstream, and answers in text whatever
   the credential was minted for. A turn or a call that continues a session (`previous_response_id`) keeps that
   session's harness, and may bring an `upstream` of its own.
+- A text turn's `upstream` may also be a list of one or two such objects: the turn's first attempt runs on the first,
+  and its one retry ([below](#a-typed-turn-that-fails-before-it-begins)) on the second, else on the first again, on a
+  new connection. Each object has the same shape and is checked the same way; an empty list, more than two, or any
+  entry that is not `{url, token}` with an http(s) `url` and a token is `400` on `upstream`. A call takes one object
+  (a list there is `400` on `upstream`). All of them are dropped when the turn ends.
 - What an operator hands is held only while it is used: when a turn or a call ends, however it ends, the upstream's
   token and the handed MCP servers' headers are dropped. A session an operator's text turn placed stays readable
   for a day after its last turn (`RTH_FINISHED_TTL_S`, 86,400 seconds), and at most 100,000 such sessions are kept
@@ -661,7 +672,31 @@ streaming and background modes, sessions by `previous_response_id`, and cancella
 same realtime model, with the same tools. Its `input` is the new message, and in a list of input items the user and
 assistant messages up to the last assistant one are the conversation so far, so a client can continue a conversation the
 server no longer holds. Neither has a limit of the harness's: a turn whose input the model's provider will not take ends
-`failed`, with its reason. A call adds these endpoints (design §6.2):
+`failed`, with its reason.
+
+#### A typed turn that fails before it begins
+
+A text turn (on a realtime model, Gemini Live, or a GPT-Live harness's brain) that fails before anything reached the
+caller, with nothing billed, for a reason a new connection may not meet, is asked once more on a new connection before
+it is answered `failed`. That is: the provider could not be reached (the connection, or the upstream's credential,
+failed); or it failed on its own side (an `error` or a failed response with type `server_error`; a Gemini Live
+connection closed with 1006, 1011, 1012, 1013 or 1014; the brain's HTTP 5xx or 429, or its connection broke).
+
+- **Never** once anything was streamed to the caller or a tool ran (a tool's side effects make a retry unsafe), once
+  the provider reported any tokens, for a caller's cancel, a timeout (`timeout_seconds`, or a provider gone silent), a
+  conversation longer than the model reads (`when_context_is_full` is a call's), or any other request the provider
+  refused (`invalid_request_error`, the brain's other 4xx). A lack of room on the realtime wire is waited out where it
+  comes, and not asked again after that.
+- **On which credential:** the second `upstream` when the operator handed two, else the same one, or the server's own,
+  on a new connection.
+- **The response says so:** `attempts` is `1` or `2`, and with `2`, `first_attempt_error` {type, code, param} is the
+  first failure's codes (the provider's own when it gave them, else `harness_error` and `provider_unavailable` or
+  `provider_error`), never its words. `null` otherwise.
+
+A call's answer the provider failed on its own side (`server_error`) before any of it was given, with no tokens counted,
+is asked for once more on the same connection; a second failure fails the turn (`call.answer_retry` in the log).
+
+A call adds these endpoints (design §6.2):
 
 | Endpoint | What it does |
 |---|---|
