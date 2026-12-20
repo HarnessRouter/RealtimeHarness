@@ -143,6 +143,45 @@ def test_a_result_that_came_while_the_model_answered_a_new_question_gets_its_own
     assert not [w for w in WORDS if w in "".join(out)]
 
 
+def test_a_result_acked_while_a_new_question_is_answered_is_answered_at_its_end_though_pipecat_takes_the_caller_for_speaking(
+        mcp_url, lines, monkeypatch):
+    """The second field case, as the records show it. The caller's barge-in brought one interruption more than it ends,
+    and Pipecat's assistant aggregator still took the caller for speaking when the tool's result reached it: it holds its
+    ask while the caller speaks, so it never asked. The result was acked while the provider's own answer to the caller's
+    new question was being made (its response.created came before the ack): that answer never read it. The provider says
+    the caller stopped speaking, so the result is asked for at that answer's end, at once."""
+    from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
+    real = LLMAssistantAggregator._handle_function_call_result
+
+    async def after_an_extra_interruption(self, frame):
+        self._user_speaking = True          # what the extra interruption of the barge-in leaves: no release follows
+        await real(self, frame)
+    monkeypatch.setattr(LLMAssistantAggregator, "_handle_function_call_result", after_an_extra_interruption)
+    out = lines()
+
+    async def go():
+        fake = FakeRealtime(["Where is my order?", "Which city did I ask about?"], tool_delay=1.0, say_delay=2.5)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            assert await _until(lambda: _calls(fake) == 1)
+            await p.say()                                       # the new question, answered by the provider on its own
+            assert await _until(lambda: _outputs(fake) == 1)
+            answered = await _until(lambda: _read_after(fake), 12)
+            await asyncio.sleep(ANSWER_SETTLED_S)
+            rec = await p.hang_up()
+        return answered, fake, rec
+    answered, fake, rec = asyncio.run(go())
+    (output,) = [i for i in _items(fake) if i.get("type") == "function_call_output"]
+    began = fake.sessions[0]["began"]
+    assert answered and len(began) == 3, [len(b) for b in began]
+    assert output["id"] not in began[1] and output["id"] in began[2]
+    (result,) = _ours(out, "call.tool_result")
+    assert " answered_by=rth " in result and rec["answered_by_harness"] == 1
+    assert not _ours(out, "call.answer_asked")                       # asked at the answer's end, not by the idle watch
+    assert not [w for w in WORDS if w in "".join(out)]
+
+
 def test_a_result_whose_ask_is_the_first_context_the_service_sees_is_answered(mcp_url):
     """The model calls a fast tool and then speaks, in the call's first turn. The result's answer request reaches the
     realtime service before the caller's own turn has given it a context, and the harness's rule for the first context (it

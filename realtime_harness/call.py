@@ -717,7 +717,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_on_answered = None     # told how many of the model's results the harness's own ask answered (CallRecord)
         _rth_speech_at = None       # the caller's speech began (speech_started) and has not stopped: when
         _rth_turn_until = 0.0       # the caller's own turn has until then to bring its response (speech_stopped, a cut)
-        _rth_bot_speaking = False   # the model's audio is being played to the caller (Bot{Started,Stopped}SpeakingFrame)
+        _rth_bot_speaking = None    # the model's audio is being played to the caller since then (Bot*SpeakingFrame)
         _rth_guard = None           # the watch over what is owed an answer (_rth_guard_run), while anything is
         _rth_own_ask = False        # the harness's own response.create went out, and its response has not begun
         _rth_results_owed = False   # a result came while a response begun before it was under way: asked for at its end
@@ -766,7 +766,11 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
 
         def _rth_hold(self, t: float) -> bool:
             """Whether the caller's own turn may still bring the response: they are speaking (for at most SPEECH_MAX_S), or
-            their speech stopped or a response was cut off less than TURN_CHANCE_S ago."""
+            their speech stopped or a response was cut off less than TURN_CHANCE_S ago. Whether the caller is speaking is
+            the provider's word only (speech_started, speech_stopped), never Pipecat's aggregators': after a barge-in the
+            assistant aggregator can go on taking the caller for speaking, and an extra interruption frame drops its ask
+            (Pipecat 1.19.0, llm_response_universal.py, LLMAssistantAggregator._handle_interruptions and the
+            UserStarted/UserStoppedSpeakingFrame branches of process_frame), so neither may hold the answer here."""
             if self._rth_speech_at is not None and t - self._rth_speech_at < SPEECH_MAX_S:
                 return True
             return t < self._rth_turn_until
@@ -774,7 +778,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         def _rth_idle(self, t: float) -> bool:
             """No response is under way or being cut off, the model's audio has played, the connection can take a request,
             and the caller's own turn has had its chance."""
-            return not (getattr(self, "_response_active", False) or self._rth_cut or self._rth_bot_speaking
+            bot = self._rth_bot_speaking is not None and t - self._rth_bot_speaking < SPEECH_MAX_S
+            return not (getattr(self, "_response_active", False) or self._rth_cut or bot
                         or not self._rth_can_send() or self._rth_hold(t))
 
         def _rth_watch(self) -> None:
@@ -821,10 +826,13 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 await asyncio.sleep(ANSWER_TICK_S)
 
         async def process_frame(self, frame, direction):
+            # The model's audio still playing holds the harness's own ask (Pipecat's assistant aggregator asks when it
+            # ends), for at most SPEECH_MAX_S: a stop that never comes holds nothing for ever, and an ask while the audio
+            # plays only puts the answer after it
             if isinstance(frame, BotStartedSpeakingFrame):
-                self._rth_bot_speaking = True
+                self._rth_bot_speaking = now()
             elif isinstance(frame, BotStoppedSpeakingFrame):
-                self._rth_bot_speaking = False
+                self._rth_bot_speaking = None
             await super().process_frame(frame, direction)
 
         async def _handle_evt_speech_started(self, evt):
