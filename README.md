@@ -266,8 +266,10 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - Its first words of the answer come 0.55 to 0.85 s after the brain's answer reaches it.
   - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
     sooner.
-- **Typed words** (`realtime.input.text`) go to the brain, since GPT-Live takes no typed turn, and the voice says
-  its answer. So does a task's result put into the call (`POST /v1/sessions/{id}/items`).
+- **Typed words** (`realtime.input.text`) go to the brain whole, since GPT-Live takes no typed turn, and the voice says
+  its answer.
+- **A task's result** put into the call (`POST /v1/sessions/{id}/items`) is said by the voice, all of it, handed over in pieces
+  the wire takes (500 tokens each). The brain has it whole, as a tool's output, for what the caller asks about it next.
 - **A text turn** (`POST /v1/responses`) on a GPT-Live model is answered by the brain alone, with the harness's tools,
   and nothing is spoken. One harness serves a product's calls and its typed messages.
 - **Stop** (`realtime.response.cancel`). The GPT-Live wire has no cancel, so the harness stops the voice itself:
@@ -284,9 +286,15 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - **The voice connection**: the upstream's mint answers
     `{"provider": "openai-live", "url": "wss://…/live/sessions", "token": "…", "deployment": "…"}`. The token opens
     that one connection.
-- **Not yet:**
-  - The harness's `languages` are not passed to GPT-Live, which detects the caller's language itself.
-  - The record has no usage for the voice, which the provider counts in seconds.
+- **Languages.** The GPT-Live session has no field for a language, so the harness's `languages` are told to the voice and to
+  the brain, in one line of their instructions.
+- **Usage.** The provider counts the voice in seconds and the brain in tokens, so a GPT-Live call's `usage` has both, on each
+  turn and on the call (`GET /v1/sessions/{id}`). A server that charges for the call needs the two:
+  - `voice_seconds`: the whole session's time, listening included, as the provider reports it while the call runs and once more as
+    it ends. The time between two turns is on the turn before it; the call's `usage` has all of it. A connection that drops
+    reports no last count, so the seconds since its previous report are missing.
+  - `input_tokens`, `output_tokens`, `total_tokens` and `cache_read_tokens` (inside `input_tokens`): the brain's, and
+    `brain_model` names the brain. A text turn on the brain has the same fields and no `voice_seconds`.
 - **The deployment** of a GPT-Live model on Azure is named as the model (`gpt-live-1.2`). `RTH_AZURE_DEPLOYMENT`
   is the realtime model's.
 
@@ -308,7 +316,7 @@ and writes the report.
 | R-07 | A device event that tries to add a tool or change the instructions has no effect. |
 | R-08 | The backend's cancel ends the call with `realtime.session.ended`, and the record stays readable. |
 | R-09 | `sequence_number` is gapless from first event to last, and one terminal event ends the stream. |
-| R-10 | `usage` on each turn is the provider's numbers or `null`, never zero for a turn that produced audio. |
+| R-10 | `usage` on each turn is the provider's numbers or `null`, never zero for a turn that produced audio (GPT-Live's voice counts seconds, not tokens). |
 | R-11 | A device that drops and comes back within the grace continues the same conversation. |
 
 | Run | Harness | Date | Result |

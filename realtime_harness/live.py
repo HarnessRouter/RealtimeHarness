@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import secrets
 from typing import TYPE_CHECKING, Awaitable, Callable
@@ -50,25 +51,32 @@ BRAIN_PAIRING = ("You are the backend of a voice assistant on a call. The assist
 # gpt-live-1.1 and not by gpt-live-1.2, which keeps it as context; an instruction to say it is spoken by both at once,
 # and starts no hand-over. A greeting as commentary is spoken by both, so the greeting stays commentary.
 SAY_NOW = "Tell the caller now, in your own words: "
+USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voice's last count of its seconds
 RESULT_READY_WAIT_S = 5.0          # how long a task's result waits for a session that is being set up
-APPEND_MAX = 1800                  # the most of one typed message or result handed on (a few hundred tokens)
-CHUNK_CHARS = 1400                 # one append's text, with room for SAY_NOW, under the wire's 500 tokens
 
 
 def is_live(model: str) -> bool:
     return str(model or "").lower().startswith(LIVE_PREFIX)
 
 
-def chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:
-    """`text` in pieces of at most `size` characters, split at a space where there is one: an append takes at most
-    500 tokens."""
-    out, rest = [], text.strip()
-    while len(rest) > size:
-        cut = rest.rfind(" ", 0, size)
-        cut = cut if cut > size // 2 else size
-        out.append(rest[:cut].strip())
-        rest = rest[cut:].strip()
-    return out + ([rest] if rest else [])
+def chunks(text: str) -> list[str]:
+    """What the voice is told to say, whole, in pieces that each fit one append with SAY_NOW before it (the wire takes 500
+    tokens), cut where Pipecat cuts its own: at the end of a sentence, else at a space. Counted in tokens, not characters: a
+    language written without Latin letters takes about a token for each character, and a piece over the limit is refused."""
+    from pipecat.services.openai.live.llm import MAX_CONTEXT_APPEND_TOKENS, _chunk_text, _estimated_tokens
+    return _chunk_text(text, MAX_CONTEXT_APPEND_TOKENS - _estimated_tokens(SAY_NOW))
+
+
+def callers_speak(languages: list[str]) -> str:
+    """The harness's `languages` in words, for the voice and the brain alike ("" when it names none). The GPT-Live session
+    has no field for a language (Pipecat's SessionConfig, and the wire refuses a field it does not know), so what the other
+    wires take as the transcription's setting is an instruction here."""
+    if not languages:
+        return ""
+    if len(languages) == 1:
+        return f"The caller speaks {languages[0]}: take what they say as that language."
+    return (f"The caller speaks one of these languages, the most likely first: {', '.join(languages)}. Take what they say "
+            "as one of them.")
 
 
 def brain_service(brain: "Brain", harness):
@@ -76,7 +84,7 @@ def brain_service(brain: "Brain", harness):
     tools and a reasoning effort together, or chat completions (`brain_api: chat`). Azure refuses function tools with a
     reasoning effort on chat completions for a reasoning model (measured on gpt-6.1, 2026-10-19), so a brain that must
     reason and call tools runs on Responses. Nothing is stored at the provider (Pipecat sends store false)."""
-    system = (harness.instructions or "").strip() or None
+    system = "\n\n".join(p for p in ((harness.instructions or "").strip(), callers_speak(harness.languages)) if p) or None
     # an operator's per-call brain says how it is asked and how much it reasons (credentials.Brain), over the harness's
     api = getattr(brain, "api", "") or getattr(harness, "brain_api", "responses")
     if api == "chat":
@@ -121,7 +129,16 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     worker = BackendLLMWorker(llm=brain_llm, context=LLMContext(list(said), tools) if tools else LLMContext(list(said)),
                               name=f"rth-brain-{secrets.token_hex(6)}", pairing_instruction=BRAIN_PAIRING,
                               transform_output=told)
-    voice = "\n\n".join(p for p in ((harness.instructions or "").strip(), VOICE_NOTE) if p)
+
+    def brain_knows(call_id: str, name: str, arguments: str, text: str) -> None:
+        """Data the operator put into the call, in the brain's conversation as a tool's: a call of `name` and its output,
+        never a message of the caller's or an instruction. Nothing runs on it; the brain has it in its next request."""
+        worker.context.add_messages([
+            {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "type": "function",
+                                                                   "function": {"name": name, "arguments": arguments}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": text}])
+
+    voice = "\n\n".join(p for p in ((harness.instructions or "").strip(), callers_speak(harness.languages), VOICE_NOTE) if p)
     start = said + ([{"role": "developer", "content": GREETING}] if greet else [])
 
     class Live(OpenAILiveLLMService):
@@ -129,6 +146,9 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         _rth_dropped = None
         _rth_on_greet = None
         _rth_greet = greet
+        _rth_on_brain_usage = None                 # (tokens, model): one response of the brain (CallRecord.brain_usage)
+        _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
+        _rth_seconds = 0.0                         # what this connection's session has reported so far
 
         def register_function(self, function_name, handler, *args, **kwargs):
             # the voice has no tools: the brain runs them (client delegation)
@@ -211,6 +231,19 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             for chunk in chunks(text):
                 await self.send_client_event(ev.SessionInstructionsAppendEvent(delegation_id=None, content=SAY_NOW + chunk))
 
+        async def _report_usage(self, usage):
+            """The voice's seconds, as the wire counts them: each report is the session's total so far."""
+            more, self._rth_seconds = (usage.seconds or 0.0) - self._rth_seconds, max(usage.seconds or 0.0, self._rth_seconds)
+            if more > 0 and self._rth_on_voice_seconds is not None:
+                self._rth_on_voice_seconds(more)
+
+        async def cancel(self, frame):
+            """The call is over. The session is closed in the wire's own way first, because its answer is the voice's
+            last count; Pipecat only drops the connection here, and the seconds since the last report were lost."""
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._close_session(), USAGE_WAIT_S)
+            await super().cancel(frame)
+
         def rth_busy(self) -> bool:
             """Still on the turn: a hand-over the brain has not finished, the brain at work on typed words, or the
             voice mid-sentence. The voice says its short line and goes quiet while the brain works, and the record
@@ -229,7 +262,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """A new session, on a fresh credential, started from `messages` (what each side said)."""
             await self._close_open_turns()
             await self._disconnect()
-            self._rth_seed = list(messages)
+            self._rth_seed, self._rth_seconds = list(messages), 0.0
             await self._connect()
             return self._websocket is not None
 
@@ -280,12 +313,13 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 await asyncio.sleep(0.1)
             else:
                 return
-            await self._backend_session.send(f"The caller typed: {text[:APPEND_MAX]}")
+            await self._backend_session.send(f"The caller typed: {text}")
 
         async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}", respond: bool = True) -> str:
             """A task's result the operator put into the call: the voice is told to say it, in its own words, as the
-            result of `name` (SAY_NOW). Returns a fresh call_id (`rth_res_…`) for the record. Raises NotReady, having sent
-            nothing, when no session is ready within RESULT_READY_WAIT_S.
+            result of `name` (SAY_NOW), and the brain has it whole for what the caller asks next. Returns a fresh call_id
+            (`rth_res_…`) for the record. Raises NotReady, having sent nothing, when no session is ready within
+            RESULT_READY_WAIT_S.
 
             With `respond` false it is data the call is only to know, and nothing is said: the voice keeps it to itself
             (its thinking), and the brain reads it with the caller's next request (the hand-over's transcript)."""
@@ -295,12 +329,12 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 raise NotReady
             call_id = "rth_res_" + secrets.token_hex(8)
             if not respond:
-                note = f"For this call to know, not said by the caller, from {name}: {text[:APPEND_MAX]}"
+                note = f"For this call to know, not said by the caller, from {name}: {text}"
                 await self._send_context_append(None, note, spoken=False)
                 self._transcript_fragments.append({"role": "user", "content": note + "\n"})
                 return call_id
-            await self._send_context_append(None, f"A result for the caller, from {name}: {text[:APPEND_MAX]}",
-                                            spoken=True)
+            brain_knows(call_id, name, arguments, text)
+            await self._send_context_append(None, f"A result for the caller, from {name}: {text}", spoken=True)
             return call_id
 
     settings = OpenAILiveLLMSettings(model=first.model, voice=harness.voice or None, system_instruction=voice)
@@ -309,4 +343,13 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                delegation=ClientDelegation(backend=worker))
     context = LLMContext([])                    # the voice's side: what the aggregators record; no tools
     llm._rth_context = context
+
+    # the brain runs in a pipeline of its own, which the call's recorder does not see: its count is taken at the source
+    report = brain_llm.start_llm_usage_metrics
+
+    async def metered(tokens):
+        if llm._rth_on_brain_usage is not None:
+            llm._rth_on_brain_usage(tokens, brain.model)
+        await report(tokens)
+    brain_llm.start_llm_usage_metrics = metered
     return llm, context
