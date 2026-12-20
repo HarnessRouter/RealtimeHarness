@@ -327,6 +327,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 elif self._rth_talking():
                     await self.send_client_event(ev.SessionInstructionsAppendEvent(delegation_id=None, content=CUT_OFF))
                 self._rth_quiet = self._rth_resume = False      # what the caller asked next: the voice is heard again
+            if self._rth_replacing and await self._rth_ready():
+                delegation_id = None                            # as above: its hand-over went with the voice before it
             if delegation_id is not None or text == GREETING or (not spoken and result is None):
                 await super()._send_context_append(delegation_id, text, spoken=spoken)
                 return
@@ -387,6 +389,13 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """A new session, on a fresh credential, started from `messages` (what each side said). With `keep_brain` only
             the voice is new (run_call's new_voice): the brain stays at its work, with what it has not been told yet of the
             call, and the old session, still open, is closed in the wire's own way, for its last count of seconds."""
+            self._rth_replacing = True
+            try:
+                return await self._rth_swap(messages, keep_brain)
+            finally:
+                self._rth_replacing = False
+
+        async def _rth_swap(self, messages: list[dict], keep_brain: bool) -> bool:
             await self._close_open_turns()
             untold = list(self._transcript_fragments), self._delegated_before
             self._rth_leaving = keep_brain
@@ -404,11 +413,17 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             return self._websocket is not None
 
         _rth_leaving = False                # the voice is being replaced, and the brain is not
+        # from before the old session is closed until the new one has been opened: what comes to be said meanwhile waits for
+        # the new voice (_rth_ready). Written to the closing connection it was lost, and a closed one ended the call
+        _rth_replacing = False
         _rth_word_at = None                 # when the voice's last word came, heard or not
         _rth_new_voice = None               # run_call's: a new voice in place of one that talks on
 
         async def _rth_make_way(self) -> bool:
-            """A new voice in place of one that talks on, unheard: whether there is one."""
+            """A new voice in place of one that talks on, unheard: whether there is one. One that is on its way already is
+            waited for."""
+            if self._rth_replacing:
+                return await self._rth_ready()
             before = self._websocket
             if self._rth_new_voice is not None and await self._rth_talks_on():
                 await self._rth_new_voice()
@@ -465,7 +480,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
 
         async def _rth_ready(self) -> bool:
             for _ in range(int(RESULT_READY_WAIT_S / 0.1)):
-                if self._session_started and self._websocket is not None and not self._disconnecting:
+                if (self._session_started and self._websocket is not None and not self._disconnecting
+                        and not self._rth_replacing):
                     return True
                 await asyncio.sleep(0.1)
             return False
