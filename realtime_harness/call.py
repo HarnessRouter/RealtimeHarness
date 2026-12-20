@@ -652,6 +652,23 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 raise TextRefused(next(why for why in said if why))
             return mine[-1][0].id in unanswered
 
+        async def _send_tool_result(self, tool_call_id, result) -> None:
+            """A tool's result, whole, for the model's own call of it. Pipecat sends it and asks for the answer at once, so a
+            result the provider would not take left the model to answer without one. Here the provider has it first, and one
+            it will not take is replaced, under the same call, by a short one that says so."""
+            self._open_function_calls.discard(tool_call_id)
+
+            def output(text) -> ev.ConversationItem:
+                return ev.ConversationItem(type="function_call_output", call_id=tool_call_id, output=text)
+            try:
+                try:
+                    await self._rth_put(output(result))
+                except TextRefused as r:
+                    await self._rth_put(output(json.dumps({"error": "refused", "detail": f"The result did not reach you. {r}"},
+                                                          ensure_ascii=False)))
+            except (NotReady, TextRefused):
+                return              # the connection went: the new one is told the conversation as text
+
         async def rth_send_text(self, text: str) -> None:
             """Words the caller typed: a user message in the conversation, then the model's answer to it. Pipecat's own
             message append sends a user's words as a system item, so the item is sent here. TextRefused, with no answer

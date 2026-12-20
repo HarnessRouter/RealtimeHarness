@@ -29,8 +29,6 @@ from .config import HarnessConfig, McpServer
 
 # the realtime APIs' function name rule
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-DESCRIPTION_MAX = 1024          # characters of a tool description handed to a speech model
-OUTPUT_MAX = 16000              # characters of a tool result handed back for the model to speak from
 CONNECT_TIMEOUT_S = 10
 CALL_ID_META = "ai.harnessrouter/tool_call_id"     # the `_meta` key of a tools/call's function call id
 
@@ -88,7 +86,7 @@ def output_text(result) -> str:
             else:
                 parts.append(f"[{kind or 'content'} not shown in a spoken call]")
         text = "\n".join(p for p in parts if p)
-    return text if len(text) <= OUTPUT_MAX else text[:OUTPUT_MAX] + " [cut]"
+    return text
 
 
 @dataclass
@@ -138,7 +136,7 @@ class ToolExecutor:
                 params = {k: v for k, v in (t.input_schema or {}).items() if k != "$schema"} or {"type": "object", "properties": {}}
                 params.setdefault("type", "object")
                 self.tools[name] = Tool(name=name, server=cfg.name, remote_name=remote,
-                                        description=str(t.description or t.title or remote)[:DESCRIPTION_MAX],
+                                        description=str(t.description or t.title or remote),
                                         parameters=params)
 
     async def _hold(self, state: ServerState, ready: asyncio.Future) -> None:
@@ -198,7 +196,7 @@ class ToolExecutor:
             return {"error": "tool_error", "detail": f"{type(e).__name__}: {str(e)[:300]}"}
         text = output_text(result)
         if getattr(result, "is_error", False):
-            return {"error": "tool_error", "detail": text[:2000]}
+            return {"error": "tool_error", "detail": text}
         task = started_task(result) if self.servers[tool.server].config.starts_tasks else None
         if task and self.on_task is not None:
             self.on_task(name, task, str(call_id) if call_id else None)

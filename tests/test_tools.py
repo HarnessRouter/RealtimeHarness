@@ -21,7 +21,7 @@ def test_tools_are_offered_from_enabled_servers_and_a_disabled_tool_is_not(mcp_u
         await ex.open()
         try:
             names = sorted(f["name"] for f in ex.functions())
-            assert names == ["broken", "order_status", "research", "weather"]
+            assert names == ["broken", "manual", "order_status", "research", "weather"]
             weather = next(f for f in ex.functions() if f["name"] == "weather")
             assert weather["type"] == "function" and weather["parameters"]["properties"]["city"]["type"] == "string"
             assert "$schema" not in weather["parameters"]

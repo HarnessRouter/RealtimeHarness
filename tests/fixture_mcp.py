@@ -36,6 +36,15 @@ def research(topic: str) -> CallToolResult:
                           _meta={"harnessrouter/task": {"id": "resp_fx1", "status": "started"}})
 
 
+MANUAL = "Section. " * 2500           # 22,500 characters
+
+
+@server.tool(description="The product's manual. " + "When to read it, and how. " * 100)
+def manual() -> str:
+    CALLS.append("manual")
+    return MANUAL
+
+
 @server.tool()
 def broken() -> str:
     """Always fails."""
