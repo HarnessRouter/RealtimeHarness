@@ -235,10 +235,18 @@ def stream_ok(call: "Call") -> bool:
 
 
 def usage_ok(rec: dict) -> bool:
-    """R-10: a turn that produced audio has the provider's numbers, never zero; a turn without any has null."""
+    """R-10: a turn that produced audio has the provider's numbers, never zero; a turn without any has null. A GPT-Live
+    turn's provider numbers are its voice_seconds, and tokens only where its brain answered (brain_model names it): a
+    turn the voice answered alone has the seconds and no brain tokens (README, Usage)."""
     for t in rec.get("responses") or []:
         u = t.get("usage")
         if u is None:
+            continue
+        if "voice_seconds" in u:
+            if not u["voice_seconds"] > 0:
+                return False
+            if u.get("brain_model") and not (u.get("output_tokens", 0) > 0 and u.get("input_tokens", 0) > 0):
+                return False
             continue
         if not (u.get("output_tokens", 0) > 0 and u.get("input_tokens", 0) > 0):
             return False
