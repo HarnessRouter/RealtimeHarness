@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import re
 from collections.abc import Callable
@@ -33,6 +34,19 @@ from dataclasses import dataclass, field
 
 from . import logs
 from .config import HarnessConfig, McpServer
+
+
+def streamable_options(client) -> dict:
+    """The options this harness asks of the MCP SDK's streamable HTTP client, kept to those the installed SDK takes:
+    `keep_open_on_network_error` (mcp 2.4 and later) leaves the transport open when one request meets a network
+    error. An SDK without it is not handed it, so a connection still opens; a broken one is then connected again
+    before the next call."""
+    try:
+        takes = inspect.signature(client).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"keep_open_on_network_error": True} if "keep_open_on_network_error" in takes else {}
+
 
 # the realtime APIs' function name rule
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -213,7 +227,7 @@ class ToolExecutor:
             # open: the SDK's default closed it, so a read timeout under one call (30 s until 0.4.12) failed every call
             # after it at once, and every other call then under way
             streams = await stack.enter_async_context(streamable_http_client(cfg.url, http_client=client,
-                                                                             keep_open_on_network_error=True))
+                                                                             **streamable_options(streamable_http_client)))
         read, write = streams[0], streams[1]
         session = await stack.enter_async_context(ClientSession(read, write))
         await session.initialize()
