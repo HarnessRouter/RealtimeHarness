@@ -49,12 +49,14 @@ KEEPALIVE_S = 15
 ACTED_ON = {"input", "model", "metadata", "stream", "previous_response_id", "instructions", "store",
             "background", "max_step", "timeout_seconds"}
 OPERATOR_FIELDS = {"harness", "upstream", "brain"}
-# A session an operator's text turn placed is not kept: FINISHED_TTL_S after its last turn ended, or sooner once more
-# than FINISHED_MAX such sessions are held (the oldest first), it is dropped with its responses, and a read of one
-# (GET /v1/responses/{id}) answers 404 response_not_found, as for an id this server never had. A session with a
-# running task or a call is never dropped.
-FINISHED_TTL_S = 600
-FINISHED_MAX = 1000
+# A session an operator's text turn placed is not kept for ever: FINISHED_TTL_S seconds after its last turn ended, or
+# sooner once more than FINISHED_MAX such sessions are held (the oldest first), it is dropped with its responses. Both are
+# the server's to set (RTH_FINISHED_TTL_S, RTH_FINISHED_MAX). A request that names a dropped session or one of its
+# responses, with the key that made it, is told so (410 session_expired), with which bound dropped it; the server remembers
+# that for as long again (the same two bounds), and only then does the id read as one it never had. Any other key gets the
+# 404 of an id this server never had, as before. A session with a running task or a call is never dropped.
+FINISHED_TTL_S = 86_400
+FINISHED_MAX = 100_000
 # A task's result the operator puts into a live call (POST /v1/sessions/{id}/items): the tool it is the result of is named
 # as a function is; its text goes in whole, however long (the provider may refuse it); its arguments are a JSON object of
 # at most ITEM_ARGUMENTS_MAX characters, the one bound, so that one request cannot hold the server's memory: past it the
@@ -117,6 +119,18 @@ def matching_key(token: str, keys) -> str | None:
         if hmac.compare_digest(given, k.encode("utf-8")):
             found = k
     return found
+
+
+@dataclass
+class Dropped:
+    """A finished session the server dropped (Server._sweep), as it is remembered: whose it was, why, and its ids."""
+    key_id: str
+    why: str                    # ttl | max
+    ended_at: float             # when its last turn ended (Server.clock)
+    dropped_at: float
+    ids: list[str]              # the session's id, then its responses'
+    ttl_s: float                # the bounds in force when it was dropped
+    max: int
 
 
 @dataclass
@@ -371,7 +385,8 @@ def _turn_input(inp) -> tuple[list[dict], str]:
 
 class Server:
     def __init__(self, harnesses: list[HarnessConfig], credentials: Credentials | None, api_keys: set[str],
-                 models: list[str] | None = None, operator_keys: set[str] | None = None):
+                 models: list[str] | None = None, operator_keys: set[str] | None = None,
+                 finished_ttl_s: float | None = None, finished_max: int | None = None):
         # An operator key is the key of a server this harness works for (HarnessRouter). It is an API key
         # that may also hand a call or a text turn its configuration and its provider connection (_place); a
         # server with one needs no harness of its own.
@@ -389,7 +404,12 @@ class Server:
         self.tokens: dict[str, str] = {}                     # connect token -> session id
         # expiring sessions with nothing running and no call, by when their last turn ended, the oldest first
         self.finished: OrderedDict[str, float] = OrderedDict()
-        self.finished_ttl_s, self.finished_max, self.clock = FINISHED_TTL_S, FINISHED_MAX, time.monotonic
+        self.finished_ttl_s = float(FINISHED_TTL_S if finished_ttl_s is None else finished_ttl_s)
+        self.finished_max = int(FINISHED_MAX if finished_max is None else finished_max)
+        self.clock = time.monotonic
+        # what was dropped, by session id, oldest first: (the key that made it, why, when, its session and response ids)
+        self.dropped: OrderedDict[str, Dropped] = OrderedDict()
+        self.dropped_ids: dict[str, str] = {}               # a dropped session's id or response id -> the session's id
 
     # ── discovery ────────────────────────────────────────────────────────────────────────────
     def discovery(self) -> dict:
@@ -646,7 +666,8 @@ class Server:
                     break
         session = self.own(session, kid)
         if session is None:
-            raise UhpError(404, "response_not_found", "No response with that id.", param="previous_response_id")
+            raise self.expired(prev, kid, "previous_response_id") or UhpError(
+                404, "response_not_found", "No response with that id.", param="previous_response_id")
         if meta.get("harness_id") and str(meta["harness_id"]) != harness_id(session.harness):
             raise UhpError(409, "harness_mismatch", "That response belongs to another harness.", param="metadata.harness_id")
         return session
@@ -864,26 +885,53 @@ class Server:
 
     def _sweep(self) -> None:
         """Drop the expiring sessions whose last turn ended `finished_ttl_s` ago, and the oldest past `finished_max`,
-        with their responses. A session is in `finished` only while it has nothing running and no call: a turn
-        or a call that starts on it takes it out."""
+        with their responses, and remember each as dropped (`expired`). A session is in `finished` only while it has
+        nothing running and no call: a turn or a call that starts on it takes it out. What is remembered is forgotten by
+        the same two bounds, counted from the drop."""
         now = self.clock()
         while self.finished:
             sid, ended = next(iter(self.finished.items()))
-            if len(self.finished) <= self.finished_max and now - ended < self.finished_ttl_s:
-                return
+            by_age = now - ended >= self.finished_ttl_s
+            if len(self.finished) <= self.finished_max and not by_age:
+                break
             del self.finished[sid]
             s = self.sessions.get(sid)
             if s is None or s.running is not None or sid in self.calls:
                 continue
             del self.sessions[sid]
-            for tid in s.task_ids:
-                self.tasks.pop(tid, None)
+            ids = [sid] + [tid for tid in s.task_ids if self.tasks.pop(tid, None) is not None]
+            self.dropped[sid] = Dropped(s.key_id, "ttl" if by_age else "max", ended, now, ids,
+                                        self.finished_ttl_s, self.finished_max)
+            self.dropped_ids.update((i, sid) for i in ids)
+        while self.dropped:
+            sid, d = next(iter(self.dropped.items()))
+            if len(self.dropped) <= self.finished_max and now - d.dropped_at < self.finished_ttl_s:
+                break
+            del self.dropped[sid]
+            for i in d.ids:
+                self.dropped_ids.pop(i, None)
+
+    def expired(self, some_id: str, kid: str, param: str) -> UhpError | None:
+        """The error for a request that names a dropped session, or one of its responses, with the key that made it: 410
+        session_expired, saying when its last turn ended and which bound dropped it. None for an id never had, a dropped
+        one forgotten since, and another key's (that key gets the 404 of an id this server never had)."""
+        d = self.dropped.get(self.dropped_ids.get(some_id, ""))
+        if d is None or not d.key_id or d.key_id != kid:
+            return None
+        ago = max(self.clock() - d.ended_at, 0.0)
+        kept = (f"keeps a finished session for {d.ttl_s:,.0f} seconds after its last turn (RTH_FINISHED_TTL_S)"
+                if d.why == "ttl" else
+                f"keeps only the {d.max:,} most recent finished sessions (RTH_FINISHED_MAX), and this was older")
+        return UhpError(410, "session_expired", f"This session ended {ago:,.0f} seconds ago and was dropped: this server "
+                        f"{kept}.", param=param,
+                        detail={"reason": d.why, **({"kept_seconds": d.ttl_s} if d.why == "ttl" else {"kept_sessions": d.max})})
 
     def session(self, sid: str, kid: str) -> Session:
         self._sweep()
         s = self.own(self.sessions.get(sid), kid)
         if s is None:
-            raise UhpError(404, "session_not_found", "No session with that id.", param="session_id")
+            raise self.expired(sid, kid, "session_id") or UhpError(404, "session_not_found", "No session with that id.",
+                                                                   param="session_id")
         return s
 
     async def put_tool_result(self, sid: str, kid: str, body: dict) -> dict:
@@ -983,7 +1031,8 @@ class Server:
         self._sweep()
         t = self.tasks.get(rid)
         if t is None or self.own(t.session, kid) is None:
-            raise UhpError(404, "response_not_found", "No response with that id.", param="response_id")
+            raise self.expired(rid, kid, "response_id") or UhpError(404, "response_not_found", "No response with that id.",
+                                                                    param="response_id")
         return t
 
     async def cancel(self, rid: str, kid: str) -> Task:
@@ -1275,6 +1324,24 @@ def _keys_from_env(name: str) -> set[str]:
 def api_keys_from_env() -> set[str]:
     """RTH_API_KEYS (comma separated) or RTH_API_KEYS_FILE (one key per line)."""
     return _keys_from_env("RTH_API_KEYS")
+
+
+def finished_from_env() -> tuple[float, int]:
+    """RTH_FINISHED_TTL_S (seconds, default FINISHED_TTL_S) and RTH_FINISHED_MAX (sessions, default FINISHED_MAX): how long,
+    and how many, finished operator sessions are kept. ValueError, naming the variable, for one that is not a positive
+    number (a whole one for the count)."""
+    def read(name: str, default, kind):
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            return default
+        try:
+            value = kind(raw)
+        except ValueError:
+            value = 0
+        if not value > 0 or value != value or value == float("inf"):
+            raise ValueError(f"{name} is a positive {'whole number' if kind is int else 'number of seconds'}, not {raw!r}")
+        return value
+    return read("RTH_FINISHED_TTL_S", float(FINISHED_TTL_S), float), read("RTH_FINISHED_MAX", FINISHED_MAX, int)
 
 
 def operator_keys_from_env() -> set[str]:

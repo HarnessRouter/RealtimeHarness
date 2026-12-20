@@ -19,7 +19,7 @@ import sys
 from . import __version__
 from .config import ConfigError, load
 from .credentials import CredentialError, from_env
-from .uhp import Server, api_keys_from_env, create_app, operator_keys_from_env
+from .uhp import Server, api_keys_from_env, create_app, finished_from_env, operator_keys_from_env
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -41,6 +41,11 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ConfigError) as e:
         print(f"rth: {e}", file=sys.stderr)
         return 2
+    try:
+        finished_ttl_s, finished_max = finished_from_env()
+    except ValueError as e:
+        print(f"rth: {e}", file=sys.stderr)
+        return 2
     keys = api_keys_from_env()
     if not keys and not operators:
         print("rth: set RTH_API_KEYS or RTH_API_KEYS_FILE: the server answers only bearer-authenticated calls", file=sys.stderr)
@@ -56,8 +61,10 @@ def main(argv: list[str] | None = None) -> int:
 
     from . import logs
     level = logs.setup()
-    logs.line("INFO", f"serve rth={__version__} host={args.host} port={args.port} log_level={level}")
-    app = create_app(Server(harnesses, creds, keys, models=args.model, operator_keys=operators))
+    logs.line("INFO", f"serve rth={__version__} host={args.host} port={args.port} log_level={level} "
+                      f"finished_ttl_s={finished_ttl_s:g} finished_max={finished_max}")
+    app = create_app(Server(harnesses, creds, keys, models=args.model, operator_keys=operators,
+                            finished_ttl_s=finished_ttl_s, finished_max=finished_max))
     # log_config=None: the HTTP server's records go to the root logger, which logs.setup sends into the same log
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning", log_config=None)
     return 0

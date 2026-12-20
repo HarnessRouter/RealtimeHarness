@@ -404,6 +404,7 @@ this server runs (repeat it); the first is the default, `gpt-realtime-2.1` when 
 | `RTH_SERVER_URL`, `RTH_SERVER_HARNESS`, `RTH_SERVER_TOKEN` or `RTH_SERVER_TOKEN_FILE` | A HarnessRouter server's mint, in place of any provider key ([below](#behind-a-harnessrouter-server)). |
 | `RTH_ICE_SERVERS` | STUN servers for WebRTC, comma separated, for a server behind a NAT. |
 | `RTH_LOG_LEVEL` | The level of the server's own log lines: `INFO` (the default), `DEBUG`, `WARNING` or `ERROR` ([the log](#the-log)). |
+| `RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX` | How long a finished session an operator's text turn placed is kept after its last turn (seconds, default 86,400), and how many are kept at most (default 100,000). A request that names a dropped one is told so (`410 session_expired`). |
 
 ### The log
 
@@ -474,8 +475,12 @@ POST /v1/realtime/sessions        Authorization: Bearer <operator key>
   session's harness, and may bring an `upstream` of its own.
 - What an operator hands is held only while it is used: when a turn or a call ends, however it ends, the upstream's
   token and the handed MCP servers' headers are dropped. A session an operator's text turn placed stays readable
-  for 10 minutes after its last turn (at most 1,000 such sessions, the oldest dropped first), then reads as an id
-  the server never had; a session with a running turn or a call is kept.
+  for a day after its last turn (`RTH_FINISHED_TTL_S`, 86,400 seconds), and at most 100,000 such sessions are kept
+  (`RTH_FINISHED_MAX`, the oldest dropped first). A session with a running turn or a call is kept.
+- A request that names a dropped session or one of its responses gets `410 session_expired`, which says when its last
+  turn ended and which bound dropped it (`detail.reason` is `ttl` or `max`). The server remembers that for as long
+  again, by the same two bounds; after that the id reads as one it never had (`404`). To any other key a dropped
+  session is a `404` from the start, as any session of another key is.
 - From any caller without an operator key, these fields (`harness`, `upstream`, `greet`) are ignored and named in
   `metadata.ignored_fields`.
 

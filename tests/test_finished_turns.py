@@ -1,7 +1,8 @@
 """What an operator hands for one text turn or one call is held only while it runs: when it ends, however it ends,
 the upstream's token and the handed harness's MCP headers are dropped. A session an operator's text turn placed is
 then kept for a while, so its responses can still be read, and dropped by age or by count, the oldest first; a
-session with a running task or a call is never dropped, and a dropped response reads as one never had."""
+session with a running task or a call is never dropped. A dropped one, named with the key that made it, says it was
+dropped and why (410 session_expired); to any other key it reads as one never had."""
 import asyncio
 import contextlib
 
@@ -153,8 +154,8 @@ def test_finished_operator_turns_are_dropped_by_count_the_oldest_first_and_by_ag
             old = await read(ids[1:])
             return server, by_count, young, old, await read([mine], H)
     server, by_count, young, old, mine = asyncio.run(go())
-    assert by_count == [404, 200, 200]                   # a third finished session: the oldest goes
-    assert young == [200, 200] and old == [404, 404]     # the rest go FINISHED_TTL_S after their turn ended
+    assert by_count == [410, 200, 200]                   # a third finished session: the oldest goes, and says so
+    assert young == [200, 200] and old == [410, 410]     # the rest go FINISHED_TTL_S after their turn ended
     assert mine == [200]                                 # a turn on the server's own harness is kept, as before
     assert [s.harness.id for s in server.sessions.values()] == ["desk"] and not server.finished
 
@@ -192,27 +193,103 @@ def test_a_session_with_a_running_turn_or_a_call_is_never_dropped(monkeypatch):
             return while_running, once_over, call.status_code, with_a_call, after_the_call
     while_running, once_over, created, with_a_call, after_the_call = asyncio.run(go())
     assert while_running == [200, 200]                   # past every bound, and running: kept
-    assert once_over == 404                              # over: it goes
+    assert once_over == 404                              # over: it goes (a bound of 0 remembers nothing either)
     assert created == 201 and with_a_call == 200 and after_the_call == 200   # a call keeps its session, as before
 
 
-def test_a_dropped_response_reads_as_one_this_server_never_had(monkeypatch):
+OTHER_OP = "another-operator-key"
+
+
+def _reads(c, t: dict, headers):
+    """Every way a request names a session or its response: a read of each, and a turn that continues it."""
+    sid = t["metadata"]["session_id"]
+    return [c.get(f"/v1/responses/{t['id']}", headers=headers), c.get(f"/v1/sessions/{sid}", headers=headers),
+            c.post("/v1/responses", headers=headers, json={"input": "Hello", "model": MODEL, "upstream": UPSTREAM,
+                                                           "previous_response_id": t["id"]})]
+
+
+def test_a_dropped_session_says_it_ended_and_why_to_the_key_that_made_it(monkeypatch):
+    async def go():
+        async with serving(FakeRealtime([]), monkeypatch) as (c, server, now):
+            server.operator_keys.add(OTHER_OP)
+            server.api_keys.add(OTHER_OP)
+            t = (await c.post("/v1/responses", headers=HOP, json=op())).json()
+            kept = (await c.get(f"/v1/responses/{t['id']}", headers=HOP)).status_code
+            now[0] += TTL + 5
+            mine = [await r for r in _reads(c, t, HOP)]
+            theirs = [await r for r in _reads(c, t, {"Authorization": f"Bearer {OTHER_OP}"})]
+            unknown = [await r for r in _reads(c, {"id": "resp_" + "0" * 32, "metadata": {"session_id": "hsess_" + "0" * 32}},
+                                               {"Authorization": f"Bearer {OTHER_OP}"})]
+            return kept, mine, theirs, unknown
+    kept, mine, theirs, unknown = asyncio.run(go())
+    assert kept == 200
+    for r, param in zip(mine, ("response_id", "session_id", "previous_response_id")):
+        err = r.json()["error"]
+        assert (r.status_code, err["code"], err["param"]) == (410, "session_expired", param)
+        assert err["message"] == ("This session ended 86,405 seconds ago and was dropped: this server keeps a finished "
+                                  "session for 86,400 seconds after its last turn (RTH_FINISHED_TTL_S).")
+        assert err["detail"] == {"reason": "ttl", "kept_seconds": 86_400}
+    for dropped, never in zip(theirs, unknown):                      # another key: an id this server never had
+        assert dropped.status_code == never.status_code == 404 and dropped.json() == never.json()
+
+
+def test_one_dropped_by_count_says_how_many_are_kept(monkeypatch):
+    async def go():
+        async with serving(FakeRealtime([]), monkeypatch) as (c, server, now):
+            server.finished_max = 2
+            ts = [(await c.post("/v1/responses", headers=HOP, json=op())).json() for _ in range(3)]
+            return await c.get(f"/v1/responses/{ts[0]['id']}", headers=HOP)
+    r = asyncio.run(go())
+    err = r.json()["error"]
+    assert r.status_code == 410 and err["code"] == "session_expired" and err["detail"] == {"reason": "max", "kept_sessions": 2}
+    assert "keeps only the 2 most recent finished sessions (RTH_FINISHED_MAX)" in err["message"]
+
+
+def test_what_was_dropped_is_remembered_for_as_long_again_then_reads_as_never_had(monkeypatch):
     async def go():
         async with serving(FakeRealtime([]), monkeypatch) as (c, server, now):
             t = (await c.post("/v1/responses", headers=HOP, json=op())).json()
-            sid = t["metadata"]["session_id"]
-            kept = (await c.get(f"/v1/responses/{t['id']}", headers=HOP)).status_code
             now[0] += TTL
-            unknown_rid, unknown_sid = "resp_" + "0" * 32, "hsess_" + "0" * 32
-            pairs = []
-            for path in ("/v1/responses/{}", "/v1/sessions/{}"):
-                ids = (t["id"], unknown_rid) if "responses" in path else (sid, unknown_sid)
-                pairs.append([await c.get(path.format(i), headers=HOP) for i in ids])
-            pairs.append([await c.post("/v1/responses", headers=HOP, json={
-                "input": "Hello", "model": MODEL, "upstream": UPSTREAM, "previous_response_id": i}) for i in (t["id"], unknown_rid)])
-            return kept, pairs
-    kept, pairs = asyncio.run(go())
-    assert kept == 200
-    for dropped, unknown in pairs:
-        assert dropped.status_code == unknown.status_code == 404
-        assert dropped.json() == unknown.json()
+            first = (await c.get(f"/v1/responses/{t['id']}", headers=HOP)).status_code
+            now[0] += TTL - 1
+            still = (await c.get(f"/v1/responses/{t['id']}", headers=HOP)).status_code
+            now[0] += 1
+            gone = await c.get(f"/v1/responses/{t['id']}", headers=HOP)
+            return first, still, gone, server
+    first, still, gone, server = asyncio.run(go())
+    assert (first, still, gone.status_code) == (410, 410, 404) and gone.json()["error"]["code"] == "response_not_found"
+    assert not server.dropped and not server.dropped_ids
+
+
+def test_the_bounds_are_a_day_and_a_hundred_thousand_by_default_and_the_servers_to_set(monkeypatch):
+    assert (uhp.FINISHED_TTL_S, uhp.FINISHED_MAX) == (86_400, 100_000)
+    server = Server([HarnessConfig(id="desk", name="Desk")], None, {KEY})
+    assert (server.finished_ttl_s, server.finished_max) == (86_400, 100_000)
+    monkeypatch.delenv("RTH_FINISHED_TTL_S", raising=False)
+    monkeypatch.delenv("RTH_FINISHED_MAX", raising=False)
+    assert uhp.finished_from_env() == (86_400, 100_000)
+    monkeypatch.setenv("RTH_FINISHED_TTL_S", "3600")
+    monkeypatch.setenv("RTH_FINISHED_MAX", "250")
+    assert uhp.finished_from_env() == (3600, 250)
+    for name, bad in (("RTH_FINISHED_TTL_S", "0"), ("RTH_FINISHED_TTL_S", "a day"), ("RTH_FINISHED_MAX", "1.5"),
+                      ("RTH_FINISHED_MAX", "-3"), ("RTH_FINISHED_TTL_S", "nan")):
+        monkeypatch.setenv(name, bad)
+        with pytest.raises(ValueError, match=name):
+            uhp.finished_from_env()
+        monkeypatch.setenv(name, "60")
+
+
+def test_rth_serve_reads_the_bounds_and_refuses_one_that_is_not_a_number(monkeypatch, capsys):
+    import uvicorn
+
+    from realtime_harness import cli, logs
+    seen = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: seen.update(server=app.state.uhp))
+    monkeypatch.setattr(logs, "setup", lambda *a, **k: "INFO")
+    monkeypatch.setenv("RTH_OPERATOR_KEYS", "op")
+    monkeypatch.setenv("RTH_FINISHED_TTL_S", "120")
+    monkeypatch.setenv("RTH_FINISHED_MAX", "7")
+    assert cli.main(["serve"]) == 0
+    assert (seen["server"].finished_ttl_s, seen["server"].finished_max) == (120, 7)
+    monkeypatch.setenv("RTH_FINISHED_MAX", "many")
+    assert cli.main(["serve"]) == 2 and "RTH_FINISHED_MAX" in capsys.readouterr().err
