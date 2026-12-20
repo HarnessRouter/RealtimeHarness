@@ -591,7 +591,9 @@ The caller taps the answer or says it.
 - The tool takes what a task's `ask_user` takes:
   - a `choice` (several options with `multiple`, the caller's own words unless `allow_other` is false);
   - a `confirm`, a `number` (`min`, `max`, `step`) or `free_text`;
-  - or `title` and up to 8 `questions`, asked as one set.
+  - or `title` and `questions`, asked as one set.
+  - Every text, option and question goes on the screen whole, as many as the model gives. The one bound is the whole
+    ask's arguments: past 1,000,000 characters the tool is refused, and the model is told that number.
   - Never a `secret`: what the caller types would reach the model as their words.
 - The question is `realtime.input_request` {item} on the stream, in a task's `input_request` shape, with its `id`.
 - The device answers with `realtime.input_response`:

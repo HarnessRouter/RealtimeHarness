@@ -141,7 +141,7 @@ def test_the_instruction_line_is_there_only_when_the_call_can_ask():
     ({"question": "Which?", "options": ["Only one"]}, "two options"),
     ({"question": "  "}, "no question"),
     ({"question": "How many?", "kind": "number", "min": 5, "max": 1}, "min is above max"),
-    ({"questions": [{"question": f"Q{i}"} for i in range(9)]}, "at most 8"),
+    ({"question": "Which?", "description": "x" * 1_000_000}, "at most 1,000,000"),
     ({"question": "What?", "kind": "essay"}, "kind is one of"),
 ])
 def test_questions_a_call_cannot_put(args, why):
@@ -181,3 +181,36 @@ def test_answers_are_checked_by_kind():
     for asked, field in [({"question": "Notes?"}, "answer"), ({"title": "Trip", "questions": [{"question": "Where?"}, {"question": "When?"}]}, "answer")]:
         item, _ = q.ask(asked)
         assert long in q.answer({"input_request_id": item["id"], field: long})[1]
+
+
+def test_every_text_option_and_question_goes_on_the_screen_whole():
+    """Nothing the model asks with is cut or dropped: a long title, header, description, placeholder, prompt, option label
+    and option description, past every old cut, and more options and questions than the old counts."""
+    long = {k: f"{k} " + "word " * n + "END" for k, n in (("title", 1_000), ("header", 100), ("description", 5_000),
+                                                           ("placeholder", 1_000), ("question", 2_000))}
+    options = [{"label": f"Option {i} " + "label " * 100 + "END", "description": f"About {i} " + "more " * 200 + "END"}
+               for i in range(100)]
+    one = ask.question_of({**long, "options": options})
+    assert one["title"] == long["title"] and one["prompt"] == long["question"]
+    assert all(one[k] == long[k] for k in ("header", "description", "placeholder"))
+    assert [(o["label"], o["description"]) for o in one["options"]] == [(o["label"], o["description"]) for o in options]
+    assert len({o["id"] for o in one["options"]}) == 100                 # each its own id, the label shown whole
+    many = ask.question_of({"title": "Setup", "questions": [{"question": f"Question {i}: " + "why " * 300 + "END"}
+                                                             for i in range(40)]})
+    assert [q["prompt"] for q in many["questions"]] == [f"Question {i}: " + "why " * 300 + "END" for i in range(40)]
+    assert [q["id"] for q in many["questions"]] == [f"q{i + 1}" for i in range(40)]
+
+
+def test_the_tools_schema_names_no_cut_and_no_count():
+    assert "maxItems" not in json.dumps(ask.PARAMETERS) and "40" not in json.dumps(ask.PARAMETERS)
+    assert "at most" not in json.dumps(ask.function())
+
+
+def test_one_bound_on_the_whole_ask_refused_with_its_number():
+    just = {"question": "Which?", "description": "x" * (1_000_000 - len(json.dumps({"question": "Which?", "description": ""})))}
+    assert len(json.dumps(just, ensure_ascii=False)) == 1_000_000
+    assert ask.question_of(just)["description"] == just["description"]                  # at the bound: whole
+    over = {**just, "description": just["description"] + "x"}
+    with pytest.raises(ask.Refused, match="1,000,001 characters, and a question takes at most 1,000,000") as r:
+        ask.question_of(over)
+    assert r.value.param == "arguments"

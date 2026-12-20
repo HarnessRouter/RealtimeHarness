@@ -18,16 +18,18 @@ conversation. Only a harness whose owner set `ask_user: true` is given the tool.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import secrets
 
 TOOL_NAME = "ask_user"
 KINDS = ("choice", "confirm", "free_text", "number")
-TEXTS = {"title": 300, "header": 40, "description": 1000, "placeholder": 200}
-PROMPT_MAX = 4000
-QUESTIONS_MAX = 8
-OPTIONS_MAX = 32
+TEXTS = ("header", "description", "placeholder")
+# Every text, option and question the model asks with goes on the screen whole: nothing is cut and nothing is dropped. The
+# one bound is on the whole ask, so that one tool call cannot hold the server's memory: its arguments, as JSON, past this
+# many characters are refused, saying so.
+ARGUMENTS_MAX = 1_000_000
 
 INSTRUCTION = ("When the caller has to choose or confirm something, or give a number or a short answer, call ask_user: it "
                "puts the question on the caller's screen. Ask it aloud as well, in a few words, then wait: they may tap "
@@ -39,7 +41,7 @@ DESCRIPTION = ("Put a question, or a short set of them, on the caller's screen, 
 
 _QUESTION = {
     "question": {"type": "string", "description": "The question, as the caller reads it."},
-    "header": {"type": "string", "description": "A short name for it, at most 40 characters."},
+    "header": {"type": "string", "description": "A short name for it."},
     "description": {"type": "string", "description": "A helper line under the question."},
     "kind": {"type": "string", "enum": list(KINDS),
              "description": "choice when it has options, free_text when it has none, unless you say."},
@@ -55,7 +57,7 @@ _QUESTION = {
 PARAMETERS = {"type": "object", "properties": {
     **_QUESTION,
     "title": {"type": "string", "description": "A short line above the question or the set."},
-    "questions": {"type": "array", "maxItems": QUESTIONS_MAX, "description": "Several questions, asked together.",
+    "questions": {"type": "array", "description": "Several questions, asked together.",
                   "items": {"type": "object", "properties": _QUESTION, "required": ["question"]}},
 }}
 
@@ -73,8 +75,8 @@ def function() -> dict:
     return {"type": "function", "name": TOOL_NAME, "description": DESCRIPTION, "parameters": PARAMETERS}
 
 
-def _text(v, limit: int | None = None) -> str:
-    return v.strip()[:limit] if isinstance(v, str) else ""
+def _text(v) -> str:
+    return v.strip() if isinstance(v, str) else ""
 
 
 def _num(v):
@@ -91,18 +93,18 @@ def _slug(label: str, taken: set[str]) -> str:
 
 
 def _question(q: dict, where: str) -> dict:
-    prompt = _text(q.get("question") or q.get("prompt"), PROMPT_MAX)
+    prompt = _text(q.get("question") or q.get("prompt"))
     if not prompt:
         raise Refused(f"{where} has no question", "question")
     opts, taken = [], set()
-    for o in (q.get("options") or [])[:OPTIONS_MAX]:
+    for o in q.get("options") or []:
         o = {"label": o} if isinstance(o, str) else o if isinstance(o, dict) else {}
-        label = _text(o.get("label"), 200)
+        label = _text(o.get("label"))
         if not label:
             continue
-        opt = {"id": _slug(label, taken), "label": label}
-        if _text(o.get("description"), 300):
-            opt["description"] = _text(o.get("description"), 300)
+        opt = {"id": _slug(label, taken), "label": label}       # the id is the harness's own; the label is shown whole
+        if _text(o.get("description")):
+            opt["description"] = _text(o.get("description"))
         opts.append(opt)
     kind = str(q.get("kind") or ("choice" if opts else "free_text")).strip().lower()
     if kind == "secret":
@@ -115,9 +117,9 @@ def _question(q: dict, where: str) -> dict:
     if kind == "choice" and len(opts) < 2:
         raise Refused(f"{where}: a choice needs at least two options", "options")
     out = {"kind": kind, "prompt": prompt}
-    for k in ("header", "description", "placeholder"):
-        if _text(q.get(k), TEXTS[k]):
-            out[k] = _text(q.get(k), TEXTS[k])
+    for k in TEXTS:
+        if _text(q.get(k)):
+            out[k] = _text(q.get(k))
     if kind in ("choice", "confirm"):
         out["options"] = opts
     if kind == "choice":
@@ -139,11 +141,13 @@ def question_of(args: dict) -> dict:
     several. A set of one is that question."""
     if not isinstance(args, dict):
         raise Refused("the arguments are not an object", "arguments")
-    title = _text(args.get("title"), TEXTS["title"])
+    size = len(json.dumps(args, ensure_ascii=False, default=str))
+    if size > ARGUMENTS_MAX:
+        raise Refused(f"the question's arguments are {size:,} characters, and a question takes at most {ARGUMENTS_MAX:,}",
+                      "arguments")
+    title = _text(args.get("title"))
     qs = args.get("questions")
     if isinstance(qs, list) and qs:
-        if len(qs) > QUESTIONS_MAX:
-            raise Refused(f"at most {QUESTIONS_MAX} questions at once", "questions")
         made = [_question(q if isinstance(q, dict) else {}, f"question {i + 1}") for i, q in enumerate(qs)]
         if len(made) == 1:
             return {**made[0], **({"title": title} if title else {})}
