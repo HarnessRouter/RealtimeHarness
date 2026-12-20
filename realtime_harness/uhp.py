@@ -28,7 +28,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
 from . import gemini, live
-from .call import TOOL_RESULT_MAX, TYPED_MAX, AnswersAll, CallRecord, NotReady, run_call
+from .call import AnswersAll, CallRecord, NotReady, TextRefused, run_call
 from . import webrtc
 from .device import DeviceLink
 from .config import BRAIN_APIS, BRAIN_EFFORTS, ConfigError, HarnessConfig
@@ -49,12 +49,6 @@ KEEPALIVE_S = 15
 ACTED_ON = {"input", "model", "metadata", "stream", "previous_response_id", "instructions", "store",
             "background", "max_step", "timeout_seconds"}
 OPERATOR_FIELDS = {"harness", "upstream", "brain"}
-# What one text turn's input may hold. The new message is held to what a caller may type on a call (TYPED_MAX,
-# 4,000 characters); a call cuts a longer one, and a request is refused instead, as it can be told why. The
-# conversation an input carries before it (`_turn_input`) is bounded as a whole: its items are counted before any
-# is read, and its characters with the new message's.
-INPUT_ITEMS_MAX = 200
-INPUT_TEXT_MAX = 64000
 # A session an operator's text turn placed is not kept: FINISHED_TTL_S after its last turn ended, or sooner once more
 # than FINISHED_MAX such sessions are held (the oldest first), it is dropped with its responses, and a read of one
 # (GET /v1/responses/{id}) answers 404 response_not_found, as for an id this server never had. A session with a
@@ -62,7 +56,7 @@ INPUT_TEXT_MAX = 64000
 FINISHED_TTL_S = 600
 FINISHED_MAX = 1000
 # A task's result the operator puts into a live call (POST /v1/sessions/{id}/items): the tool it is the result of is named
-# as a function is; its text is cut at TOOL_RESULT_MAX characters (the answer says so); its arguments are a short JSON
+# as a function is; its text goes in whole, however long (the provider may refuse it); its arguments are a short JSON
 # object. A call takes as many as come, in the order they come, one every ITEM_INTERVAL_S seconds: one that comes sooner
 # waits for its turn, and is never refused for it (Server.put_tool_result). One that comes while
 # the device is away (the call is paused) or the call is still starting waits for it up to ITEM_WAIT_S, and one that
@@ -283,10 +277,9 @@ def _message_text(it: dict) -> str:
 TASK_ENDS = ("completed", "failed", "incomplete", "cancelled")
 
 
-def _tool_result_item(body: dict) -> tuple[str, str, str, bool, dict | None, bool]:
-    """A request's task result: the tool, the text (cut at TOOL_RESULT_MAX characters), the arguments, whether the text
-    was cut, the task it ends ({id, status}) when the request names one, and whether the model is to answer it. 422 invalid_input, naming the field, for one
-    that cannot be used."""
+def _tool_result_item(body: dict) -> tuple[str, str, str, dict | None, bool]:
+    """A request's task result: the tool, the text, the arguments, the task it ends ({id, status}) when the request names
+    one, and whether the model is to answer it. 422 invalid_input, naming the field, for one that cannot be used."""
     tool = body.get("tool")
     if not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool):
         raise UhpError(422, "invalid_input", "tool names the tool this is the result of: a lowercase letter, then at "
@@ -315,8 +308,7 @@ def _tool_result_item(body: dict) -> tuple[str, str, str, bool, dict | None, boo
     if not isinstance(respond, bool) or (task and not respond):
         raise UhpError(422, "invalid_input", "respond is false for data the model is only to know, and true (or left out) for "
                        "a result it answers; a result that ends a task is always answered.", param="respond")
-    return (tool, text[:TOOL_RESULT_MAX], arguments, len(text) > TOOL_RESULT_MAX,
-            {"id": task["id"], "status": task["status"]} if task else None, respond)
+    return tool, text, arguments, {"id": task["id"], "status": task["status"]} if task else None, respond
 
 
 def _turn_input(inp) -> tuple[list[dict], str]:
@@ -331,8 +323,6 @@ def _turn_input(inp) -> tuple[list[dict], str]:
         text = inp
         earlier: list[dict] = []
     elif isinstance(inp, list):
-        if len(inp) > INPUT_ITEMS_MAX:
-            raise UhpError(400, "invalid_input", f"input holds at most {INPUT_ITEMS_MAX} items.", param="input")
         cut = next((i + 1 for i in range(len(inp) - 1, -1, -1)
                     if isinstance(inp[i], dict) and inp[i].get("role") == "assistant"), 0)
         earlier = []
@@ -350,10 +340,6 @@ def _turn_input(inp) -> tuple[list[dict], str]:
         text = _input_text(inp[cut:])
     else:
         raise UhpError(400, "invalid_input", "input is a string or a list of input items.", param="input")
-    if len(text) > TYPED_MAX:
-        raise UhpError(400, "invalid_input", f"The new message in input is at most {TYPED_MAX} characters.", param="input")
-    if len(text) + sum(len(i["content"][0]["text"]) for i in earlier) > INPUT_TEXT_MAX:
-        raise UhpError(400, "invalid_input", f"input holds at most {INPUT_TEXT_MAX} characters in all.", param="input")
     return earlier, text
 
 
@@ -869,7 +855,8 @@ class Server:
         """A task's result into the session's live call (POST /v1/sessions/{id}/items; the route lets only an operator
         key in). The session is the key's own, or 404 as for an id this server never had. The result goes to the model
         as a tool's data (run_call's `deliver`), and this answers once it is in the call, never waiting for the model's
-        answer: `delivered`, the `call_id` it went in under, and whether its text was `truncated`. With `respond` false the
+        answer: `delivered`, the `call_id` it went in under, and `truncated`, always false: the text goes in whole. 422, in
+        the provider's words, when it will not take it. With `respond` false the
         model is given the data and no answer is asked for: it knows it from its next answer on. 422 on a model that answers
         whatever it is given (Gemini Live).
 
@@ -880,7 +867,7 @@ class Server:
         waiting when its call ends; 503 not_ready, with nothing delivered, when the device or the provider connection is not
         back within its wait, which starts with the item's turn."""
         self.session(sid, kid)
-        tool, text, arguments, truncated, task, respond = _tool_result_item(body)
+        tool, text, arguments, task, respond = _tool_result_item(body)
         call = self.calls.get(sid)
         ended = UhpError(409, "call_ended", "This session has no live call.")
         if call is None or call.status not in ("live", "paused") or call.end_reason:
@@ -890,8 +877,6 @@ class Server:
                 gap = ITEM_INTERVAL_S if respond else NOTE_INTERVAL_S
                 with contextlib.suppress(asyncio.TimeoutError):          # the pace, or the call's end if that is sooner
                     await asyncio.wait_for(call.closed.wait(), max(call.went_in[respond] + gap - self.clock(), 0))
-            if call.status == "ended" or call.end_reason:
-                raise ended
             try:
                 deliver = await self._deliverable(call)
                 # its own task: a client that goes away mid-delivery does not leave half of it sent
@@ -904,8 +889,11 @@ class Server:
             except AnswersAll:
                 raise UhpError(422, "invalid_input", "This call's model answers whatever it is given: respond cannot be false.",
                                param="respond") from None
+            except TextRefused as r:
+                raise UhpError(422, "invalid_input", f"The model's provider did not take this text: {str(r)[:300]}",
+                               param="text") from None
             call.went_in[respond] = self.clock()
-        return {"delivered": True, "call_id": call_id, "truncated": truncated}
+        return {"delivered": True, "call_id": call_id, "truncated": False}
 
     async def _deliverable(self, call: Call):
         """The running call's way in, once its device is on it: a call whose device is away (paused) or whose pipeline

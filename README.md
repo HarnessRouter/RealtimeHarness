@@ -469,7 +469,9 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   the caller's next request, spoken or typed. Not for a result that names a `task`, which is always answered, and not on Gemini Live, which
   answers whatever it is given (422).
 - `tool` names the tool the result is from: a lowercase letter, then at most 31 lowercase letters, digits or
-  underscores. `text` is the result; past 4,000 characters it is cut to 4,000 and the answer says `"truncated": true`.
+  underscores. `text` is the result, as long as it is: the model is given all of it, and `truncated` in the answer is always
+  false. One the model's provider will not take is refused with its reason, 422 on `text`. GPT-Live and Gemini Live may say so
+  only later, after the `200`: then the stream has `realtime.tool_result.refused` {call_id, name, code, message}.
   `arguments` is optional: a JSON object as a string of at most 512 characters, `"{}"` when left out.
 - The result goes to the model as a tool's data, never as a system message and never as the caller's words. On the
   OpenAI realtime wire (OpenAI, Azure OpenAI) it is a `function_call` item named `tool`, with `arguments` and a fresh
@@ -495,17 +497,17 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
 | `403` | `operator_only` | An API key, even on a call it made. |
 | `404` | `session_not_found` | No such session, or another key's, as for an id the server never had. |
 | `409` | `call_ended` | The session has no live call: it ended (also while the item waited for its turn), its device never connected, or it was never a call. |
-| `422` | `invalid_input`, with `param` | `tool`, `text` or `arguments` cannot be used. |
+| `422` | `invalid_input`, with `param` | `tool`, `text` or `arguments` cannot be used, or the model's provider did not take the text (the message has its reason). |
 | `503` | `not_ready` | Nothing was delivered: the device was away, or the provider connection was being replaced, and it was not back within 10 seconds (each). Try again. |
 
 ## The API
 
 Everything a UHP Core server serves: `/v1/uhp`, `/v1/harnesses`, `/v1/models`, `/v1/responses` in blocking,
 streaming and background modes, sessions by `previous_response_id`, and cancellation. A text turn runs on the
-same realtime model, with the same tools. Its `input` is the new message (at most 4,000 characters, what a caller
-may type on a call), and in a list of input items the user and assistant messages up to the last assistant one
-are the conversation so far, so a client can continue a conversation the server no longer holds (at most 200
-items and 64,000 characters in all). A call adds these endpoints (design §6.2):
+same realtime model, with the same tools. Its `input` is the new message, and in a list of input items the user and
+assistant messages up to the last assistant one are the conversation so far, so a client can continue a conversation the
+server no longer holds. Neither has a limit of the harness's: a turn whose input the model's provider will not take ends
+`failed`, with its reason. A call adds these endpoints (design §6.2):
 
 | Endpoint | What it does |
 |---|---|
@@ -524,7 +526,8 @@ words as the provider transcribes them, on the message `.done` then names) and `
 `.done`, `response.completed` (or `response.failed` with status `cancelled` after a barge-in),
 `realtime.task.started` {task_id, name, call_id} (a tool started a task that goes on beside the call),
 `realtime.tool_result.delivered` {call_id, name, chars, and task_id and status when the operator named the task} (a task's
-result the operator put into the call), and
+result the operator put into the call), `realtime.tool_result.refused` {call_id, name, code, message} (the model's provider
+did not take it after all), `realtime.input_text.refused` {code, message} (nor words the caller typed), and
 `realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed` or `error`. The
 device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
@@ -533,7 +536,9 @@ played.
 - `realtime.input.mute` and `realtime.input.unmute`;
 - `realtime.response.cancel` and `realtime.session.end`;
 - `realtime.input.text` {text}: words the caller typed during the call. They are answered aloud, as speech is, and
-  kept as the caller's message (`realtime.input_transcript.done` with `typed: true`).
+  kept as the caller's message (`realtime.input_transcript.done` with `typed: true`). They may be as long as the model's
+  provider takes; words it does not take get no answer, and the stream has `realtime.input_text.refused` {code, message},
+  with its reason. The call goes on.
 - `realtime.input_response`: the caller's answer to a question on their screen (below).
 
 Any other event is ignored and counted in the record.

@@ -488,7 +488,9 @@ few event types. It reuses everything else:
    `realtime.response.cancel`, `realtime.session.end`; and one is the caller's own input, as their
    speech is: `realtime.input.text` {text}, words the caller typed during the call, which the model
    answers aloud and the record keeps as the caller's message (on the stream as
-   `realtime.input_transcript.done` with `typed: true`). It widens nothing: the same caller says the
+   `realtime.input_transcript.done` with `typed: true`). They have no length limit of the harness's;
+   words the model's provider will not take come back as `realtime.input_text.refused` {code, message},
+   with its reason. It widens nothing: the same caller says the
    same thing another way. So does `realtime.input_response` {input_request_id, answer | answers}, the
    caller's tap on a question the model put on their screen (README, "A question on the caller's
    screen"). It answers only the question standing, is checked against it, and reaches the model as

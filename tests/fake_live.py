@@ -23,7 +23,7 @@ import secrets
 import uvicorn
 import websockets
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from conftest import free_port
 
@@ -37,9 +37,14 @@ def _id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(8)}"
 
 
+TOO_LONG = "Your input exceeds the context window of this model. Please adjust your input and try again."
+PIECE_TOO_LONG = "Content is over the limit of 500 tokens."
+
+
 class FakeLive:
     def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
-                 seconds: list[float] | None = None):
+                 seconds: list[float] | None = None, refuse: str = ""):
+        self.refuse = refuse                 # a piece with these words is refused, as one over the limit is
         self.utterances = list(utterances)
         self.word_s = word_s                 # seconds between the words it says: a voice slow enough to be stopped
         self.drop_after = drop_after
@@ -94,6 +99,11 @@ class FakeLive:
                     continue
                 s["sent"].append(ev)
                 t = ev.get("type")
+                if self.refuse and self.refuse in str(ev.get("content") or ""):
+                    await send({"type": "error", "client_event_id": ev.get("event_id"),
+                                "error": {"type": "invalid_request_error", "code": "string_above_max_length",
+                                          "message": PIECE_TOO_LONG}})
+                    continue
                 if t in ("session.commentary.append", "session.thinking.append", "session.instructions.append"):
                     await send({"type": t.replace(".append", ".appended"), "start_ms": 0, "end_ms": 0})
                     if t == "session.commentary.append":
@@ -133,7 +143,11 @@ class FakeLive:
 
 
 class FakeBrain:
-    def __init__(self, think_s: float = 0.0):
+    def __init__(self, think_s: float = 0.0, refuse_over: int | None = None, refuse_in_stream: bool = False,
+                 fail: int = 0):
+        self.fail, self.failed = fail, 0     # how many requests the provider cannot answer at all (HTTP 503), and has not
+        self.refuse_over = refuse_over       # an input with more characters than this is refused, as one too long is,
+        self.refuse_in_stream = refuse_in_stream     # at once (HTTP 400), or in the stream of an answer that had begun
         self.think_s = think_s               # seconds before each answer: a brain slower than the voice's sentence
         self.requests: list[dict] = []
         self.auth: list[str | None] = []
@@ -189,6 +203,13 @@ class FakeBrain:
             self.auth.append(request.headers.get("api-key") or request.headers.get("authorization"))
             if self.think_s:
                 await asyncio.sleep(self.think_s)
+            if self.failed < self.fail:
+                self.failed += 1
+                return JSONResponse({"error": {"type": "server_error", "message": "Overloaded."}}, 503, {"x-should-retry": "false"})
+            long = self.refuse_over is not None and len(json.dumps(body.get("input"))) > self.refuse_over
+            if long and not self.refuse_in_stream:
+                return JSONResponse({"error": {"type": "invalid_request_error", "code": "context_length_exceeded",
+                                               "param": "input", "message": TOO_LONG}}, 400)
             a = self._answer(self._as_chat(body))
             rid, model, n = _id("resp"), body.get("model"), [0]
 
@@ -205,6 +226,10 @@ class FakeBrain:
 
             async def stream():
                 yield ev({"type": "response.created", "response": response("in_progress", [])})
+                if long:
+                    yield ev({"type": "response.failed", "response": {**response("failed", []), "error": {
+                        "code": "invalid_prompt", "message": TOO_LONG}}})
+                    return
                 if "call" in a:
                     name, args = a["call"]
                     item = {"type": "function_call", "id": _id("fc"), "call_id": _id("call"), "name": name,

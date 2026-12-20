@@ -85,7 +85,12 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
 
     async_calls = gemini.thinks_in_background(model)
 
+    REFUSED = (1007, 1009)          # a connection closed over what was sent on it: not valid, or too big
+
     class GeminiCall(GeminiLiveLLMService):
+        _rth_on_refused = None      # (why, call_id, tool): a text the provider would not take (CallRecord.refused)
+        _rth_text = None            # the last text put in that no turn has ended since: its call_id and tool, ("", "") for typed words
+
         _rth_dropped = None
         _rth_images = None          # the image tokens of the usageMetadata being handled (Pipecat drops them)
 
@@ -158,6 +163,10 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
 
         async def _handle_connection_error(self, error: Exception) -> bool:
             logger.warning(f"{self}: the Gemini Live connection ended ({type(error).__name__}: {str(error)[:300]})")
+            # this wire has no word for a refused text: it closes the connection, and says why as it does
+            text, self._rth_text = self._rth_text, None
+            if text is not None and getattr(error, "code", None) in REFUSED and self._rth_on_refused is not None:
+                self._rth_on_refused(str(getattr(error, "details", None) or error)[:300], *text)
             self._rth_lost()
             return False                             # the call decides: resume, replace, or end
 
@@ -214,6 +223,8 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
 
         async def _handle_server_message(self, message):
             await super()._handle_server_message(message)
+            if message.server_content is not None and message.server_content.turn_complete:
+                self._rth_text = None
             if message.go_away is not None and not self._rth_leaving and not self._rth_switching:
                 self._rth_leaving = True
                 self.create_task(self._rth_go_away(_seconds(message.go_away.time_left)), "rth_go_away")
@@ -300,6 +311,7 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
                 await asyncio.sleep(0.1)
             if self._session is None or self._disconnecting:
                 return
+            self._rth_text = ("", "")
             try:
                 await self._session.send_realtime_input(text=text)
             except Exception as e:  # noqa: BLE001  # a send that fails is a dropped connection, reported as one
@@ -321,12 +333,14 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
                                                       and not self._rth_switching and not self._disconnecting),
                                              call_mod.RESULT_READY_WAIT_S):
                 raise call_mod.NotReady
+            call_id = "rth_res_" + secrets.token_hex(8)
+            self._rth_text = (call_id, name)
             try:
                 await self._session.send_realtime_input(text=TOOL_RESULT_WRAPPER + text)
             except Exception as e:  # noqa: BLE001  # a send that fails is a dropped connection, reported as one
                 await self._handle_send_error(e)
                 raise call_mod.NotReady from None
-            return "rth_res_" + secrets.token_hex(8)
+            return call_id
 
         async def _handle_msg_input_transcription(self, message):
             """The caller's words, gathered into one transcript per thing said: it is pushed once the transcript

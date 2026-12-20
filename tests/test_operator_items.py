@@ -13,7 +13,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 from conftest import free_port
-from fake_provider import FakeRealtime
+from fake_provider import TOO_LONG, FakeRealtime
 from realtime_harness import call as call_mod
 from realtime_harness import uhp as uhp_mod
 from realtime_harness.config import HarnessConfig, McpServer
@@ -159,20 +159,6 @@ def test_data_that_asks_for_no_answer_is_given_to_the_model_and_nothing_is_said(
     assert [r.get("respond") for r in rec["tool_results"]] == [False, None]
 
 
-async def _in_order(c, sid: str, items: list[dict]) -> list[tuple[int, float]]:
-    """The items sent without waiting for one another, in this order; each one's status and when its answer came."""
-    loop = asyncio.get_running_loop()
-
-    async def one(item):
-        r = await _put(c, sid, **item)
-        return r.status_code, loop.time()
-    sent = []
-    for item in items:
-        sent.append(asyncio.create_task(one(item)))
-        await asyncio.sleep(0.02)                            # the order they come in is the order they are sent in
-    return await asyncio.gather(*sent)
-
-
 def test_items_go_in_one_after_another_in_the_order_they_came_and_none_is_refused_for_its_number(mcp_url, monkeypatch):
     monkeypatch.setattr(uhp_mod, "ITEM_INTERVAL_S", 0.4)
     monkeypatch.setattr(uhp_mod, "NOTE_INTERVAL_S", 0.1)
@@ -182,18 +168,31 @@ def test_items_go_in_one_after_another_in_the_order_they_came_and_none_is_refuse
     async def go():
         fake = FakeRealtime([])
         async with serving(mcp_url, fake) as (base, server, c):
+            came, done, put = [], [], server.put_tool_result
+
+            async def counted(sid, kid, body):
+                came.append(body["text"])
+                r = await put(sid, kid, body)
+                done.append((body["tool"], asyncio.get_running_loop().time()))
+                return r
+            server.put_tool_result = counted
             p = await Phone(base).call()
-            answers = await _in_order(c, p.id, items)
+            sent = []
+            for n, item in enumerate(items, 1):              # all at once, each sent once the server has the one before it
+                sent.append(asyncio.create_task(_put(c, p.id, **item)))
+                async with asyncio.timeout(10):
+                    while len(came) < n:
+                        await asyncio.sleep(0.002)
+            answers = [r.status_code for r in await asyncio.gather(*sent)]
             rec = await p.hang_up()
-        return fake, answers, rec
-    fake, answers, rec = asyncio.run(go())
-    assert [s for s, _ in answers] == [200] * len(items)
+        return fake, answers, done, rec
+    fake, answers, done, rec = asyncio.run(go())
+    assert answers == [200] * len(items)
     outputs = [m["item"]["output"] for m in _creates(fake) if m.get("item", {}).get("type") == "function_call_output"]
     assert outputs == [i["text"] for i in items] and len(rec["tool_results"]) == len(items)
-    at = [t for _, t in answers]
-    assert at == sorted(at)                                                              # each answered when it is in
+    assert [tool for tool, _ in done] == [i["tool"] for i in items]                      # each answered when it is in
     for kind, gap in (("research", 0.4), ("screen", 0.1)):                               # and each kind keeps its pace
-        mine = [t for i, t in zip(items, at) if i["tool"] == kind]
+        mine = [at for tool, at in done if tool == kind]
         assert min(b - a for a, b in zip(mine, mine[1:])) >= gap * 0.9
 
 
@@ -279,20 +278,82 @@ def test_a_result_that_comes_while_the_model_is_answering_is_answered_once_when_
     assert [t["name"] for t in rec["tool_results"]] == ["research"]
 
 
-def test_a_result_longer_than_4000_characters_is_cut_and_the_answer_says_so(mcp_url):
+def test_a_long_result_and_long_typed_words_go_in_whole(mcp_url):
+    result, typed = "x" * 20000 + " end", "What is the weather in Tokyo? " + "y" * 20000 + " end"
+
     async def go():
         fake = FakeRealtime([])
         async with serving(mcp_url, fake) as (base, server, c):
             p = await Phone(base).call()
-            r = await _put(c, p.id, tool="research", text="x" * 4100)
+            r = await _put(c, p.id, tool="research", text=result)
             await p.answers(1)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": typed}))
+            await p.answers(2)
             rec = await p.hang_up()
         return fake, r, rec
     fake, r, rec = asyncio.run(go())
-    assert r.status_code == 200 and r.json()["truncated"] is True
-    (fco,) = [m["item"] for m in _creates(fake) if m.get("item", {}).get("type") == "function_call_output"]
-    assert fco["output"] == "x" * call_mod.TOOL_RESULT_MAX == "x" * 4000
-    assert rec["tool_results"][0]["chars"] == 4000
+    assert r.status_code == 200 and r.json()["truncated"] is False
+    items = [m["item"] for m in _creates(fake) if m.get("item")]
+    assert next(i["output"] for i in items if i["type"] == "function_call_output") == result
+    assert next(i["content"][0]["text"] for i in items if i.get("role") == "user") == typed
+    assert rec["tool_results"][0]["chars"] == len(result)
+
+
+def test_a_text_the_provider_will_not_take_is_refused_in_its_words_and_the_call_goes_on(mcp_url):
+    """The result: 422, and nothing of it stays in the conversation. The typed words: an event, and no answer is asked for.
+    Neither takes a turn of the pace, and what comes next is answered."""
+    async def go():
+        fake = FakeRealtime([], refuse_over=5000)
+        async with serving(mcp_url, fake) as (base, server, c):
+            p = await Phone(base).call()
+            refused = await _put(c, p.id, tool="research", text="x" * 6000)
+            assert server.calls[p.id].went_in == {}
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "y" * 6000}))
+            await p.until("realtime.input_text.refused")
+            creates = fake.sessions[0].get("creates", 0)
+            taken = await _put(c, p.id, tool="research", text=RESULT)
+            await p.answers(1)
+            rec = await p.hang_up()
+        return fake, p, refused, creates, taken, rec
+    fake, p, refused, creates, taken, rec = asyncio.run(go())
+    said = f"The model's provider did not take this text: {TOO_LONG}"
+    assert refused.status_code == 422
+    assert {k: refused.json()["error"][k] for k in ("code", "param", "message")} == {
+        "code": "invalid_input", "param": "text", "message": said}
+    (event,) = [e for e in p.events if e["type"] == "realtime.input_text.refused"]
+    assert (event["code"], event["message"]) == ("provider_refused", said)
+    assert creates == 0 and not [e for e in p.events if e["type"] == "error"]
+    assert taken.status_code == 200 and [r["call_id"] for r in rec["tool_results"]] == [taken.json()["call_id"]]
+    held = [i for i in fake.sessions[0]["items"] if str(i.get("type")).startswith("function_call")]
+    assert {i["call_id"] for i in held} == {taken.json()["call_id"]}          # the refused one's call was taken out again
+
+
+def test_a_result_whose_connection_goes_before_the_provider_has_it_is_not_called_delivered(mcp_url):
+    async def go():
+        fake = FakeRealtime([], drop_on_item=True)
+        async with serving(mcp_url, fake) as (base, server, c):
+            p = await Phone(base).call()
+            lost = await _put(c, p.id, tool="research", text=RESULT)
+            again = await _put(c, p.id, tool="research", text=RESULT)
+            await p.answers(1)
+            rec = await p.hang_up()
+        return fake, lost, again, rec
+    fake, lost, again, rec = asyncio.run(go())
+    assert (lost.status_code, lost.json()["error"]["code"]) == (503, "not_ready") and again.status_code == 200
+    assert [r["call_id"] for r in rec["tool_results"]] == [again.json()["call_id"]] and fake.sessions[1]["creates"] == 1
+
+
+def test_a_provider_that_says_nothing_of_an_item_has_it(mcp_url, monkeypatch):
+    monkeypatch.setattr(call_mod, "ITEM_ACK_S", 0.3)
+
+    async def go():
+        async with serving(mcp_url, FakeRealtime([], quiet_items=True)) as (base, server, c):
+            p = await Phone(base).call()
+            r = await _put(c, p.id, tool="research", text=RESULT)
+            await p.answers(1)
+            return r, await p.hang_up()
+    r, rec = asyncio.run(go())
+    assert r.status_code == 200 and len(rec["tool_results"]) == 1
 
 
 # ── who may put one in ─────────────────────────────────────────────────────────────────────────────

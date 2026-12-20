@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import re
 import secrets
 from typing import TYPE_CHECKING, Awaitable, Callable
 
@@ -52,6 +53,11 @@ BRAIN_PAIRING = ("You are the backend of a voice assistant on a call. The assist
 # and starts no hand-over. A greeting as commentary is spoken by both, so the greeting stays commentary.
 SAY_NOW = "Tell the caller now, in your own words: "
 USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voice's last count of its seconds
+# How a provider says no to a text, when the brain's request fails: the status of a request it will not take, or, in a stream
+# that had begun, words that say it is too long. Any other failure is not the text's, which stays in the conversation.
+REFUSED_STATUS = (400, 413, 422)
+TOO_LONG = re.compile(r"context.?(window|length)|too (long|large)|maximum (context|length)", re.IGNORECASE)
+LEFT_OUT = "(Left out: the model's provider would not take this text.)"
 RESULT_READY_WAIT_S = 5.0          # how long a task's result waits for a session that is being set up
 
 
@@ -106,9 +112,11 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     """The GPT-Live service for one call, with its brain, and the context the call's aggregators share."""
     from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
     from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+    from pipecat.frames.frames import LLMContextFrame
     from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.services.openai.live import events as ev
     from pipecat.services.openai.live.llm import ClientDelegation, OpenAILiveLLMService, OpenAILiveLLMSettings
+    from pipecat.utils.errors import extract_http_status_code
     from pipecat.workers.llm.backend_llm_worker import BackendLLMWorker
     from websockets.asyncio.client import connect as websocket_connect
     from websockets.exceptions import ConnectionClosed
@@ -130,22 +138,67 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                               name=f"rth-brain-{secrets.token_hex(6)}", pairing_instruction=BRAIN_PAIRING,
                               transform_output=told)
 
+    # what was put into the brain's conversation and no answered request has held yet, by an id of its own: the tool ("" for
+    # the caller's typed words) and the text; and the ones the request being answered holds
+    given: dict[str, tuple[str, str]] = {}
+    held: list[str] = []
+
     def brain_knows(call_id: str, name: str, arguments: str, text: str) -> None:
         """Data the operator put into the call, in the brain's conversation as a tool's: a call of `name` and its output,
         never a message of the caller's or an instruction. Nothing runs on it; the brain has it in its next request."""
+        given[call_id] = (name, text)
         worker.context.add_messages([
             {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "type": "function",
                                                                    "function": {"name": name, "arguments": arguments}}]},
             {"role": "tool", "tool_call_id": call_id, "content": text}])
 
+    @brain_llm.event_handler("on_before_process_frame")
+    async def brain_asked(_llm, frame):
+        if isinstance(frame, LLMContextFrame):
+            held[:] = given
+
+    @brain_llm.event_handler("on_after_process_frame")
+    async def brain_answered(_llm, frame):
+        if isinstance(frame, LLMContextFrame):      # without an error: the provider took what was new in it
+            for key in held:
+                given.pop(key, None)
+            held.clear()
+
+    push_error_frame = brain_llm.push_error_frame
+
+    async def brain_failed(error, **kw):
+        """A request of the brain's that failed. One the provider would not take would be refused again with every question
+        after it: the texts new in it are left out of the conversation, and whoever gave them is told why
+        (CallRecord.refused). After any other failure they stay."""
+        status = extract_http_status_code(error.exception) if error.exception is not None else None
+        body = getattr(error.exception, "body", None)
+        why = str((body.get("message") if isinstance(body, dict) else None) or error.error)[:300]
+        new = [k for k in held if k in given]
+        if new and (status in REFUSED_STATUS or (error.exception is None and TOO_LONG.search(error.error))):
+            for key in new:
+                name, text = given.pop(key)
+                for m in worker.context.messages:
+                    if not isinstance(m, dict):
+                        continue
+                    if m.get("tool_call_id") == key or (not name and m.get("role") == "user" and m.get("content") == text):
+                        m["content"] = LEFT_OUT
+                if llm._rth_on_refused is not None:
+                    llm._rth_on_refused(why, key if name else None, name)
+        held.clear()
+        await push_error_frame(error, **kw)
+    brain_llm.push_error_frame = brain_failed
+
     voice = "\n\n".join(p for p in ((harness.instructions or "").strip(), callers_speak(harness.languages), VOICE_NOTE) if p)
     start = said + ([{"role": "developer", "content": GREETING}] if greet else [])
+
+    pieces: dict[str, tuple[str, str]] = {}      # an item's pieces given to the voice, by event id: its call_id and tool
 
     class Live(OpenAILiveLLMService):
         _rth_seed: list[dict] | None = start       # what the next session starts from (None: the shared context)
         _rth_dropped = None
         _rth_on_greet = None
         _rth_greet = greet
+        _rth_on_refused = None                     # (why, call_id, tool): a text the provider would not take (CallRecord.refused)
         _rth_on_brain_usage = None                 # (tokens, model): one response of the brain (CallRecord.brain_usage)
         _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
         _rth_seconds = 0.0                         # what this connection's session has reported so far
@@ -220,16 +273,26 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             if not self._disconnecting and self._rth_dropped is not None:
                 asyncio.get_running_loop().create_task(self._rth_dropped())
 
-        async def _send_context_append(self, delegation_id, text: str, *, spoken: bool):
+        async def _send_context_append(self, delegation_id, text: str, *, spoken: bool, result: tuple[str, str] | None = None):
             if spoken and self._rth_quiet:
                 if not self._rth_resume:
                     return                        # the answer the caller stopped, come late: it is not said
                 self._rth_quiet = self._rth_resume = False      # what the caller asked next: the voice is heard again
-            if delegation_id is not None or not spoken or text == GREETING:
+            if delegation_id is not None or text == GREETING or (not spoken and result is None):
                 await super()._send_context_append(delegation_id, text, spoken=spoken)
                 return
             for chunk in chunks(text):
-                await self.send_client_event(ev.SessionInstructionsAppendEvent(delegation_id=None, content=SAY_NOW + chunk))
+                piece = (ev.SessionInstructionsAppendEvent(delegation_id=None, content=SAY_NOW + chunk) if spoken else
+                         ev.SessionThinkingAppendEvent(delegation_id=None, content=chunk))
+                if result is not None:
+                    pieces[piece.event_id] = result
+                await self.send_client_event(piece)
+
+        async def _handle_evt_error(self, evt):
+            result = pieces.pop(evt.client_event_id or evt.error.client_event_id or "", None)
+            if result is not None and self._rth_on_refused is not None:      # the voice does not have this piece of it
+                self._rth_on_refused(str(evt.error.message or evt.error.code)[:300], *result)
+            await super()._handle_evt_error(evt)
 
         async def _report_usage(self, usage):
             """The voice's seconds, as the wire counts them: each report is the session's total so far."""
@@ -313,7 +376,9 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 await asyncio.sleep(0.1)
             else:
                 return
-            await self._backend_session.send(f"The caller typed: {text}")
+            request = f"The caller typed: {text}"
+            given["typed_" + secrets.token_hex(8)] = ("", request)
+            await self._backend_session.send(request)
 
         async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}", respond: bool = True) -> str:
             """A task's result the operator put into the call: the voice is told to say it, in its own words, as the
@@ -330,7 +395,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             call_id = "rth_res_" + secrets.token_hex(8)
             brain_knows(call_id, name, arguments, text)
             about = "A result for the caller" if respond else "For this call to know, not said by the caller"
-            await self._send_context_append(None, f"{about}, from {name}: {text}", spoken=respond)
+            await self._send_context_append(None, f"{about}, from {name}: {text}", spoken=respond, result=(call_id, name))
             return call_id
 
     settings = OpenAILiveLLMSettings(model=first.model, voice=harness.voice or None, system_instruction=voice)

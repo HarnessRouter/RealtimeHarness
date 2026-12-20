@@ -62,10 +62,14 @@ def _text(turn: dict) -> str:
     return " ".join(x for x in out if x)
 
 
+TOO_LONG = "The input token count exceeds the maximum number of tokens allowed."
+
+
 class FakeGemini:
     def __init__(self, utterances: list[str] | None = None, drop_after: int | None = None, resumable: bool = True,
                  go_away_after: int | None = None, setup_delay: float = 0.0, late_transcript: bool = False,
-                 barge_in: bool = False, usage_extra: dict | None = None, call_ids: bool = True):
+                 barge_in: bool = False, usage_extra: dict | None = None, call_ids: bool = True, refuse_over: int | None = None):
+        self.refuse_over = refuse_over            # a text with more characters than this closes the connection, with why
         self.setup_delay, self.late_transcript, self.barge_in = setup_delay, late_transcript, barge_in
         self.usage_extra = dict(usage_extra or {})
         self.call_ids = call_ids
@@ -122,6 +126,9 @@ class FakeGemini:
                 elif "realtimeInput" in m:
                     conn["realtime_inputs"] = conn.get("realtime_inputs", 0) + 1
                     typed = m["realtimeInput"].get("text")
+                    if typed and self.refuse_over is not None and len(typed) > self.refuse_over:
+                        await ws.close(1007, TOO_LONG)
+                        return
                     if typed:                          # realtime text input: the caller's turn, answered as speech is
                         conn["typed"] = conn.get("typed", []) + [typed]
                         conn["turns"].append({"role": "user", "parts": [{"text": typed}]})

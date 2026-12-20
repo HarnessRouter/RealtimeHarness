@@ -177,3 +177,7 @@ def test_answers_are_checked_by_kind():
     assert replaced["id"] == first["id"] and q.pending["id"] == second["id"]
     item, _ = q.ask({"title": "Trip", "questions": [{"question": "Where?"}, {"question": "When?"}]})
     assert "in their own words, not one by one" in q.answer({"input_request_id": item["id"], "answer": "Rome in May"})[1]
+    long = "word " * 2000 + "end"                                  # the caller's own words, all of them
+    for asked, field in [({"question": "Notes?"}, "answer"), ({"title": "Trip", "questions": [{"question": "Where?"}, {"question": "When?"}]}, "answer")]:
+        item, _ = q.ask(asked)
+        assert long in q.answer({"input_request_id": item["id"], field: long})[1]
