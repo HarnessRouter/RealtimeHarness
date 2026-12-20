@@ -282,14 +282,23 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 return
             await self._backend_session.send(f"The caller typed: {text[:APPEND_MAX]}")
 
-        async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}") -> str:
+        async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}", respond: bool = True) -> str:
             """A task's result the operator put into the call: the voice is told to say it, in its own words, as the
             result of `name` (SAY_NOW). Returns a fresh call_id (`rth_res_…`) for the record. Raises NotReady, having sent
-            nothing, when no session is ready within RESULT_READY_WAIT_S."""
-            self._rth_resume = self._rth_quiet
+            nothing, when no session is ready within RESULT_READY_WAIT_S.
+
+            With `respond` false it is data the call is only to know, and nothing is said: the voice keeps it to itself
+            (its thinking), and the brain reads it with the caller's next request (the hand-over's transcript)."""
+            if respond:
+                self._rth_resume = self._rth_quiet
             if not await self._rth_ready():
                 raise NotReady
             call_id = "rth_res_" + secrets.token_hex(8)
+            if not respond:
+                note = f"For this call to know, not said by the caller, from {name}: {text[:APPEND_MAX]}"
+                await self._send_context_append(None, note, spoken=False)
+                self._transcript_fragments.append({"role": "user", "content": note + "\n"})
+                return call_id
             await self._send_context_append(None, f"A result for the caller, from {name}: {text[:APPEND_MAX]}",
                                             spoken=True)
             return call_id

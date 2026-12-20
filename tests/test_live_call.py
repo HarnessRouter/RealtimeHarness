@@ -362,3 +362,39 @@ def test_a_typed_turn_on_a_gpt_live_harness_runs_on_its_brain_with_the_tools_and
     assert again["status"] == "completed"
     carried = json.dumps(brain.requests[-1]["input"])
     assert "What is the weather in Tokyo?" in carried and '"function_call_output"' in carried
+
+
+def test_data_the_call_is_only_to_know_is_not_said_and_the_brain_reads_it_with_the_next_request(mcp_url):
+    """respond false on GPT-Live: the voice keeps the data to itself and says nothing; the brain reads it with the
+    caller's next request."""
+    fake, brain = FakeLive(["What is the weather in Paris?"]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = OperatorPhone(base)
+            async with httpx.AsyncClient() as c:
+                s = (await c.post(f"{base}/v1/realtime/sessions", headers=OPH, json={"model": MODEL})).json()
+            p.id, p.url = s["id"], s["connect"]["url"]
+            p._follow = asyncio.create_task(p._stream())
+            await p.connect(s["connect"]["token"])
+            await p.until("realtime.session.live")
+            async with httpx.AsyncClient() as c:
+                r = await c.post(f"{base}/v1/sessions/{p.id}/items", headers=OPH,
+                                 json={"tool": "screen", "text": "The caller opened the forecast page.", "respond": False})
+            await asyncio.sleep(1.0)
+            quiet = [e for e in p.events if e["type"] == "realtime.output_transcript.delta"]
+            await p.say()
+            await p.answers(1)
+            await p.ws.close(code=1000)
+            await asyncio.wait_for(p._follow, 10)
+            return r, quiet
+    r, quiet = asyncio.run(go())
+    assert r.status_code == 200 and r.json()["delivered"] is True
+    assert quiet == []                                                 # nothing was said for it
+    sent = fake.sessions[0]["sent"]
+    thought = [e for e in sent if e["type"] == "session.thinking.append"]
+    assert thought and "The caller opened the forecast page." in thought[0]["content"]
+    assert not [e for e in sent if e["type"] in ("session.instructions.append", "session.commentary.append")
+                and "forecast page" in e["content"]]
+    assert "The caller opened the forecast page." in json.dumps(brain.requests[0]["input"])
+

@@ -27,7 +27,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
 from . import gemini, live
-from .call import TOOL_RESULT_MAX, TYPED_MAX, CallRecord, NotReady, run_call
+from .call import TOOL_RESULT_MAX, TYPED_MAX, AnswersAll, CallRecord, NotReady, run_call
 from . import webrtc
 from .device import DeviceLink
 from .config import BRAIN_APIS, BRAIN_EFFORTS, ConfigError, HarnessConfig
@@ -69,6 +69,10 @@ TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 ITEM_ARGUMENTS_MAX = 512
 ITEMS_PER_CALL = 6
 ITEM_INTERVAL_S = 2.0
+# Data the model is only to know (`respond` false: what changed on the caller's screen, say) is not a result: it asks for no
+# answer, so it has a count and a pace of its own and takes none of a result's.
+NOTES_PER_CALL = 60
+NOTE_INTERVAL_S = 0.5
 ITEM_WAIT_S = 10.0
 STATUS_HTTP = {"invalid_request_error": 400, "authentication_error": 401, "permission_error": 403,
                "rate_limit_error": 429, "harness_error": 500, "server_error": 500}
@@ -166,6 +170,7 @@ class Call:
     # the running call's way in for a task's result (run_call's `attach`): set while it runs, None before and after
     deliver: Callable[[str, str, str], Awaitable[str]] | None = None
     items_at: list[float] = field(default_factory=list)   # when each task's result was taken for it (Server.clock)
+    notes_at: list[float] = field(default_factory=list)   # and each piece of data that asks for no answer
     greet: bool = False                           # the model speaks first (an operator's `greet`)
 
     def publish(self, ev: dict) -> None:
@@ -276,9 +281,9 @@ def _message_text(it: dict) -> str:
 TASK_ENDS = ("completed", "failed", "incomplete", "cancelled")
 
 
-def _tool_result_item(body: dict) -> tuple[str, str, str, bool, dict | None]:
+def _tool_result_item(body: dict) -> tuple[str, str, str, bool, dict | None, bool]:
     """A request's task result: the tool, the text (cut at TOOL_RESULT_MAX characters), the arguments, whether the text
-    was cut, and the task it ends ({id, status}) when the request names one. 422 invalid_input, naming the field, for one
+    was cut, the task it ends ({id, status}) when the request names one, and whether the model is to answer it. 422 invalid_input, naming the field, for one
     that cannot be used."""
     tool = body.get("tool")
     if not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool):
@@ -304,8 +309,12 @@ def _tool_result_item(body: dict) -> tuple[str, str, str, bool, dict | None]:
                                  and task.get("status") in TASK_ENDS):
         raise UhpError(422, "invalid_input", "task is the task this result ends: its id, and its status, one of "
                        f"{', '.join(TASK_ENDS)}.", param="task")
+    respond = body.get("respond", True)
+    if not isinstance(respond, bool) or (task and not respond):
+        raise UhpError(422, "invalid_input", "respond is false for data the model is only to know, and true (or left out) for "
+                       "a result it answers; a result that ends a task is always answered.", param="respond")
     return (tool, text[:TOOL_RESULT_MAX], arguments, len(text) > TOOL_RESULT_MAX,
-            {"id": task["id"], "status": task["status"]} if task else None)
+            {"id": task["id"], "status": task["status"]} if task else None, respond)
 
 
 def _turn_input(inp) -> tuple[list[dict], str]:
@@ -858,32 +867,39 @@ class Server:
         """A task's result into the session's live call (POST /v1/sessions/{id}/items; the route lets only an operator
         key in). The session is the key's own, or 404 as for an id this server never had. The result goes to the model
         as a tool's data (run_call's `deliver`), and this answers once it is in the call, never waiting for the model's
-        answer: `delivered`, the `call_id` it went in under, and whether its text was `truncated`.
+        answer: `delivered`, the `call_id` it went in under, and whether its text was `truncated`. With `respond` false the
+        model is given the data and no answer is asked for: it knows it from its next answer on. 422 on a model that answers
+        whatever it is given (Gemini Live).
 
         409 call_ended for a session with no live call (ended, still connecting, or never a call); 429 rate_limited
-        past ITEMS_PER_CALL or ITEM_INTERVAL_S; 503 not_ready, with nothing delivered, when the device or the provider
+        past ITEMS_PER_CALL or ITEM_INTERVAL_S (NOTES_PER_CALL, NOTE_INTERVAL_S without an answer); 503 not_ready, with nothing delivered, when the device or the provider
         connection is not back within its wait."""
         self.session(sid, kid)
-        tool, text, arguments, truncated, task = _tool_result_item(body)
+        tool, text, arguments, truncated, task, respond = _tool_result_item(body)
         call = self.calls.get(sid)
         if call is None or call.status not in ("live", "paused") or call.end_reason:
             raise UhpError(409, "call_ended", "This session has no live call.")
-        now, taken = self.clock(), call.items_at
-        if len(taken) >= ITEMS_PER_CALL or (taken and now - taken[-1] < ITEM_INTERVAL_S):
-            raise UhpError(429, "rate_limited", f"A call takes at most {ITEMS_PER_CALL} results, at most one every "
-                           f"{ITEM_INTERVAL_S:g} seconds.", etype="rate_limit_error",
-                           detail={"max_per_call": ITEMS_PER_CALL, "min_interval_seconds": ITEM_INTERVAL_S})
+        now, taken = self.clock(), call.items_at if respond else call.notes_at
+        most, gap = (ITEMS_PER_CALL, ITEM_INTERVAL_S) if respond else (NOTES_PER_CALL, NOTE_INTERVAL_S)
+        if len(taken) >= most or (taken and now - taken[-1] < gap):
+            raise UhpError(429, "rate_limited", f"A call takes at most {most} {'results' if respond else 'pieces of data'}, "
+                           f"at most one every {gap:g} seconds.", etype="rate_limit_error",
+                           detail={"max_per_call": most, "min_interval_seconds": gap})
         taken.append(now)              # held at once, so two at the same moment cannot both pass; given back if not delivered
         try:
             deliver = await self._deliverable(call)
             # its own task: a client that goes away mid-delivery does not leave half of it sent
-            call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments, task)))
+            call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments, task, respond)))
         except NotReady:
             taken.remove(now)
             if call.status == "ended" or call.end_reason:
                 raise UhpError(409, "call_ended", "This session has no live call.") from None
             raise UhpError(503, "not_ready", "The call is not ready to take it; nothing was delivered.",
                            etype="server_error") from None
+        except AnswersAll:
+            taken.remove(now)
+            raise UhpError(422, "invalid_input", "This call's model answers whatever it is given: respond cannot be false.",
+                           param="respond") from None
         except Exception:
             taken.remove(now)
             raise
