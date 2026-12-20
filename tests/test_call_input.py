@@ -7,6 +7,7 @@ import json
 import pytest
 
 from fake_provider import FakeRealtime
+from realtime_harness.call import SEED_PART
 from test_call_from_a_server import GIVEN, HOP, UPSTREAM, H, _app
 from test_greet import HISTORY
 from test_operator_items import OP, serving
@@ -21,6 +22,18 @@ def _items(session: dict) -> list[tuple[str, str]]:
             if m["type"] == "conversation.item.create"]
 
 
+def _messages(items: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Consecutive items of one role, joined: a long message goes in parts of at most SEED_PART characters."""
+    out: list[tuple[str, str]] = []
+    for role, text in items:
+        assert len(text) <= SEED_PART
+        if out and out[-1][0] == role:
+            out[-1] = (role, out[-1][1] + text)
+        else:
+            out.append((role, text))
+    return out
+
+
 def test_a_call_starts_with_its_input_as_messages_and_not_as_instructions(mcp_url):
     async def go():
         fake = FakeRealtime([])
@@ -32,7 +45,8 @@ def test_a_call_starts_with_its_input_as_messages_and_not_as_instructions(mcp_ur
     fake, rec = asyncio.run(go())
     sent = fake.sessions[0]["sent"]
     kinds = [m["type"] for m in sent]
-    assert _items(fake.sessions[0]) == [("user", LONG.strip()), ("assistant", "I have read it.")]      # whole, in order
+    assert len(_items(fake.sessions[0])) == 7                                     # the long message in six parts
+    assert _messages(_items(fake.sessions[0])) == [("user", LONG.strip()), ("assistant", "I have read it.")]    # whole, in order
     assert kinds.index("session.update") < kinds.index("conversation.item.create") < kinds.index("response.create")
     assert "account says" not in json.dumps([m for m in sent if m["type"] == "session.update"])
     # nobody said it in the call: it is in no turn of the record
@@ -51,13 +65,13 @@ def test_a_replaced_provider_connection_starts_with_it_again(mcp_url):
         return fake
     fake = asyncio.run(go())
     assert fake.connections == 2
-    assert _items(fake.sessions[1])[:2] == [("user", LONG.strip()), ("assistant", "I have read it.")]
+    assert _messages(_items(fake.sessions[1])[:7])[:2] == [("user", LONG.strip()), ("assistant", "I have read it.")]
 
 
 def test_a_message_the_provider_refuses_ends_the_call_with_its_reason(mcp_url):
     """The model would go on without what the call was started with, and nobody would hear so."""
     async def go():
-        fake = FakeRealtime(["What is the weather in Paris?"], refuse_over=50_000)
+        fake = FakeRealtime(["What is the weather in Paris?"], refuse_over=10_000)       # one part is refused
         async with serving(mcp_url, fake) as (base, _server, _):
             p = await _greeting_call_with_input(base, TALK)
             await p.until("realtime.session.ended")

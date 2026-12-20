@@ -62,6 +62,11 @@ ANSWER_WAIT_S = 20.0
 # A provider connection that drops mid-call is replaced this many times per call (design §9 item 2), each new
 # one seeded with what was said so far; after that the call ends with reason `provider_closed`.
 MAX_PROVIDER_RECONNECTS = 2
+# characters of one earlier message in one conversation item; a longer one goes as consecutive items of the same role.
+# The provider takes 256,000 characters in an item (measured on gpt-realtime-2.1, 2026-12-20), so no server sending a
+# call's earlier messages needs to know that limit.
+SEED_PART = 20_000
+
 # A provider that keeps the session across connections (Gemini Live: it closes a connection after about ten
 # minutes, and the session resumes on a new one) is resumed this many times per call at most: a 30-minute call
 # needs three, and the rest are for connections that drop early.
@@ -475,6 +480,24 @@ class _ResponseUsageTap:
         return message
 
 
+def seed_parts(text: str, most: int = SEED_PART) -> list[str]:
+    """`text` in consecutive parts of at most `most` characters that join back to it, each cut after a line's end, else a
+    sentence's, else a space, where one falls in the part's second half."""
+    parts: list[str] = []
+    while len(text) > most:
+        cut = 0
+        for mark in ("\n", ". ", " "):
+            at = text.rfind(mark, most // 2, most)
+            if at >= 0:
+                cut = at + len(mark)
+                break
+        cut = cut or most
+        parts.append(text[:cut])
+        text = text[cut:]
+    parts.append(text)
+    return parts
+
+
 def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Connection]]", greet: bool = False):
     """The provider's realtime service as this harness runs it:
 
@@ -528,11 +551,12 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             seed, self._rth_seed = self._rth_seed, []
             for m in seed:
                 kind = "output_text" if m["role"] == "assistant" else "input_text"
-                item = ev.ConversationItem(type="message", role=m["role"], content=[ev.ItemContent(type=kind, text=m["content"])])
-                self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
-                create = ev.ConversationItemCreateEvent(item=item)
-                self._rth_setups = self._rth_setups | {create.event_id}      # refused, the model would not know what came before
-                await self.send_client_event(create)
+                for part in seed_parts(m["content"]):         # a long message as consecutive items, in order
+                    item = ev.ConversationItem(type="message", role=m["role"], content=[ev.ItemContent(type=kind, text=part)])
+                    self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
+                    create = ev.ConversationItemCreateEvent(item=item)
+                    self._rth_setups = self._rth_setups | {create.event_id}      # refused, the model would not know what came before
+                    await self.send_client_event(create)
             await super()._handle_evt_session_updated(evt)
             if self._rth_greet:
                 # configured and seeded: the model speaks first, from its instructions and the earlier messages, with
