@@ -9,6 +9,7 @@ A harness file (YAML) holds one harness or a list of them:
     languages: [en-US]             # what callers speak; left out, the provider detects it
     tool_timeout_seconds: 10
     max_call_minutes: 20
+    when_context_is_full: end_call # or drop_oldest: what happens when the model's context fills
     mcp_servers:
       - name: orders
         url: https://orders.example/mcp
@@ -36,6 +37,10 @@ import yaml
 DEFAULT_TOOL_TIMEOUT_S = 10            # design §13 decision 7, from the Azure measurements in §1.7
 DEFAULT_MAX_CALL_MINUTES = 30
 DEFAULT_VOICE = "marin"
+# What a call does when the model's context fills (HarnessConfig.when_context_is_full): `end_call` (the default) asks the
+# provider to drop nothing, so a call whose context is full ends, with reason `context_full`; `drop_oldest` lets the
+# provider drop the oldest of the conversation to go on, and the record says dropping was allowed.
+CONTEXT_FULL = ("end_call", "drop_oldest")
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -92,6 +97,11 @@ class HarnessConfig:
     disabled_tools: list[str] = field(default_factory=list)
     tool_timeout_seconds: float = DEFAULT_TOOL_TIMEOUT_S
     max_call_minutes: float = DEFAULT_MAX_CALL_MINUTES
+    # what a call does when the model's context fills: one of CONTEXT_FULL. `end_call` never lets the provider drop part
+    # of the conversation: OpenAI's truncation is "disabled" and Gemini's context window compression is off, and the
+    # call ends with reason `context_full` when the provider says the context is full. `drop_oldest` lets it: OpenAI
+    # truncates the oldest turns ("auto") and Gemini compresses with a sliding window
+    when_context_is_full: str = "end_call"
     default_model: str = ""
     # the provider's model (on Azure, the deployment) that transcribes the caller's speech for the record;
     # empty leaves the provider session's own setting
@@ -135,11 +145,17 @@ class HarnessConfig:
         minutes = float(d.get("max_call_minutes") or DEFAULT_MAX_CALL_MINUTES)
         if timeout <= 0 or minutes <= 0:
             raise ConfigError(f"harness {hid!r}: tool_timeout_seconds and max_call_minutes are positive")
+        full = d.get("when_context_is_full")
+        if full is None or full == "":
+            full = "end_call"
+        if full not in CONTEXT_FULL:
+            raise ConfigError(f"harness {hid!r}: when_context_is_full is {CONTEXT_FULL[0]!r} or {CONTEXT_FULL[1]!r}, "
+                              f"not {full!r}")
         return cls(id=hid, name=str(d.get("name") or hid), instructions=str(d.get("instructions") or ""),
                    voice=str(d.get("voice") or DEFAULT_VOICE),
                    mcp_servers=[McpServer.from_dict(s, env) for s in d.get("mcp_servers") or []],
                    disabled_tools=[str(t) for t in d.get("disabled_tools") or []],
-                   tool_timeout_seconds=timeout, max_call_minutes=minutes,
+                   tool_timeout_seconds=timeout, max_call_minutes=minutes, when_context_is_full=full,
                    default_model=str(d.get("default_model") or ""),
                    transcription_model=str(d.get("transcription_model") or ""),
                    languages=languages_of(d.get("languages"), hid), brain_model=brain, brain_api=api,
@@ -184,7 +200,7 @@ def languages_of(value, hid: str = "") -> list[str]:
         if not code:
             continue
         if len(code) > MAX_LANGUAGE_CODE or not _LANGUAGE.fullmatch(code):
-            raise ConfigError(f"harness {hid!r}: {code[:40]!r} is not a language code such as en-US or es")
+            raise ConfigError(f"harness {hid!r}: {code!r} is not a language code such as en-US or es")
         if code not in seen:
             seen.add(code)
             out.append(code)

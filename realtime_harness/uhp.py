@@ -49,25 +49,28 @@ KEEPALIVE_S = 15
 ACTED_ON = {"input", "model", "metadata", "stream", "previous_response_id", "instructions", "store",
             "background", "max_step", "timeout_seconds"}
 OPERATOR_FIELDS = {"harness", "upstream", "brain"}
-# A session an operator's text turn placed is not kept: FINISHED_TTL_S after its last turn ended, or sooner once more
-# than FINISHED_MAX such sessions are held (the oldest first), it is dropped with its responses, and a read of one
-# (GET /v1/responses/{id}) answers 404 response_not_found, as for an id this server never had. A session with a
-# running task or a call is never dropped.
-FINISHED_TTL_S = 600
-FINISHED_MAX = 1000
+# A session an operator's text turn placed is not kept for ever: FINISHED_TTL_S seconds after its last turn ended, or
+# sooner once more than FINISHED_MAX such sessions are held (the oldest first), it is dropped with its responses. Both are
+# the server's to set (RTH_FINISHED_TTL_S, RTH_FINISHED_MAX). A request that names a dropped session or one of its
+# responses, with the key that made it, is told so (410 session_expired), with which bound dropped it; the server remembers
+# that for as long again (the same two bounds), and only then does the id read as one it never had. Any other key gets the
+# 404 of an id this server never had, as before. A session with a running task or a call is never dropped.
+FINISHED_TTL_S = 86_400
+FINISHED_MAX = 100_000
 # A task's result the operator puts into a live call (POST /v1/sessions/{id}/items): the tool it is the result of is named
-# as a function is; its text goes in whole, however long (the provider may refuse it); its arguments are a short JSON
-# object. A call takes as many as come, in the order they come, one every ITEM_INTERVAL_S seconds: one that comes sooner
-# waits for its turn, and is never refused for it (Server.put_tool_result). One that comes while
-# the device is away (the call is paused) or the call is still starting waits for it up to ITEM_WAIT_S, and one that
-# comes while the provider's connection is being replaced waits for that too (call.RESULT_READY_WAIT_S).
+# as a function is; its text goes in whole, however long (the provider may refuse it); its arguments are a JSON object of
+# at most ITEM_ARGUMENTS_MAX characters, the one bound, so that one request cannot hold the server's memory: past it the
+# request is refused, saying so. A call takes as many as come, in the order they come, one every ITEM_INTERVAL_S seconds: one that comes sooner
+# waits for its turn, and is never refused for it (Server.put_tool_result). One that comes while the device is away (the
+# call is paused), the call is still starting, or the provider's connection is being replaced waits for it for as long as
+# the call lasts, never on a timer; one still waiting when the call ends gets 409 call_ended, and the call's record counts
+# it (undelivered.results).
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
-ITEM_ARGUMENTS_MAX = 512
+ITEM_ARGUMENTS_MAX = 1_000_000
 ITEM_INTERVAL_S = 2.0
 # Data the model is only to know (`respond` false: what changed on the caller's screen, say) is not a result: it asks for no
 # answer, so it has a pace of its own: one straight after a result, or before it, waits for nothing but its place.
 NOTE_INTERVAL_S = 0.5
-ITEM_WAIT_S = 10.0
 STATUS_HTTP = {"invalid_request_error": 400, "authentication_error": 401, "permission_error": 403,
                "rate_limit_error": 429, "harness_error": 500, "server_error": 500}
 
@@ -116,6 +119,18 @@ def matching_key(token: str, keys) -> str | None:
         if hmac.compare_digest(given, k.encode("utf-8")):
             found = k
     return found
+
+
+@dataclass
+class Dropped:
+    """A finished session the server dropped (Server._sweep), as it is remembered: whose it was, why, and its ids."""
+    key_id: str
+    why: str                    # ttl | max
+    ended_at: float             # when its last turn ended (Server.clock)
+    dropped_at: float
+    ids: list[str]              # the session's id, then its responses'
+    ttl_s: float                # the bounds in force when it was dropped
+    max: int
 
 
 @dataclass
@@ -168,6 +183,7 @@ class Call:
     # when the last one went in (Server.clock), by `respond`: a result, and data that asks for no answer
     went_in: dict[bool, float] = field(default_factory=dict)
     greet: bool = False                           # the model speaks first (an operator's `greet`)
+    waiting_items: int = 0                        # tasks' results in put_tool_result that have not gone in yet
     started: float = 0.0                          # when the call began to run (time.monotonic), for the log's minutes
 
     def publish(self, ev: dict) -> None:
@@ -291,9 +307,12 @@ def _tool_result_item(body: dict) -> tuple[str, str, str, dict | None, bool]:
     arguments = body.get("arguments")
     if arguments is None:
         arguments = "{}"
-    if not isinstance(arguments, str) or len(arguments) > ITEM_ARGUMENTS_MAX:
-        raise UhpError(422, "invalid_input", f"arguments is a JSON object, as a string of at most {ITEM_ARGUMENTS_MAX} "
-                       "characters.", param="arguments")
+    if not isinstance(arguments, str):
+        raise UhpError(422, "invalid_input", "arguments is a JSON object, as a string.", param="arguments")
+    if len(arguments) > ITEM_ARGUMENTS_MAX:
+        raise UhpError(422, "invalid_input", f"arguments is a JSON object, as a string of at most {ITEM_ARGUMENTS_MAX:,} "
+                       f"characters; this one is {len(arguments):,}.", param="arguments",
+                       detail={"max_chars": ITEM_ARGUMENTS_MAX, "chars": len(arguments)})
     try:
         parsed = json.loads(arguments)
     except ValueError:
@@ -367,7 +386,8 @@ def _turn_input(inp) -> tuple[list[dict], str]:
 
 class Server:
     def __init__(self, harnesses: list[HarnessConfig], credentials: Credentials | None, api_keys: set[str],
-                 models: list[str] | None = None, operator_keys: set[str] | None = None):
+                 models: list[str] | None = None, operator_keys: set[str] | None = None,
+                 finished_ttl_s: float | None = None, finished_max: int | None = None):
         # An operator key is the key of a server this harness works for (HarnessRouter). It is an API key
         # that may also hand a call or a text turn its configuration and its provider connection (_place); a
         # server with one needs no harness of its own.
@@ -385,7 +405,12 @@ class Server:
         self.tokens: dict[str, str] = {}                     # connect token -> session id
         # expiring sessions with nothing running and no call, by when their last turn ended, the oldest first
         self.finished: OrderedDict[str, float] = OrderedDict()
-        self.finished_ttl_s, self.finished_max, self.clock = FINISHED_TTL_S, FINISHED_MAX, time.monotonic
+        self.finished_ttl_s = float(FINISHED_TTL_S if finished_ttl_s is None else finished_ttl_s)
+        self.finished_max = int(FINISHED_MAX if finished_max is None else finished_max)
+        self.clock = time.monotonic
+        # what was dropped, by session id, oldest first: (the key that made it, why, when, its session and response ids)
+        self.dropped: OrderedDict[str, Dropped] = OrderedDict()
+        self.dropped_ids: dict[str, str] = {}               # a dropped session's id or response id -> the session's id
 
     # ── discovery ────────────────────────────────────────────────────────────────────────────
     def discovery(self) -> dict:
@@ -642,7 +667,8 @@ class Server:
                     break
         session = self.own(session, kid)
         if session is None:
-            raise UhpError(404, "response_not_found", "No response with that id.", param="previous_response_id")
+            raise self.expired(prev, kid, "previous_response_id") or UhpError(
+                404, "response_not_found", "No response with that id.", param="previous_response_id")
         if meta.get("harness_id") and str(meta["harness_id"]) != harness_id(session.harness):
             raise UhpError(409, "harness_mismatch", "That response belongs to another harness.", param="metadata.harness_id")
         return session
@@ -826,14 +852,20 @@ class Server:
             call.credentials.forget()
         if call.session.handed:
             _drop_secrets(call.session.harness)
+        # what never reached the model because the call ended first: typed words and held audio (counted by the call),
+        # and the tasks' results still waiting here, each of which is answered 409 call_ended
+        undelivered = call.record.undelivered
+        undelivered["results"] += call.waiting_items
         call.record.event({"type": "realtime.session.ended", "reason": reason,
-                           "ignored_device_events": call.record.ignored_device_events})
+                           "ignored_device_events": call.record.ignored_device_events, "undelivered": dict(undelivered)})
         u = call.record.call_usage or {}
         numbers = " ".join(f"{k}={u[k]}" for k in ("voice_seconds", "input_tokens", "output_tokens", "cache_read_tokens")
                            if isinstance(u.get(k), (int, float)))
         minutes = (time.monotonic() - call.started) / 60 if call.started else 0.0
         logs.line("INFO", f"call.ended sid={call.session.id} reason={logs.code(reason)} minutes={minutes:.3f} "
-                          f"turns={len(call.record.turns)} transport={logs.code(call.transport)}" + (f" {numbers}" if numbers else ""))
+                          f"turns={len(call.record.turns)} transport={logs.code(call.transport)}" + (f" {numbers}" if numbers else "")
+                  + f" undelivered_typed={undelivered['typed']} undelivered_results={undelivered['results']}"
+                    f" dropped_audio_ms={undelivered['audio_ms']}")
         call.closed.set()
         for q in list(call.subscribers):
             q.put_nowait(None)
@@ -853,6 +885,12 @@ class Server:
             # the tasks' results the operator put into the call: tool data, kept apart from what the caller said
             d["tool_results"] = [dict(r) for r in call.record.tool_results]
             d["greeted"] = call.record.greeted          # the model was asked to speak first
+            # what the call did when the model's context filled: drop_oldest says the provider was allowed to drop the oldest
+            # of the conversation; context_full is the provider's words when the call ended for it, else null
+            d["when_context_is_full"] = call.record.when_context_is_full
+            # what never reached the model because the call ended first (typed words, tasks' results, ms of held audio)
+            d["undelivered"] = dict(call.record.undelivered)
+            d["context_full"] = call.record.context_full
             if call.reason:
                 d["ended_reason"] = call.reason
             d["last_response_id"] = call.record.turns[-1].id if call.record.turns else None
@@ -860,26 +898,53 @@ class Server:
 
     def _sweep(self) -> None:
         """Drop the expiring sessions whose last turn ended `finished_ttl_s` ago, and the oldest past `finished_max`,
-        with their responses. A session is in `finished` only while it has nothing running and no call: a turn
-        or a call that starts on it takes it out."""
+        with their responses, and remember each as dropped (`expired`). A session is in `finished` only while it has
+        nothing running and no call: a turn or a call that starts on it takes it out. What is remembered is forgotten by
+        the same two bounds, counted from the drop."""
         now = self.clock()
         while self.finished:
             sid, ended = next(iter(self.finished.items()))
-            if len(self.finished) <= self.finished_max and now - ended < self.finished_ttl_s:
-                return
+            by_age = now - ended >= self.finished_ttl_s
+            if len(self.finished) <= self.finished_max and not by_age:
+                break
             del self.finished[sid]
             s = self.sessions.get(sid)
             if s is None or s.running is not None or sid in self.calls:
                 continue
             del self.sessions[sid]
-            for tid in s.task_ids:
-                self.tasks.pop(tid, None)
+            ids = [sid] + [tid for tid in s.task_ids if self.tasks.pop(tid, None) is not None]
+            self.dropped[sid] = Dropped(s.key_id, "ttl" if by_age else "max", ended, now, ids,
+                                        self.finished_ttl_s, self.finished_max)
+            self.dropped_ids.update((i, sid) for i in ids)
+        while self.dropped:
+            sid, d = next(iter(self.dropped.items()))
+            if len(self.dropped) <= self.finished_max and now - d.dropped_at < self.finished_ttl_s:
+                break
+            del self.dropped[sid]
+            for i in d.ids:
+                self.dropped_ids.pop(i, None)
+
+    def expired(self, some_id: str, kid: str, param: str) -> UhpError | None:
+        """The error for a request that names a dropped session, or one of its responses, with the key that made it: 410
+        session_expired, saying when its last turn ended and which bound dropped it. None for an id never had, a dropped
+        one forgotten since, and another key's (that key gets the 404 of an id this server never had)."""
+        d = self.dropped.get(self.dropped_ids.get(some_id, ""))
+        if d is None or not d.key_id or d.key_id != kid:
+            return None
+        ago = max(self.clock() - d.ended_at, 0.0)
+        kept = (f"keeps a finished session for {d.ttl_s:,.0f} seconds after its last turn (RTH_FINISHED_TTL_S)"
+                if d.why == "ttl" else
+                f"keeps only the {d.max:,} most recent finished sessions (RTH_FINISHED_MAX), and this was older")
+        return UhpError(410, "session_expired", f"This session ended {ago:,.0f} seconds ago and was dropped: this server "
+                        f"{kept}.", param=param,
+                        detail={"reason": d.why, **({"kept_seconds": d.ttl_s} if d.why == "ttl" else {"kept_sessions": d.max})})
 
     def session(self, sid: str, kid: str) -> Session:
         self._sweep()
         s = self.own(self.sessions.get(sid), kid)
         if s is None:
-            raise UhpError(404, "session_not_found", "No session with that id.", param="session_id")
+            raise self.expired(sid, kid, "session_id") or UhpError(404, "session_not_found", "No session with that id.",
+                                                                   param="session_id")
         return s
 
     async def put_tool_result(self, sid: str, kid: str, body: dict) -> dict:
@@ -895,14 +960,21 @@ class Server:
         one that comes sooner waits here, however many wait before it, and is answered when it is in.
 
         409 call_ended for a session with no live call (ended, still connecting, or never a call), and for every item still
-        waiting when its call ends; 503 not_ready, with nothing delivered, when the device or the provider connection is not
-        back within its wait, which starts with the item's turn."""
+        waiting when its call ends: an item waits for the device and the provider's connection for as long as the call lasts,
+        and the call's record counts the ones that never went in (undelivered.results)."""
         self.session(sid, kid)
         tool, text, arguments, task, respond = _tool_result_item(body)
         call = self.calls.get(sid)
         ended = UhpError(409, "call_ended", "This session has no live call.")
         if call is None or call.status not in ("live", "paused") or call.end_reason:
             raise ended
+        call.waiting_items += 1
+        try:
+            return await self._put_in(call, ended, tool, text, arguments, task, respond)
+        finally:
+            call.waiting_items -= 1
+
+    async def _put_in(self, call: Call, ended: UhpError, tool, text, arguments, task, respond) -> dict:
         async with call.items:
             if respond in call.went_in:
                 gap = ITEM_INTERVAL_S if respond else NOTE_INTERVAL_S
@@ -914,6 +986,10 @@ class Server:
                 call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments, task, respond)))
             except NotReady:
                 if call.status == "ended" or call.end_reason:
+                    if call.status != "ended":
+                        # the call is ending and its record is not closed yet: counted here (after that, _close_call
+                        # counts every item still waiting)
+                        call.record.undelivered["results"] += 1
                     raise ended from None
                 raise UhpError(503, "not_ready", "The call is not ready to take it; nothing was delivered.",
                                etype="server_error") from None
@@ -921,23 +997,20 @@ class Server:
                 raise UhpError(422, "invalid_input", "This call's model answers whatever it is given: respond cannot be false.",
                                param="respond") from None
             except TextRefused as r:
-                raise UhpError(422, "invalid_input", f"The model's provider did not take this text: {str(r)[:300]}",
+                raise UhpError(422, "invalid_input", f"The model's provider did not take this text: {r}",
                                param="text") from None
             call.went_in[respond] = self.clock()
         return {"delivered": True, "call_id": call_id, "truncated": False}
 
     async def _deliverable(self, call: Call):
         """The running call's way in, once its device is on it: a call whose device is away (paused) or whose pipeline
-        is still starting is waited for, up to ITEM_WAIT_S. NotReady if it is not, or the call ends meanwhile."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + ITEM_WAIT_S
+        is still starting is waited for, for as long as the call lasts (a device away ends the call after RESUME_GRACE_S).
+        NotReady if the call ends first."""
         while True:
             if call.status == "ended" or call.end_reason:
                 raise NotReady
             if call.status == "live" and call.deliver is not None:
                 return call.deliver
-            if loop.time() >= deadline:
-                raise NotReady
             await asyncio.sleep(0.05)
 
     async def call_events(self, call: Call) -> AsyncIterator[bytes]:
@@ -979,7 +1052,8 @@ class Server:
         self._sweep()
         t = self.tasks.get(rid)
         if t is None or self.own(t.session, kid) is None:
-            raise UhpError(404, "response_not_found", "No response with that id.", param="response_id")
+            raise self.expired(rid, kid, "response_id") or UhpError(404, "response_not_found", "No response with that id.",
+                                                                    param="response_id")
         return t
 
     async def cancel(self, rid: str, kid: str) -> Task:
@@ -1271,6 +1345,24 @@ def _keys_from_env(name: str) -> set[str]:
 def api_keys_from_env() -> set[str]:
     """RTH_API_KEYS (comma separated) or RTH_API_KEYS_FILE (one key per line)."""
     return _keys_from_env("RTH_API_KEYS")
+
+
+def finished_from_env() -> tuple[float, int]:
+    """RTH_FINISHED_TTL_S (seconds, default FINISHED_TTL_S) and RTH_FINISHED_MAX (sessions, default FINISHED_MAX): how long,
+    and how many, finished operator sessions are kept. ValueError, naming the variable, for one that is not a positive
+    number (a whole one for the count)."""
+    def read(name: str, default, kind):
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            return default
+        try:
+            value = kind(raw)
+        except ValueError:
+            value = 0
+        if not value > 0 or value != value or value == float("inf"):
+            raise ValueError(f"{name} is a positive {'whole number' if kind is int else 'number of seconds'}, not {raw!r}")
+        return value
+    return read("RTH_FINISHED_TTL_S", float(FINISHED_TTL_S), float), read("RTH_FINISHED_MAX", FINISHED_MAX, int)
 
 
 def operator_keys_from_env() -> set[str]:

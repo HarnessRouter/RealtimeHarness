@@ -193,7 +193,7 @@ class ToolExecutor:
         except asyncio.TimeoutError:
             return {"error": "timeout", "detail": f"the tool did not answer within {timeout:g} second{'' if timeout == 1 else 's'}"}
         except Exception as e:  # noqa: BLE001  # the model is told, and the record keeps it
-            return {"error": "tool_error", "detail": f"{type(e).__name__}: {str(e)[:300]}"}
+            return {"error": "tool_error", "detail": f"{type(e).__name__}: {e}"}        # whole: the model reads why
         text = output_text(result)
         if getattr(result, "is_error", False):
             return {"error": "tool_error", "detail": text}

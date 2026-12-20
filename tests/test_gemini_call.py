@@ -12,12 +12,12 @@ import uvicorn
 import websockets
 
 from conftest import free_port
-from fake_gemini import FakeGemini
+from fake_gemini import TOO_LONG, FakeGemini
 from realtime_harness.config import HarnessConfig, McpServer
 from realtime_harness.credentials import Connection, Credentials
 from realtime_harness import gemini
 from realtime_harness.uhp import Server, create_app
-from test_call_e2e import KEY, Phone
+from test_call_e2e import KEY, SPEECH, Phone
 
 pytest.importorskip("google.genai")
 MODEL = "gemini-3.8-live"
@@ -54,11 +54,11 @@ class MintedGemini(Credentials):
 
 
 @contextlib.asynccontextmanager
-async def serving(mcp_url: str, fake: FakeGemini, voice: str = "marin", languages: list[str] | None = None):
+async def serving(mcp_url: str, fake: FakeGemini, voice: str = "marin", languages: list[str] | None = None, **harness):
     creds = MintedGemini(await fake.start())
     server = Server([HarnessConfig(id="desk", name="Desk", instructions="Answer in English.", voice=voice,
                                    default_model=MODEL, mcp_servers=[McpServer("fx", mcp_url)],
-                                   languages=list(languages or []))], creds, {KEY},
+                                   languages=list(languages or []), **harness)], creds, {KEY},
                     models=[MODEL])
     port = free_port()
     uv = uvicorn.Server(uvicorn.Config(create_app(server), host="127.0.0.1", port=port, log_level="warning"))
@@ -97,7 +97,8 @@ def test_a_gemini_call_records_the_question_the_tool_and_the_answer_and_the_devi
         "weather" in [d["name"] for tl in s["tools"] for d in tl["functionDeclarations"]]
     assert all(d.get("behavior") == "BLOCKING" for tl in s["tools"] for d in tl["functionDeclarations"])
     assert s["model"] == "models/gemini-3.8-live" and s["inputAudioTranscription"] == {} and s["outputAudioTranscription"] == {}
-    assert "contextWindowCompression" in s and "sessionResumption" in s
+    # when_context_is_full is end_call by default: no compression, so the provider drops nothing of the conversation
+    assert "contextWindowCompression" not in s and "sessionResumption" in s
     assert "voiceName" not in json.dumps(s)                    # an OpenAI voice is not sent: the model's own is used
     assert fake.connections[0]["headers"]["authorization"] == "Token auth_tokens/t1"
     assert fake.connections[0]["path"].endswith("BidiGenerateContentConstrained")
@@ -387,3 +388,100 @@ def test_words_the_caller_types_on_a_gemini_call_are_answered_and_kept_as_theirs
     assert fake.connections[0].get("typed") == ["What is the weather in Paris?"]          # as realtime text input
     done = [e for e in p.events if e["type"] == "realtime.input_transcript.done"]
     assert len(done) == 1 and done[0]["typed"] is True
+
+
+THREE = ["First question here, please.", "Second question here, please.", "Third question here, please."]
+
+
+def test_by_default_a_gemini_call_asks_for_no_compression_and_ends_when_the_context_is_full(mcp_url):
+    """Without context window compression the provider drops nothing: once the session holds more than the model reads,
+    it closes the connection and says why, and the call ends with that reason rather than resuming into the same wall."""
+    async def go():
+        fake = FakeGemini(THREE, window=60)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            try:
+                await p.say()
+            except websockets.ConnectionClosed:              # the call may end before the pause after the words is sent
+                pass
+            await p.until("realtime.session.ended", timeout=15)
+            rec = await p.hang_up()
+        return fake, p, rec
+    fake, p, rec = asyncio.run(go())
+    assert fake.connections[0]["setup"].get("contextWindowCompression") is None and fake.compressed == 0
+    err = next(e["error"] for e in p.events if e["type"] == "error")
+    assert err["code"] == "context_full" and err["message"].endswith(TOO_LONG)
+    assert rec["ended_reason"] == "context_full" and rec["when_context_is_full"] == "end_call"
+    assert rec["context_full"] == {"code": "1007", "message": TOO_LONG}
+    assert len(fake.connections) == 1                         # not resumed, not replaced
+
+
+def test_drop_oldest_asks_gemini_for_a_sliding_window_and_the_call_goes_on(mcp_url):
+    async def go():
+        fake = FakeGemini(THREE, window=60)
+        async with serving(mcp_url, fake, when_context_is_full="drop_oldest") as (base, server, creds):
+            p = await Phone(base).call()
+            for n in (1, 2, 3):
+                await p.say()
+                await p.answers(n)
+            rec = await p.hang_up()
+        return fake, rec
+    fake, rec = asyncio.run(go())
+    assert "slidingWindow" in fake.connections[0]["setup"]["contextWindowCompression"] and fake.compressed >= 1
+    assert rec["when_context_is_full"] == "drop_oldest" and rec["context_full"] is None and rec["ended_reason"] == "hangup"
+
+
+def test_typed_words_wait_for_a_gemini_session_slow_to_be_ready(mcp_url):
+    """They waited 10 s for the session, then were dropped without a word."""
+    async def go():
+        fake = FakeGemini([], setup_delay=11.0)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Paris?"}))
+            async with asyncio.timeout(30):
+                while not [e for e in p.events if e["type"] == "response.completed"]:
+                    await asyncio.sleep(0.05)
+            rec = await p.hang_up()
+        return fake, rec
+    fake, rec = asyncio.run(go())
+    assert fake.connections[0].get("typed") == ["What is the weather in Paris?"]
+    assert rec["undelivered"] == {"typed": 0, "results": 0, "audio_ms": 0}
+
+
+def test_all_the_audio_said_before_a_gemini_session_is_ready_reaches_it(mcp_url):
+    """Seven seconds of it, said before the session is ready: all of it is sent once it is (only the last 5 s were)."""
+    seven = SPEECH * 6 + b"\x00" * 48000
+
+    async def go():
+        fake = FakeGemini(["What is the weather in Lisbon?"], setup_delay=3.0)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            for i in range(0, len(seven), 4800):
+                await p.ws.send(seven[i:i + 4800])
+                await asyncio.sleep(0.005)
+            await p.answers(1)
+            rec = await p.hang_up()
+        return fake, rec
+    fake, rec = asyncio.run(go())
+    # the six seconds of speech and the pause that ends it (the rest of the pause comes as it answers): the 5 s kept before
+    # could not hold the speech alone
+    assert fake.connections[0]["heard_ms"] >= 6500
+    assert rec["undelivered"]["audio_ms"] == 0
+
+
+def test_what_a_gemini_call_ends_on_before_its_session_is_ready_is_counted(mcp_url):
+    async def go():
+        fake = FakeGemini([], setup_delay=5.0)    # far past the hang-up; the stand-in's own close waits it out
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello?"}))
+            await p.say()
+            await asyncio.sleep(0.5)
+            rec = await p.hang_up()
+        return p, rec
+    p, rec = asyncio.run(go())
+    u = rec["undelivered"]
+    assert u["typed"] == 1 and u["results"] == 0 and u["audio_ms"] >= 1000
+    assert p.events[-1]["undelivered"] == u

@@ -17,7 +17,9 @@ that many answers and closes the connection a second later. `setup_delay` holds 
 `late_transcript` sends what the caller said only after the response to it has begun (the Live API's transcript
 can lag the model), and `barge_in` sends `interrupted` when the caller speaks while a response is under way.
 `usage_extra` is merged into every usageMetadata (a modality list given there replaces the default one).
-`call_ids` False sends each function call without an id, as Vertex AI does.
+`call_ids` False sends each function call without an id, as Vertex AI does. `window` is how many characters a
+session's turns may hold: past it, a setup that asked for context window compression has the oldest turns dropped
+(`compressed` counts them), and one that did not has its connection closed, with why, as a model's context fills.
 """
 from __future__ import annotations
 
@@ -69,7 +71,8 @@ class FakeGemini:
     def __init__(self, utterances: list[str] | None = None, drop_after: int | None = None, resumable: bool = True,
                  go_away_after: int | None = None, setup_delay: float = 0.0, late_transcript: bool = False,
                  barge_in: bool = False, usage_extra: dict | None = None, call_ids: bool = True, refuse_over: int | None = None,
-                 slow: list[float] | None = None, tone_s: float = 0.4):
+                 slow: list[float] | None = None, tone_s: float = 0.4, window: int | None = None):
+        self.window, self.compressed = window, 0
         self.slow = list(slow or [])              # how many seconds each next answer takes to come, as it is spoken
         self.tone_s = tone_s                      # how long the audio of an answer is that comes at once
         self.empty_turns = 0                      # turns marked complete with nothing in them, and no answer under way
@@ -174,6 +177,7 @@ class FakeGemini:
         rate = int((re.search(r"rate=(\d+)", mime) or [0, 16000])[1])
         peak = max((abs(int.from_bytes(pcm[i:i + 2], "little", signed=True)) for i in range(0, len(pcm) - 1, 2)), default=0)
         ms = len(pcm) / 2 / rate * 1000
+        conn["heard_ms"] = conn.get("heard_ms", 0.0) + ms
         if peak > 1000:
             conn["loud"] += ms
             conn["quiet"] = 0
@@ -217,6 +221,14 @@ class FakeGemini:
         return {"sessionResumptionUpdate": {"newHandle": handle, "resumable": True}}
 
     async def _respond(self, conn: dict, send, after_tool: bool = False) -> None:
+        held = lambda: sum(len(_text(t)) for t in conn["turns"])  # noqa: E731
+        if self.window is not None and held() > self.window:
+            if (conn["setup"] or {}).get("contextWindowCompression") is None:
+                await conn["ws"].close(1007, TOO_LONG)
+                return
+            while len(conn["turns"]) > 1 and held() > self.window:      # a sliding window: the oldest go
+                conn["turns"].pop(0)
+                self.compressed += 1
         turns = conn["turns"]
         last = turns[-1] if turns else {}
         weather = self._declared(conn).get("weather")

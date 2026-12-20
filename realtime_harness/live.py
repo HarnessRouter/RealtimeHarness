@@ -39,11 +39,17 @@ VOICE_NOTE = ("You have a backend that holds the tools and does the reasoning. H
               "it comes. Never make up an answer the backend has not given. Your backend also has the whole conversation "
               "so far and all that was given to it for this call, and you may have only the latest part: when something is "
               "not here, hand the request over rather than say that you do not know it.")
-# What a session may start with, as gpt-live-1.2 takes it (measured on Azure, 2026-12-20): 8,192 tokens and 128 messages in
-# all, where a message costs some tokens of its own. The voice gets the latest of the conversation that fits (voice_start);
-# the brain has all of it. Counted by an estimate that runs high on most text and at most 12% low (_tokens; against
-# o200k_base: prose, JSON, code, ids, names, ten languages), hence the room left.
-START_TOKENS, START_MESSAGES, MESSAGE_TOKENS = 7_000, 120, 8
+# What a session may start with, as gpt-live-1.2 takes it (measured on Azure, 2026-12-20): 128 messages and 8,192 tokens
+# (o200k_base) in all. The voice gets the latest of the conversation, filled to both (voice_start); the brain has all of it.
+START_MESSAGES, START_TOKENS = 128, 8_192
+# What each message is allowed besides its text: the provider counts some tokens of its own for one, and does not say how many.
+MESSAGE_TOKENS = 8
+# _count is exact, o200k_base's own count, once that tokenizer is loaded (load_tokenizer: the `tokens` extra, tiktoken).
+# Without it, _count is an estimate that runs high on most text and at most 12% low (_tokens; against o200k_base: prose,
+# JSON, code, ids, names, ten languages), and a start is filled to this share of START_TOKENS, so that it never holds more
+# than a session takes.
+ESTIMATE_SHARE = 0.88
+_ENCODING = None                   # tiktoken's o200k_base, once loaded
 _PIECE = re.compile(r"[A-Za-z]+|[0-9]{1,3}|[^\sA-Za-z0-9]|\n+|[ \t]{2,}")
 GREETING = "Greet the caller now, briefly, as your instructions describe."
 # how the brain works with the voice, in place of Pipecat's own: everything it writes is told to the caller. Pipecat's
@@ -88,7 +94,6 @@ USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voi
 REFUSED_STATUS = (400, 413, 422)
 TOO_LONG = re.compile(r"context.?(window|length)|too (long|large)|maximum (context|length)", re.IGNORECASE)
 LEFT_OUT = "(Left out: the model's provider would not take this text.)"
-RESULT_READY_WAIT_S = 5.0          # how long a task's result waits for a session that is being set up
 
 
 def is_live(model: str) -> bool:
@@ -144,42 +149,94 @@ def _tokens(piece: str) -> int:
     return 3 if piece[0] > "\uffff" else 1
 
 
+def load_tokenizer() -> bool:
+    """Load o200k_base, so that _count is exact: True once it is. It needs the `tokens` extra (tiktoken), which reads the
+    encoding from its cache or fetches it once, so the server calls this off its event loop as it starts (cli.py). Without
+    it, False, and _count stays the estimate."""
+    global _ENCODING
+    if _ENCODING is None:
+        try:
+            import tiktoken
+            _ENCODING = tiktoken.get_encoding("o200k_base")
+        except Exception:  # noqa: BLE001  # not installed, or its data cannot be had: the estimate is used
+            return False
+    return True
+
+
+def counted_exactly() -> bool:
+    return _ENCODING is not None
+
+
 def _count(text: str) -> int:
+    """How many o200k_base tokens `text` is: exact once the tokenizer is loaded, else the estimate (_tokens)."""
+    if _ENCODING is not None:
+        return len(_ENCODING.encode_ordinary(text))
     return sum(_tokens(p.group()) for p in _PIECE.finditer(text))
 
 
-def _beginning(text: str, room: int) -> str:
-    """As much of the beginning of `text` as `room` tokens hold, never half a word, and then its last line where it has a
-    short one: what puts a text into a call may say there where it ends, and what follows must not read as more of it."""
-    last = "\n…\n" + text.rsplit("\n", 1)[1] if "\n" in text.strip() else ""
-    if _count(last) > room // 4:
-        last = ""
-    room, end = room - _count(last), 0
-    for piece in _PIECE.finditer(text):
-        room -= _tokens(piece.group())
-        if room < 0:
+def start_tokens() -> int:
+    """How many tokens a voice's start is filled to: all START_TOKENS counted exactly, ESTIMATE_SHARE of them by the estimate."""
+    return START_TOKENS if _ENCODING is not None else int(START_TOKENS * ESTIMATE_SHARE)
+
+
+def _latest(text: str, room: int) -> str:
+    """The latest part of `text` that `room` tokens hold, beginning where a token of it begins (a run of letters, by the
+    estimate, where its tokens would): what comes before it and the part join back to `text`, and nothing is changed or
+    left out of either. A part never begins in the middle of a character, and a text without a space is split as any other."""
+    if room <= 0 or not text:
+        return ""
+    if _count(text) <= room:
+        return text
+    enc = _ENCODING
+    if enc is not None:
+        data = text.encode("utf-8")
+        starts, at = [], 0
+        for t in enc.encode_ordinary(text):
+            if (data[at] & 0xC0) != 0x80:           # a token that begins a character, not one inside it
+                starts.append(at)
+            at += len(enc.decode_single_token_bytes(t))
+        # A part is counted again on its own, and can come out at more tokens than it had inside the whole (a long run
+        # of one letter does): the earliest start whose part fits, found by halving.
+        lo, hi, best = 0, len(starts), ""
+        while lo < hi:
+            mid = (lo + hi) // 2
+            part = data[starts[mid]:].decode("utf-8")
+            if _count(part) <= room:
+                best, hi = part, mid
+            else:
+                lo = mid + 1
+        return best
+    left, start = room, len(text)
+    for p in reversed(list(_PIECE.finditer(text))):
+        cost = _tokens(p.group())
+        if cost <= left:
+            left, start = left - cost, p.start()
+            continue
+        if p.group()[0].isascii() and p.group()[0].isalpha() and left > 0:
+            start = p.end() - 6 * left                  # the latest letters of the run that `left` tokens are (_tokens)
+        break
+    return text[start:]
+
+
+def voice_start(messages: list[dict], items: int = START_MESSAGES, tokens: int | None = None) -> list[dict]:
+    """What a voice starts with of `messages` (what each side said, oldest first): the latest of them, each whole, filled to
+    a session's start (`items` messages, `tokens` tokens: START_MESSAGES and start_tokens()); then, of the one before them
+    that it holds only in part, its latest part, split from the rest where a token begins (_latest). What does not fit
+    stays with the brain, which has all of it."""
+    room = start_tokens() if tokens is None else tokens
+    kept: list[dict] = []
+    for m in reversed(messages):
+        if len(kept) >= items:
             break
-        end = piece.end()
-    begins = text[:end]
-    if begins.strip():
-        at = begins.rsplit(None, 1)[0]              # the last space; a language written without any is cut where it falls
-        begins = at if len(begins) - len(at) <= 100 else begins
-    return begins + last if begins.strip() else ""
-
-
-def voice_start(messages: list[dict]) -> list[dict]:
-    """What a voice starts with of `messages` (what each side said, oldest first): the latest that fit a session's start,
-    each whole. One that no start could hold is cut to its beginning (_beginning)."""
-    kept, room = [], START_TOKENS
-    for m in reversed(messages[-START_MESSAGES:]):
         size = MESSAGE_TOKENS + _count(m["content"])
-        if size > room:
-            part = _beginning(m["content"], room - MESSAGE_TOKENS) if size > START_TOKENS else ""
-            if part:
-                kept.append({**m, "content": part})
-            break
-        kept.append(m)
-        room -= size
+        if size <= room:
+            kept.append(m)
+            room -= size
+            continue
+        part = _latest(m["content"], room - MESSAGE_TOKENS)
+        if part:
+            kept.append({**m, "content": part})
+        break
     return kept[::-1]
 
 
@@ -197,7 +254,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     from websockets.asyncio.client import connect as websocket_connect
     from websockets.exceptions import ConnectionClosed
 
-    from .call import NotReady
+    from .call import HeldAudio, NotReady, hold_until
 
     tools = ToolsSchema(standard_tools=[FunctionSchema(
         name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
@@ -249,7 +306,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         (CallRecord.refused). After any other failure they stay."""
         status = extract_http_status_code(error.exception) if error.exception is not None else None
         body = getattr(error.exception, "body", None)
-        why = str((body.get("message") if isinstance(body, dict) else None) or error.error)[:300]
+        why = str((body.get("message") if isinstance(body, dict) else None) or error.error)
         new = [k for k in held if k in given]
         if new and (status in REFUSED_STATUS or (error.exception is None and TOO_LONG.search(error.error))):
             for key in new:
@@ -282,6 +339,26 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
         _rth_seconds = 0.0                         # what this connection's session has reported so far
         _rth_sid = "-"                             # the call's session id, for the log (logs.py: sizes and codes only)
+        _rth_over = None                           # run_call's: set once the call is over; a wait for the session ends with it
+        _rth_audio = None                          # the caller's audio held while no session can hear it (call.HeldAudio)
+
+        async def _send_user_audio(self, frame):
+            # Pipecat drops what the caller says until the session has started, at the call's start and while a new voice
+            # takes the old one's place: it is held instead, and the session has it as soon as it has started
+            if self._rth_audio is None:
+                self._rth_audio = HeldAudio()
+            over = self._rth_over is not None and self._rth_over.is_set()
+            closing = self._disconnecting and not self._rth_replacing          # the call's end: nothing to hold it for
+            if not over and not closing and (not self._session_started or self._websocket is None or self._rth_replacing
+                                             or self._rth_audio.busy()):
+                self._rth_audio.hold(frame)
+                return
+            await super()._send_user_audio(frame)
+
+        def rth_held_audio_ms(self) -> float:
+            return self._rth_audio.ms if self._rth_audio is not None else 0.0
+
+        _rth_started_with = None                   # (messages in the voice's start, of how many, one in part) for the log
 
         async def send_client_event(self, event):
             if isinstance(event, ev.SessionStartEvent):
@@ -289,8 +366,11 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 items = s.input or []
                 said = "".join(getattr(c, "text", "") or "" for i in items for c in (i.content or []))
                 kind = getattr(s.delegation, "type", None) or "client"
+                started, self._rth_started_with = self._rth_started_with, None
                 logs.line("INFO", f"call.sent sid={self._rth_sid} event=session.start {logs.size(s.instructions, 'instructions')} "
-                                  f"input_items={len(items)} {logs.size(said, 'input')} delegation={logs.code(kind)}")
+                                  f"input_items={len(items)} {logs.size(said, 'input')} delegation={logs.code(kind)}"
+                                  + (f" voice_start_messages={started[0]} of {started[1]} in_part={started[2]}"
+                                     f" count={'exact' if counted_exactly() else 'estimate'}" if started else ""))
             await super().send_client_event(event)
 
         def register_function(self, function_name, handler, *args, **kwargs):
@@ -346,7 +426,11 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 return
             shared = self._context
             ask = seed[-1:] if seed and seed[-1]["role"] == "developer" else []       # GREETING: no message of the conversation
-            self._context = LLMContext(voice_start(seed[:len(seed) - len(ask)]) + ask)
+            said = seed[:len(seed) - len(ask)]
+            start = await asyncio.to_thread(voice_start, said)        # counting a long conversation takes a moment
+            in_part = int(bool(start) and start[0]["content"] != said[len(said) - len(start)]["content"])
+            self._rth_started_with = (len(start), len(said), in_part)
+            self._context = LLMContext(start + ask)
             try:
                 await super()._send_session_config()
             finally:
@@ -363,6 +447,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             greeting = bool(self._opening_instruction)
             logs.line("INFO", f"call.accepted sid={self._rth_sid} event=session.started")
             await super()._handle_evt_session_started(evt)
+            if self._rth_audio is not None and self._rth_audio.frames:
+                await self._rth_audio.flush(super()._send_user_audio)       # what the caller said while it was starting
             again, self._rth_again = self._rth_again, []
             for result, chunk in again:
                 await self._rth_piece(ev.SessionThinkingAppendEvent(delegation_id=None, content=chunk), result, chunk)
@@ -425,7 +511,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                     self._rth_again = [*self._rth_again, (result, data)]
                 return
             if result is not None and self._rth_on_refused is not None:      # the voice does not have this piece of it
-                self._rth_on_refused(str(evt.error.message or evt.error.code)[:300], *result)
+                self._rth_on_refused(str(evt.error.message or evt.error.code), *result)
             setup = not self._session_started_on_connection and evt.error.type == "invalid_request_error"
             what = ("call.refused" if setup or str(evt.error.param or "").startswith("session.")
                     else "call.item_refused" if result is not None else "call.provider_error")
@@ -433,7 +519,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             if (setup or str(evt.error.param or "").startswith("session.")) and self._rth_refused is not None:
                 # session.start refused: its instructions or settings, which a new connection would only have refused
                 # again. The call ends and says why, as on the OpenAI wire.
-                self._rth_refused(str(evt.error.message or evt.error.code or "")[:300], evt.error.param)
+                self._rth_refused(str(evt.error.message or evt.error.code or ""), evt.error.param)
                 return
             await super()._handle_evt_error(evt)
 
@@ -560,12 +646,10 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             await super()._handle_evt_transcript_delta(evt)
 
         async def _rth_ready(self) -> bool:
-            for _ in range(int(RESULT_READY_WAIT_S / 0.1)):
-                if (self._session_started and self._websocket is not None and not self._disconnecting
-                        and not self._rth_replacing):
-                    return True
-                await asyncio.sleep(0.1)
-            return False
+            """Whether a session is ready for what is to be said, waiting for one for as long as the call lasts (no timer):
+            False once the call is over."""
+            return await hold_until(lambda: (self._session_started and self._websocket is not None and not self._disconnecting
+                                             and not self._rth_replacing), self._rth_over)
 
         async def rth_send_text(self, text: str) -> None:
             """Words the caller typed. The wire takes no typed turn, so they go to the brain, as a request in the
@@ -575,14 +659,10 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             When they cut the voice off, a new voice takes its place while the brain works, so that the answer is said as it
             comes. When the brain is not through after ANSWER_WAIT_S, the voice says that it is on it."""
             self._rth_resume = self._rth_quiet
-            if not await self._rth_ready():
-                return
-            for _ in range(50):                   # the brain attaches as the call starts
-                if self._backend_session is not None:
-                    break
-                await asyncio.sleep(0.1)
-            else:
-                return
+            # typed before the session or the brain is ready (both come as the call starts): they wait for them for as
+            # long as the call lasts, and NotReady says they did not reach the brain when it ends first
+            if not await self._rth_ready() or not await hold_until(lambda: self._backend_session is not None, self._rth_over):
+                raise NotReady
             request = f"The caller typed: {text}"
             given["typed_" + secrets.token_hex(8)] = ("", request)
             await self._backend_session.send(request)
@@ -601,8 +681,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}", respond: bool = True) -> str:
             """A task's result the operator put into the call: the voice is told to say it, in its own words, as the
             result of `name` (SAY_NOW), and the brain has it whole for what the caller asks next. Returns a fresh call_id
-            (`rth_res_…`) for the record. Raises NotReady, having sent nothing, when no session is ready within
-            RESULT_READY_WAIT_S.
+            (`rth_res_…`) for the record. It waits for a session for as long as the call lasts; raises NotReady, having
+            sent nothing, when the call ends first.
 
             With `respond` false it is data the call is only to know, and nothing is said: the voice keeps it to itself
             (its thinking), and the brain has it with the caller's next request, spoken or typed."""

@@ -48,12 +48,14 @@ def _id(prefix: str) -> str:
 
 TOO_LONG = "Your input exceeds the context window of this model. Please adjust your input and try again."
 PIECE_TOO_LONG = "Content is over the limit of 500 tokens."
+SETUP_TOO_LONG = "Invalid 'session.instructions': string too long."
 
 
 class FakeLive:
     def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
                  seconds: list[float] | None = None, refuse: str = "", silent_close: bool = False,
-                 unfinished: str = "", refuse_setup: bool = False):
+                 unfinished: str = "", refuse_setup: bool = False, start_delay: float = 0.0):
+        self.start_delay = start_delay       # how long the first session takes to start
         self.refuse_setup = refuse_setup     # every session.start is refused, as instructions too long for it are
         self.unfinished = unfinished         # a piece with these words is still going in when the session closes
         self.silent_close = silent_close     # a session it is asked to close, it closes with no word and no last count
@@ -90,12 +92,14 @@ class FakeLive:
         if self.refuse_setup or len(s["start"].get("input") or []) > 128 or sum(map(len, words)) / 4 > 8192:
             await ws.send(json.dumps({"event_id": _id("event"), "type": "error", "error": {
                 "type": "invalid_request_error", "code": "invalid_value", "param": "session.instructions",
-                "message": "Invalid 'session.instructions': string too long.", "client_event_id": first.get("event_id")}}))
+                "message": SETUP_TOO_LONG, "client_event_id": first.get("event_id")}}))
             await ws.wait_closed()
             return
 
         async def send(ev: dict) -> None:
             await ws.send(json.dumps({"event_id": _id("event"), **ev}))
+        if self.start_delay and len(self.sessions) == 1:
+            await asyncio.sleep(self.start_delay)
         await send({"type": "session.started", "session": {**first["session"], "id": s["id"], "status": "active"}})
         speaking, quiet = False, 0.0
         mouth, saying = asyncio.Lock(), set()

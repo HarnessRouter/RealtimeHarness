@@ -316,7 +316,7 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
             raw = await asyncio.wait_for(ws.recv(), timeout)
         except websockets.ConnectionClosed as e:
             why = (e.rcvd.reason if e.rcvd else "") or ""
-            raise ProviderClosed(f"{e.rcvd.code if e.rcvd else 1006}{': ' + why[:300] if why else ''}") from None
+            raise ProviderClosed(f"{e.rcvd.code if e.rcvd else 1006}{': ' + why if why else ''}") from None
         try:
             m = json.loads(raw)
         except ValueError:

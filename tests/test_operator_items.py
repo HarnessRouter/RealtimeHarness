@@ -328,19 +328,25 @@ def test_a_text_the_provider_will_not_take_is_refused_in_its_words_and_the_call_
     assert {i["call_id"] for i in held} == {taken.json()["call_id"]}          # the refused one's call was taken out again
 
 
-def test_a_result_whose_connection_goes_before_the_provider_has_it_is_not_called_delivered(mcp_url):
+def test_a_result_whose_connection_goes_before_the_provider_has_it_goes_in_on_the_next(mcp_url):
+    """It is not called delivered on the connection that went (it was refused 503 then): it goes in again on the one that
+    replaces it, and is delivered there."""
     async def go():
         fake = FakeRealtime([], drop_on_item=True)
         async with serving(mcp_url, fake) as (base, server, c):
             p = await Phone(base).call()
-            lost = await _put(c, p.id, tool="research", text=RESULT)
+            first = await _put(c, p.id, tool="research", text=RESULT)
             again = await _put(c, p.id, tool="research", text=RESULT)
             await p.answers(1)
             rec = await p.hang_up()
-        return fake, lost, again, rec
-    fake, lost, again, rec = asyncio.run(go())
-    assert (lost.status_code, lost.json()["error"]["code"]) == (503, "not_ready") and again.status_code == 200
-    assert [r["call_id"] for r in rec["tool_results"]] == [again.json()["call_id"]] and fake.sessions[1]["creates"] == 1
+        return fake, first, again, rec
+    fake, first, again, rec = asyncio.run(go())
+    assert first.status_code == 200 and again.status_code == 200
+    assert [r["call_id"] for r in rec["tool_results"]] == [first.json()["call_id"], again.json()["call_id"]]
+    outputs = [m["item"] for m in fake.sessions[1]["sent"] if m["type"] == "conversation.item.create"
+               and m["item"]["type"] == "function_call_output"]
+    assert [o["call_id"] for o in outputs] == [first.json()["call_id"], again.json()["call_id"]]
+    assert rec["undelivered"] == {"typed": 0, "results": 0, "audio_ms": 0}
 
 
 def test_a_provider_that_says_nothing_of_an_item_has_it(mcp_url, monkeypatch):
@@ -415,12 +421,12 @@ def test_a_session_with_no_live_call_answers_409_call_ended():
     ({"tool": "research", "text": RESULT, "arguments": "[1, 2]"}, "arguments"),
     ({"tool": "research", "text": RESULT, "arguments": '"a string"'}, "arguments"),
     ({"tool": "research", "text": RESULT, "arguments": {"topic": "lisbon"}}, "arguments"),
-    ({"tool": "research", "text": RESULT, "arguments": json.dumps({"q": "x" * 504})}, "arguments"),
+    ({"tool": "research", "text": RESULT, "arguments": json.dumps({"q": "x" * 999_992})}, "arguments"),
     ({"tool": "research", "text": RESULT, "task": "resp_1"}, "task"),
     ({"tool": "research", "text": RESULT, "task": {"id": "../x", "status": "completed"}}, "task"),
     ({"tool": "research", "text": RESULT, "task": {"id": "resp_1", "status": "started"}}, "task"),
 ], ids=["no-tool", "upper", "digit-first", "dash", "33-chars", "newline", "not-a-string", "no-text", "blank-text",
-        "text-object", "args-not-json", "args-list", "args-string", "args-object", "args-513-chars",
+        "text-object", "args-not-json", "args-list", "args-string", "args-object", "args-1000001-chars",
         "task-string", "task-id", "task-not-ended"])
 def test_a_result_that_cannot_be_used_is_refused_with_422_by_name(body, param):
     server, c = _app()
@@ -434,8 +440,8 @@ def test_a_result_that_cannot_be_used_is_refused_with_422_by_name(body, param):
 def test_the_longest_tool_name_and_arguments_are_taken():
     _, c = _app()
     sid = _connecting_call(c)
-    args = json.dumps({"q": "x" * 503})
-    assert len(args) == 512
+    args = json.dumps({"q": "x" * 999_991})
+    assert len(args) == 1_000_000
     r = _put(c, sid, tool="r" + "_9" * 15 + "z", text=RESULT, arguments=args)
     assert r.status_code == 409                                      # past every check of the body: only no call is left
 
@@ -466,23 +472,26 @@ def test_a_result_waits_for_a_provider_connection_being_replaced_and_goes_on_the
     assert [t["call_id"] for t in rec["tool_results"]] == [r.json()["call_id"]]
 
 
-def test_a_result_is_not_delivered_when_the_provider_is_not_ready_in_time(mcp_url, monkeypatch):
-    monkeypatch.setattr(call_mod, "RESULT_READY_WAIT_S", 0.5)
-
+def test_a_result_waits_for_the_provider_as_long_as_the_call_lasts_and_one_the_call_ends_on_is_counted(mcp_url):
+    """No timer drops a result: it waits for the provider's session while the call lasts (it waited 10 s, then was
+    refused 503). The call that ends first answers 409 call_ended, and its record and its end event count it."""
     async def go():
         fake = FakeRealtime([], session_delays=[60.0])           # the provider's session is never ready
         async with serving(mcp_url, fake) as (base, server, c):
             p = await Phone(base).call()
-            first = await _put(c, p.id, tool="research", text=RESULT)
-            again = await _put(c, p.id, tool="research", text=RESULT)   # at once: nothing went in, so it waits for no pace
+            first = asyncio.create_task(_put(c, p.id, tool="research", text=RESULT))
+            again = asyncio.create_task(_put(c, p.id, tool="research", text=RESULT))
+            await asyncio.sleep(1.0)
+            waiting = not first.done() and not again.done()
             rec = await p.hang_up()
-        return fake, first, again, rec
-    fake, first, again, rec = asyncio.run(go())
+            return fake, p, waiting, await first, await again, rec
+    fake, p, waiting, first, again, rec = asyncio.run(go())
+    assert waiting
     for r in (first, again):
-        assert r.status_code == 503 and r.json()["error"]["code"] == "not_ready"
-        assert r.json()["error"]["type"] == "server_error"
+        assert r.status_code == 409 and r.json()["error"]["code"] == "call_ended"
     assert not any(m.get("item") for m in fake.sessions[0]["sent"]) and fake.sessions[0].get("creates", 0) == 0
-    assert rec["tool_results"] == []
+    assert rec["tool_results"] == [] and rec["undelivered"]["results"] == 2
+    assert p.events[-1]["type"] == "realtime.session.ended" and p.events[-1]["undelivered"]["results"] == 2
 
 
 def test_a_result_waits_for_a_device_that_dropped_to_come_back(mcp_url):
@@ -506,3 +515,16 @@ def test_a_result_waits_for_a_device_that_dropped_to_come_back(mcp_url):
     assert kinds == ["realtime.session.resumed", "realtime.tool_result.delivered"]
     assert fake.sessions[0]["creates"] == 1 and len(rec["tool_results"]) == 1
 
+
+
+def test_arguments_past_the_one_bound_are_refused_naming_it_and_their_own_length():
+    """Arguments were cut off at 512 characters; now they go whole up to 1,000,000, and past it the refusal says both numbers."""
+    _, c = _app()
+    sid = _connecting_call(c)
+    taken = _put(c, sid, tool="research", text=RESULT, arguments=json.dumps({"q": "x" * 5_000}))
+    assert taken.status_code == 409                                  # 5,000 characters: past every check of the body
+    over = json.dumps({"q": "x" * 999_992})
+    r = _put(c, sid, tool="research", text=RESULT, arguments=over)
+    assert r.status_code == 422 and r.json()["error"]["param"] == "arguments"
+    assert "at most 1,000,000 characters; this one is 1,000,001." in r.json()["error"]["message"]
+    assert r.json()["error"]["detail"] == {"max_chars": 1_000_000, "chars": 1_000_001}

@@ -136,8 +136,9 @@ follows one call from the realtime checks: the caller asks about the weather in 
    backend and to the device with one gapless `sequence_number`.
 
 **The call ends** when the device hangs up, the backend cancels, the call reaches `max_call_minutes`, the device
-does not come back within 20 seconds, or the provider cannot be reconnected. The terminal event,
-`realtime.session.ended`, says which. The session stays readable, and a text turn can continue from it.
+does not come back within 20 seconds, the provider cannot be reconnected, or the model's context is full and the
+harness lets nothing be dropped (`when_context_is_full`, below). The terminal event, `realtime.session.ended`, says
+which. The session stays readable, and a text turn can continue from it.
 
 <details>
 <summary>The same, as text</summary>
@@ -186,6 +187,36 @@ device that does not come back within 20 seconds ends the call with `device_lost
 harness resumes the session on the same credential, with nothing replayed. On the OpenAI wire, the harness
 releases the dropped connection at once, opens a new one from what was said so far, and records the seam as
 `realtime.session.provider_reconnected`. After two replacements the call ends with `provider_closed`.
+
+**Nothing waits on a timer.** Words the caller types, a task's result and the caller's audio that come while the
+provider's session is not ready (the call is starting, or its connection is being resumed or replaced) wait for it
+for as long as the call lasts, and go in when it is ready. Audio is held whole and sent in order. An item whose
+connection goes before the provider says it has it goes in again on the next one. If the call ends first, the
+session's `undelivered` counts what never reached the model: `typed` (messages), `results` and `audio_ms`. The
+`realtime.session.ended` event carries the same counts, and so does the `call.ended` log line.
+
+## Nothing is cut
+
+Since 0.4.8 nothing is cut or dropped without a word. Text goes whole to the model, the caller, the API answer and the
+record: what the caller types, a task's result, a tool's result, a question on the caller's screen with every option,
+and every error a provider or a tool gives. Nothing waits on a timer and is then dropped ([above](#when-a-connection-drops)).
+Where a limit is real, it is refused loudly, with its number:
+
+| Limit | Number | What happens |
+|---|---|---|
+| A question's arguments (`ask_user`) | 1,000,000 characters | The tool is refused, and the model is told the number. |
+| A task result's `arguments` (`POST /v1/sessions/{id}/items`) | 1,000,000 characters | `422` on `arguments`, with the limit and the request's own length. |
+| A GPT-Live voice's start | 128 messages, 8,192 tokens | The voice starts with the latest that fit; the brain has all of it. The log says how many. |
+| The model's context | the provider's | By default the call ends with `context_full` ([when_context_is_full](#when-the-models-context-is-full)). |
+| A finished session an operator's text turn placed | 86,400 seconds, 100,000 sessions | Settable (`RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX`). A request for a dropped one gets `410 session_expired`. |
+| A call | `max_call_minutes` | The call ends with `budget`. |
+| A provider connection that drops | 2 replacements (8 resumes on Gemini) | The call ends with `provider_closed`. |
+| A device that drops | 20 seconds | The call ends with `device_lost`. |
+| A harness's `languages` | 32 codes, 512 characters, 35 per code | The harness is refused. |
+
+What is held while the provider is not ready, and is still held when the call ends, is counted in the session's
+`undelivered`. A message over 20,000 characters goes to the OpenAI wire as consecutive parts, never shortened. The log
+is the one place that holds no text: sizes and codes only ([the log](#the-log)).
 
 ## In HarnessRouter
 
@@ -266,8 +297,15 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - Its first words of the answer come 0.55 to 0.85 s after the brain's answer reaches it.
   - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
     sooner.
-- **A long conversation**, or a long `input` on the call, is the brain's whole. GPT-Live takes 8,192 tokens of it when a
-  voice starts, so the voice gets the latest part that fits, and hands over what it does not have.
+- **A long conversation**, or a long `input` on the call, is the brain's whole. A GPT-Live session starts with at most
+  128 messages and 8,192 tokens (`o200k_base`), so the voice gets the latest of the conversation, filled to both. A
+  message the start holds only in part is split where a token begins, and its latest part goes in as it was written.
+  The voice hands over what it does not have. With the `tokens` extra (`pip install "realtime-harness[tokens]"`, which
+  adds `tiktoken`), the count is exact and the start is filled to 8,192 tokens. `tiktoken` reads `o200k_base` from its
+  cache (`TIKTOKEN_CACHE_DIR`), or fetches it once as the server starts; a call that comes before is counted by the
+  estimate. Without the extra, the count is an estimate that is at most 12% low, so the start is filled to 88% of them
+  (7,208). The `call.sent` line for `session.start` says `voice_start_messages=N of M`, whether one of them
+  is in part (`in_part`), and how it was counted (`count=exact` or `estimate`).
 - **Typed words** (`realtime.input.text`) go to the brain whole, since GPT-Live takes no typed turn, and the voice says
   its answer. When the brain is not through after 3 seconds, the voice says in a few words that it is on it.
   Typed while the voice speaks, they cut it off as Stop does: the brain has them at once, and a new voice (below) takes the
@@ -285,7 +323,8 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - the voice itself talks on, unheard, and would say that next thing only after all of it (a question typed during a long
     result had no answer after 35 s, measured on gpt-live-1.2). If it is still at it then, a new voice session, started from what was said so far, takes its
     place and says it: the stream has `realtime.session.provider_reconnected`. It counts as no dropped connection, the brain
-    keeps its work and all it knows, and what the caller says aloud in the second or so it takes is not heard. The new
+    keeps its work and all it knows, and what the caller says aloud in the second or so it takes is held and heard by the
+    new voice. The new
     connection is opened, on a credential of its own, before the old one is closed: when there is none to be had (a server
     that gives a call only so many), the old voice stays: it is told that what it was saying ends there, and then the next
     thing to say.
@@ -372,6 +411,7 @@ voice: marin                    # an OpenAI voice; on Gemini Live, a Gemini voic
 default_model: gpt-realtime-2.1 # a call that names no model runs this one; the server must run it (--model)
 tool_timeout_seconds: 10        # default 10
 max_call_minutes: 20            # default 30; the call ends with reason "budget"
+when_context_is_full: end_call  # default end_call; or drop_oldest (below)
 transcription_model: ""         # the provider's model that transcribes the caller; empty: the provider's default
 languages: [en-US]              # what callers speak (BCP-47), the most likely first; left out, detected per line
 brain_model: gpt-5.5            # GPT-Live only: the model it hands the reasoning to, with the tools
@@ -387,6 +427,38 @@ mcp_servers:
     url: https://archive.example/mcp
     enabled: false              # never contacted
 ```
+
+| Field | Default | What it does |
+|---|---|---|
+| `id` | required | The harness's name in requests (`metadata.harness_id`). |
+| `name`, `instructions` | the id, empty | The harness's display name, and the model's instructions. |
+| `voice` | `marin` | An OpenAI voice; on Gemini Live, a Gemini voice name, or the model's own. |
+| `default_model` | empty | The model a call that names none runs. |
+| `tool_timeout_seconds` | `10` | How long a tool may take. |
+| `max_call_minutes` | `30` | The call ends with reason `budget` after this long. |
+| `when_context_is_full` | `end_call` | What a call does when the model's context fills. `end_call` or `drop_oldest`; anything else is refused. |
+| `transcription_model`, `languages` | empty | Who transcribes the caller, and in which languages. |
+| `brain_model`, `brain_api`, `brain_reasoning_effort` | empty, `responses`, `low` | GPT-Live's brain. |
+| `ask_user` | `false` | The model may put a question on the caller's screen. |
+| `disabled_tools`, `mcp_servers` | none | The tools, and the ones left out. |
+
+#### When the model's context is full
+
+A long call can fill the model's context. `when_context_is_full` says what happens then.
+
+- `end_call` (the default): the provider is asked to drop nothing. On the OpenAI wire the session's `truncation` is
+  `disabled`; on Gemini Live there is no context window compression. When the provider says the conversation is
+  longer than the model can read, the call ends with reason `context_full`. The caller gets an `error` event with
+  code `context_full` and the provider's words. The session's record has `context_full`: the provider's code, its
+  words, and `limit_tokens` when its words name its limit.
+- `drop_oldest`: the provider may drop the oldest of the conversation to go on, as before 0.4.8. On the OpenAI wire
+  `truncation` is `auto`; on Gemini Live a sliding window compresses the context. The session's record says
+  `when_context_is_full: drop_oldest`, so it is clear the model may not have seen all of it.
+
+Without compression, Gemini Live ends a session at its own context and length limits: an audio-only session lasts
+15 minutes, by the Live API's own account (not measured here). So a Gemini call longer than that needs `drop_oldest`. GPT-Live has no such setting: its voice manages its
+own context, and its brain is never asked to drop anything (a text it has no room for is refused and told, as
+before). A typed turn (`POST /v1/responses`) is always read whole or fails with the provider's reason.
 
 ### The server
 
@@ -404,6 +476,7 @@ this server runs (repeat it); the first is the default, `gpt-realtime-2.1` when 
 | `RTH_SERVER_URL`, `RTH_SERVER_HARNESS`, `RTH_SERVER_TOKEN` or `RTH_SERVER_TOKEN_FILE` | A HarnessRouter server's mint, in place of any provider key ([below](#behind-a-harnessrouter-server)). |
 | `RTH_ICE_SERVERS` | STUN servers for WebRTC, comma separated, for a server behind a NAT. |
 | `RTH_LOG_LEVEL` | The level of the server's own log lines: `INFO` (the default), `DEBUG`, `WARNING` or `ERROR` ([the log](#the-log)). |
+| `RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX` | How long a finished session an operator's text turn placed is kept after its last turn (seconds, default 86,400), and how many are kept at most (default 100,000). A request that names a dropped one is told so (`410 session_expired`). |
 
 ### The log
 
@@ -412,14 +485,16 @@ counts, codes and reasons:
 
 | Line | What it says |
 |---|---|
-| `call.setup` | The harness, the model, the size of the instructions (`instructions_chars`, `instructions_tokens_est`), the number of tools, the earlier messages the call starts from, and `greet`. |
+| `call.setup` | The harness, the model, the size of the instructions (`instructions_chars`, `instructions_tokens_est`), the number of tools, the earlier messages the call starts from, `greet` and `when_context_is_full`. |
 | `call.sent` | What went to the provider to set the session up: `event=session.update` (OpenAI wire) with the instructions' size and the tools, or `event=session.start` (GPT-Live) with the instructions' size, the input items and their size, and the delegation. |
 | `call.accepted` | The provider took it: `event=session.updated` or `event=session.started`. |
 | `call.refused` | The provider refused the set-up, with its `code` and the field it named (`param`). The call ends with `session_refused`. |
 | `call.item_refused`, `call.provider_error` | A request later in the call that the provider would not take, with its `code` and `param`. |
-| `call.ended` | The reason, the minutes, the turns, the transport and the usage numbers. |
+| `call.context_full` | The provider said the conversation is longer than the model can read, with its `code`. On `end_call` the call ends with `context_full`. |
+| `call.ended` | The reason, the minutes, the turns, the transport, the usage numbers, and what never reached the model because the call ended first: `undelivered_typed`, `undelivered_results`, `dropped_audio_ms`. |
 
-`tokens_est` is an estimate that runs high on most text and at most 12% low against `o200k_base`. No line holds what
+`tokens_est` is the exact `o200k_base` count when the `tokens` extra is installed (the `serve token_count=exact` line
+says it is loaded). Without it, it is an estimate that runs high on most text and at most 12% low. No line holds what
 anyone said, the instructions, a tool's result or a provider's message. Other libraries' lines (Pipecat, the HTTP
 server) are written at WARNING and above as where they came from (module, function, line), their message's length
 and an exception's type, never their message: Pipecat's lines can hold conversation text at any level. No setting
@@ -474,8 +549,12 @@ POST /v1/realtime/sessions        Authorization: Bearer <operator key>
   session's harness, and may bring an `upstream` of its own.
 - What an operator hands is held only while it is used: when a turn or a call ends, however it ends, the upstream's
   token and the handed MCP servers' headers are dropped. A session an operator's text turn placed stays readable
-  for 10 minutes after its last turn (at most 1,000 such sessions, the oldest dropped first), then reads as an id
-  the server never had; a session with a running turn or a call is kept.
+  for a day after its last turn (`RTH_FINISHED_TTL_S`, 86,400 seconds), and at most 100,000 such sessions are kept
+  (`RTH_FINISHED_MAX`, the oldest dropped first). A session with a running turn or a call is kept.
+- A request that names a dropped session or one of its responses gets `410 session_expired`, which says when its last
+  turn ended and which bound dropped it (`detail.reason` is `ttl` or `max`). The server remembers that for as long
+  again, by the same two bounds; after that the id reads as one it never had (`404`). To any other key a dropped
+  session is a `404` from the start, as any session of another key is.
 - From any caller without an operator key, these fields (`harness`, `upstream`, `greet`) are ignored and named in
   `metadata.ignored_fields`.
 
@@ -508,7 +587,8 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   underscores. `text` is the result, as long as it is: the model is given all of it, and `truncated` in the answer is always
   false. One the model's provider will not take is refused with its reason, 422 on `text`. GPT-Live and Gemini Live may say so
   only later, after the `200`: then the stream has `realtime.tool_result.refused` {call_id, name, code, message}.
-  `arguments` is optional: a JSON object as a string of at most 512 characters, `"{}"` when left out.
+  `arguments` is optional: a JSON object as a string, `"{}"` when left out. Past 1,000,000 characters it is refused
+  (`422` on `arguments`, with both numbers), never cut.
 - The result goes to the model as a tool's data, never as a system message and never as the caller's words. On the
   OpenAI realtime wire (OpenAI, Azure OpenAI) it is a `function_call` item named `tool`, with `arguments` and a fresh
   `call_id` (`rth_res_…`), then its `function_call_output` holding the text, then a request for the model's answer.
@@ -522,7 +602,8 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   `name`, `chars`, `created_at`, and `task_id` and `status` when named, never the text), the event stream has `realtime.tool_result.delivered`, and the turn
   that answers it has no input.
 - A call takes as many as you send. They go in one after another, in the order they came, a result every 2 seconds: one
-  that comes sooner waits for its turn and is never refused for it. Give the request a timeout that allows for the ones
+  that comes sooner waits for its turn and is never refused for it. One that comes while the device is away or the
+  provider's connection is being replaced waits for it, for as long as the call lasts. Give the request a timeout that allows for the ones
   before it: an item that waits still goes in after the client that sent it has stopped waiting.
 - The answer comes once the result is in the call, without waiting for the model's answer:
 
@@ -532,9 +613,8 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
 | `401` | `missing_credential`, `invalid_credential` | No key, or not one of the server's (a device's connect token is no key). |
 | `403` | `operator_only` | An API key, even on a call it made. |
 | `404` | `session_not_found` | No such session, or another key's, as for an id the server never had. |
-| `409` | `call_ended` | The session has no live call: it ended (also while the item waited for its turn), its device never connected, or it was never a call. |
+| `409` | `call_ended` | The session has no live call: it ended (also while the item waited for its turn, for the device or for the provider's connection; the session's `undelivered.results` counts it), its device never connected, or it was never a call. |
 | `422` | `invalid_input`, with `param` | `tool`, `text` or `arguments` cannot be used, or the model's provider did not take the text (the message has its reason). |
-| `503` | `not_ready` | Nothing was delivered: the device was away, or the provider connection was being replaced, and it was not back within 10 seconds (each). Try again. |
 
 ## The API
 
@@ -551,7 +631,7 @@ server no longer holds. Neither has a limit of the harness's: a turn whose input
 | `WS /v1/realtime/connect?token=…` | A WebSocket call's device. Binary messages are PCM16 mono audio at 24 kHz, both ways. Text messages are JSON events; the first is `realtime.session.resume_token`. |
 | `POST /v1/realtime/connect?token=…` | A WebRTC call's device, the WHIP pattern: the SDP offer in (`application/sdp`), the answer out (`201`, with the device's resume token in `UHP-Resume-Token`). Audio is Opus; the device opens a data channel named `uhp`, which carries the same events both ways. The token may also come as `Authorization: Bearer`. |
 | `GET /v1/sessions/{id}/events` | The call's events (SSE), with one `sequence_number` from 0 across the whole call, ending with `realtime.session.ended`. |
-| `GET /v1/sessions/{id}` | The session: its status, its turns as UHP responses, the call's whole `usage` and `ended_reason`. |
+| `GET /v1/sessions/{id}` | The session: its status, its turns as UHP responses, the call's whole `usage` and `ended_reason`, `when_context_is_full`, `context_full` and `undelivered`. |
 | `POST /v1/sessions/{id}/cancel` | Hangs up. The session and its turns stay readable. |
 | `POST /v1/sessions/{id}/items` | An operator key only: puts a task's result into the live call, as a tool's data, and the model answers it ([above](#a-tasks-result-into-a-live-call)). |
 
@@ -566,8 +646,9 @@ result the operator put into the call), `realtime.tool_result.refused` {call_id,
 did not take it after all), `realtime.input_text.refused` {code, message} (nor words the caller typed), and
 `realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed`, `session_refused`
 (the model's provider refused the call's set-up, its instructions, tools or settings; an `error` event before it has the
-provider's reason) or `error`. The
-device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
+provider's reason), `context_full` (the model's context is full and the harness lets nothing be dropped; an `error`
+event before it has the provider's words) or `error`, and `undelivered` {typed, results, audio_ms}: what never reached
+the model because the call ended first. The device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
 
 **From the device**, six events are honoured:
@@ -591,7 +672,9 @@ The caller taps the answer or says it.
 - The tool takes what a task's `ask_user` takes:
   - a `choice` (several options with `multiple`, the caller's own words unless `allow_other` is false);
   - a `confirm`, a `number` (`min`, `max`, `step`) or `free_text`;
-  - or `title` and up to 8 `questions`, asked as one set.
+  - or `title` and `questions`, asked as one set.
+  - Every text, option and question goes on the screen whole, as many as the model gives. The one bound is the whole
+    ask's arguments: past 1,000,000 characters the tool is refused, and the model is told that number.
   - Never a `secret`: what the caller types would reach the model as their words.
 - The question is `realtime.input_request` {item} on the stream, in a task's `input_request` shape, with its `id`.
 - The device answers with `realtime.input_response`:

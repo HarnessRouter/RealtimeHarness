@@ -196,7 +196,7 @@ class _ProviderError(Exception):
     def __init__(self, err: dict):
         # the provider's own code and message: they describe the request, never our credential
         self.error = err
-        super().__init__(f"{err.get('code') or err.get('type') or 'error'}: {str(err.get('message') or '')[:300]}")
+        super().__init__(f"{err.get('code') or err.get('type') or 'error'}: {err.get('message') or ''}")
 
 
 async def _one_response(next_event: Callable[[], Awaitable[dict]], send: Callable[[dict], Awaitable[None]],
