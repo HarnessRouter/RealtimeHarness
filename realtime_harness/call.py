@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from . import live, logs
+from . import window as window_
 from .config import transcription_language
 from .credentials import Connection, CredentialError, Credentials
 from .device import SAMPLE_RATE
@@ -202,6 +203,9 @@ class CallRecord:
         # said (context_full_record)
         self.when_context_is_full = "end_call"
         self.context_full: dict | None = None
+        # what the harness dropped of the model's conversation to go on (drop_oldest, window.py): one entry per drop, numbers
+        # only, never what was dropped
+        self.context_dropped: list[dict] = []
         # what did not reach the model because the call ended first: words the caller typed, tasks' results the operator
         # put in (counted by the server, uhp.py), and milliseconds of the caller's audio held for a session that was not ready
         self.undelivered = {"typed": 0, "results": 0, "audio_ms": 0}
@@ -262,6 +266,12 @@ class CallRecord:
                  "created_at": int(time.time())}
         self.tool_results.append(entry)
         self.event({"type": "realtime.tool_result.delivered", "call_id": call_id, "name": name, "chars": int(chars), **ends})
+
+    def dropped(self, entry: dict) -> None:
+        """The harness dropped the oldest of the model's conversation to go on (window.dropped): kept in the record, and on
+        the stream as realtime.context.dropped. The record's turns still hold all of it; the model no longer does."""
+        self.context_dropped.append({**entry, "created_at": int(time.time())})
+        self.event({"type": "realtime.context.dropped", **entry})
 
     def refused(self, why: str, call_id: str | None = None, name: str = "") -> None:
         """A text the provider would not take, in its own words, on the stream: the caller's typed words
@@ -609,8 +619,13 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
     - A request the provider refuses (an `error` event) does not end the connection. Pipecat stops reading at
       any error, so one refused request (a barge-in's truncate, measured on Azure) left the call deaf.
     - A response's usage carries its image tokens, read from the provider's own `response.done`
-      (`_ResponseUsageTap`): Pipecat drops them."""
+      (`_ResponseUsageTap`): Pipecat drops them.
+    - On a call that may drop the oldest of the conversation (`_rth_window`, when_context_is_full: drop_oldest), every item
+      the provider adds is known by its id, and the ones the call starts from (`earlier`, and the same first messages of a
+      replacement connection's seed) are marked placed: window.py says what may go, and when. The provider's own
+      truncation stays "disabled"."""
     from pipecat.services.openai.realtime import events as ev
+    placed_count = len(earlier)         # a seed's first messages are the call's own: every seed starts with them
 
     # the items the harness puts into the conversation and the provider has not answered for yet, each by its own id and by
     # its event's: "" once the provider has it, its words when it will not take it, None when the connection went first
@@ -638,6 +653,14 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_over = None            # run_call's: set once the call is over; a wait for the connection ends with it
         _rth_alive = False          # the connection is set up (session.updated) and its socket has not ended
         _rth_audio = None           # the caller's audio held while the connection cannot take it (HeldAudio)
+        # drop_oldest (window.py): the conversation as the provider holds it, or None on a call that drops none of it
+        _rth_window: window_.Window | None = None
+        _rth_placed: frozenset = frozenset()    # the ids of the items this connection was seeded with from the call's start
+        _rth_drops: frozenset = frozenset()     # the event ids of the harness's deletes, to know a refusal of one
+        _rth_refit = False          # an answer refused for a full context is asked for again, after a drop, and not done yet
+        _rth_on_dropped = None      # told each drop (CallRecord.dropped)
+        _rth_usage = None           # the usage of the response.done being handled, as the provider sent it
+        _rth_ask_id = None          # the event id of the latest response.create, to know a refusal of it
 
         async def _send_user_audio(self, frame):
             # Pipecat sends it on whatever connection there is, and drops it while there is none (a replacement): it is
@@ -664,6 +687,13 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 logs.line("INFO", f"call.sent sid={self._rth_sid} event=session.update "
                                   + (f"{logs.size(said, 'instructions')}" if said is not None else "instructions=unchanged")
                                   + f" tools={len(getattr(s, 'tools', None) or [])}")
+                if self._rth_window is not None and said is not None:
+                    tools = getattr(s, "tools", None) or []
+                    self._rth_window.set_up(window_.count(said) + window_.count(json.dumps(tools, default=str)))
+            elif isinstance(event, ev.ConversationItemDeleteEvent) and self._rth_window is not None:
+                self._rth_window.forget(event.item_id)
+            elif isinstance(event, ev.ResponseCreateEvent):
+                self._rth_ask_id = event.event_id
             await super().send_client_event(event)
 
         async def _auth_headers(self) -> dict[str, str]:
@@ -677,10 +707,12 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             self._rth_alive = True
             seed, self._rth_seed = self._rth_seed, []
             logs.line("INFO", f"call.accepted sid={self._rth_sid} event=session.updated earlier_messages={len(seed or [])}")
-            for m in seed:
+            for n, m in enumerate(seed):
                 kind = "output_text" if m["role"] == "assistant" else "input_text"
                 for part in seed_parts(m["content"]):         # a long message as consecutive items, in order
                     item = ev.ConversationItem(type="message", role=m["role"], content=[ev.ItemContent(type=kind, text=part)])
+                    if n < placed_count:
+                        self._rth_placed = self._rth_placed | {item.id}      # what the call was placed with: kept in place
                     self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
                     create = ev.ConversationItemCreateEvent(item=item)
                     self._rth_setups = self._rth_setups | {create.event_id}      # refused, the model would not know what came before
@@ -717,14 +749,28 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             err = getattr(evt, "error", None)
             said = {"code": getattr(err, "code", None), "message": getattr(err, "message", None)}
             full = context_full(said) and self._rth_context_full is not None
+            if getattr(err, "event_id", None) in self._rth_drops:
+                # a delete of the harness's the provider would not do: the item was no longer there, or it stays; either way
+                # the next read sets the estimate right
+                self._rth_drops = self._rth_drops - {err.event_id}
+                logs.line("WARNING", f"call.drop_refused sid={self._rth_sid} code={logs.code(getattr(err, 'code', None))} "
+                                     f"param={logs.code(getattr(err, 'param', None))}")
+                return True
             if answered(getattr(err, "event_id", None), getattr(err, "message", None) or getattr(err, "code", None) or "refused"):
                 logs.line("WARNING", f"call.item_refused sid={self._rth_sid} code={logs.code(getattr(err, 'code', None))} "
                                      f"param={logs.code(getattr(err, 'param', None))}")
-                if full:
+                if full and self._rth_window is None:
                     self._rth_context_full(said)
                 return True                   # an item of the harness's: whoever put it in is told (_rth_put)
             if full:
                 logs.line("WARNING", f"call.context_full sid={self._rth_sid} code={logs.code(said['code'])}")
+                if self._rth_window is not None and not self._rth_refit:
+                    if getattr(err, "event_id", None) and err.event_id == self._rth_ask_id:
+                        self._response_active = False       # the response.create refused: no response.done will follow
+                    if await self._rth_drop("refused", self._rth_window.refused_plan(context_full_record(said).get("limit_tokens"))):
+                        self._rth_refit = True
+                        await self._rth_ask_answer()
+                        return True
                 self._rth_context_full(said)
                 return True
             if getattr(err, "code", None) == "response_cancel_not_active":
@@ -745,6 +791,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
 
         def _rth_note_usage(self, usage: dict | None) -> None:
             self._rth_images = openai_image_usage(usage)
+            self._rth_usage = usage if isinstance(usage, dict) else None
 
         async def start_llm_usage_metrics(self, tokens):
             # called once per `response.done`, from Pipecat's handler of the event the tap has just noted
@@ -777,6 +824,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             self._rth_seed = list(messages)
             self._rth_answer_owed = self._rth_taken_over = self._rth_cut = False       # the new connection has no response for them to follow
             self._rth_stop_waiting()
+            if self._rth_window is not None:
+                self._rth_window.restart()      # a new provider session: none of the old one's items, the window kept
+            self._rth_placed, self._rth_drops, self._rth_refit = frozenset(), frozenset(), False
             await self._disconnect()
             self._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
             await self._connect()
@@ -808,8 +858,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_again: asyncio.Task | None = None      # the wait before it is asked for again, until that answer begins
 
         def rth_busy(self) -> bool:
-            """Whether the turn goes on although its response ended: an answer there was no room for is asked for again."""
-            return self._rth_again is not None
+            """Whether the turn goes on although its response ended: an answer there was no room for is asked for again, or
+            one refused for a full context is, after a drop."""
+            return self._rth_again is not None or self._rth_refit
 
         def _rth_room_in(self, response) -> float | None:
             """How long to wait before an answer the provider had no room for is asked for again (no_room), or None: the
@@ -834,6 +885,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         async def _handle_evt_response_created(self, evt):
             unanswered.clear()                  # it takes in everything put in before it
             self._rth_stop_waiting()            # and what an answer is still owed to
+            if self._rth_window is not None:
+                self._rth_window.started()      # it reads what the conversation holds now
             await super()._handle_evt_response_created(evt)
 
         async def _rth_put(self, *items) -> bool:
@@ -946,7 +999,27 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             if getattr(self, "_response_create_owed", False):
                 self._rth_answer_owed = True
 
+        async def _rth_drop(self, trigger: str, plan: list) -> bool:
+            """Deletes the items `plan` names (window.Window.plan: units, oldest first), each by its id; the drop is in the
+            record and the log, as numbers. Whether anything was dropped."""
+            w = self._rth_window
+            gone = [item for unit in plan for item in unit]
+            if w is None or not gone:
+                return False
+            for item in gone:
+                delete = ev.ConversationItemDeleteEvent(item_id=item.id)
+                self._rth_drops = self._rth_drops | {delete.event_id}
+                await self.send_client_event(delete)        # and the window forgets it
+            entry = window_.dropped(trigger, "realtime", len(gone), sum(i.tokens or 0 for i in gone), w, w.read,
+                                    w.estimate(), w.placed_count())
+            logs.line("INFO", window_.log_line(self._rth_sid, entry))
+            if self._rth_on_dropped is not None:
+                self._rth_on_dropped(entry)
+            return True
+
         async def _handle_evt_conversation_item_added(self, evt):
+            if self._rth_window is not None:
+                self._rth_window.added(evt.item, getattr(evt, "previous_item_id", None), placed=evt.item.id in self._rth_placed)
             # A function call the harness put in to carry a task's result: no model asked for it and nothing runs for
             # it, so Pipecat, which tracks every function call item it is told of, is not told of it.
             if answered(evt.item.id, ""):
@@ -960,14 +1033,33 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             self._rth_cut = False
             wait = self._rth_room_in(evt.response)
             failed = (evt.response.status_details or {}).get("error") if evt.response.status == "failed" else None
-            if wait is not None:
+            full = bool(failed) and context_full(failed) and self._rth_context_full is not None
+            if full:
+                logs.line("WARNING", f"call.context_full sid={self._rth_sid} code={logs.code(failed.get('code'))}")
+            again = False                       # refused for a full context, it is asked for again after a drop
+            usage, self._rth_usage = self._rth_usage, None
+            if self._rth_window is not None:
+                # what the model read for this response, and what it wrote. Before Pipecat's own handling, which may ask for
+                # the next response at once (a tool's result): what is dropped goes before it
+                refit, self._rth_refit = self._rth_refit, False
+                read = self._rth_window.done(usage, evt.response.output or [])
+                if full and not refit:
+                    limit = context_full_record(failed).get("limit_tokens")
+                    again = await self._rth_drop("refused", self._rth_window.refused_plan(limit))
+                elif not full and self._rth_window.over(read):
+                    await self._rth_drop("proactive", self._rth_window.plan(self._rth_window.goal()))
+            if wait is not None or again:
                 evt.response.status = "incomplete"      # not the failure Pipecat would report: it is asked for again
             await super()._handle_evt_response_done(evt)
-            if failed and wait is None and self._rth_on_failed is not None:
+            if failed and wait is None and not again and self._rth_on_failed is not None:
                 self._rth_on_failed(failed, bool(evt.response.output))
-            if failed and context_full(failed) and self._rth_context_full is not None:
-                logs.line("WARNING", f"call.context_full sid={self._rth_sid} code={logs.code(failed.get('code'))}")
+            if full and not again:
                 self._rth_context_full(failed)
+            if again:
+                self._rth_typed_owed = self._rth_answer_owed = False        # the answer asked for again is theirs too
+                self._rth_refit = True
+                await self._rth_ask_answer()
+                return
             if wait is not None and not getattr(self, "_response_active", False):
                 self._rth_typed_owed = self._rth_answer_owed = False        # that answer is the one to these too
                 self._rth_stop_waiting()
@@ -1001,9 +1093,10 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
                 output=ev.AudioOutput(voice=harness.voice)),
             tools=functions or None, tool_choice="auto" if functions else None,
             # the provider's own default ("auto") drops the oldest of the conversation once it outgrows the model, and
-            # nobody is told. Only a harness that allows that gets it (when_context_is_full: drop_oldest); otherwise the
-            # provider says so, and the call ends (context_full)
-            truncation="auto" if harness.when_context_is_full == "drop_oldest" else "disabled"))
+            # nobody is told; what it drops first is what the call was placed with, its first items. So the provider is
+            # never asked to drop anything: on end_call a full context ends the call (context_full), and on drop_oldest
+            # the harness deletes the oldest of the conversation itself, and never a placed item (window.py)
+            truncation="disabled"))
     base = first.url.split("?", 1)[0]
     settings.model = first.model
     timeout = harness.tool_timeout_seconds + 5      # the executor's own limit answers first; this is only a backstop
@@ -1012,6 +1105,9 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
     # the key passed here is never sent: every connection authenticates through `connections`
     llm = _seeded(cls, earlier, connections, greet)(api_key="per-connection", base_url=base, settings=settings,
                                                     function_call_timeout_secs=timeout)
+    if harness.when_context_is_full == "drop_oldest":
+        llm._rth_window = window_.Window(harness.context_window_tokens, harness.context_reserve_percent,
+                                         harness.context_target_percent)
     tools = ToolsSchema(standard_tools=[FunctionSchema(
         name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
         required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
@@ -1335,10 +1431,12 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         logs.line("INFO", f"call.setup sid={record.session_id} harness={logs.code(record.harness_id)} model={logs.code(model)} "
                           f"{logs.size(instructions, 'instructions')} tools={len(functions)} earlier_messages={len(history or [])} "
                           f"greet={str(bool(greet)).lower()} max_minutes={harness.max_call_minutes} "
-                          f"when_context_is_full={logs.code(harness.when_context_is_full)}")
+                          f"when_context_is_full={logs.code(harness.when_context_is_full)} "
+                          f"context_window_tokens={harness.context_window_tokens}")
         llm._rth_on_greet, llm._rth_on_refused = record.note_greeted, record.refused
         record.held = getattr(llm, "rth_busy", None)
         llm._rth_on_failed = record.answer_failed
+        llm._rth_on_dropped = record.dropped            # drop_oldest: each drop of the oldest of the conversation
         llm._rth_on_brain_usage, llm._rth_on_voice_seconds = record.brain_usage, record.voice_seconds     # GPT-Live's two
 
         async def run_tool(params) -> None:
@@ -1443,20 +1541,24 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         if hasattr(llm, "_rth_refused"):
             llm._rth_refused = session_refused
 
-        def context_is_full(error: dict) -> None:
+        def context_is_full(error: dict, dropping: bool = False) -> None:
             """The provider says the conversation is longer than the model can read, on a call that lets it drop none of it
-            (when_context_is_full: end_call): the call ends with `context_full`, the caller is told, and the record has the
-            provider's words and its limit when they name one."""
+            (when_context_is_full: end_call), or, `dropping`, on one that has nothing more it may drop (the placed context
+            fills the model alone, or the answer asked for again after a drop was refused too): the call ends with
+            `context_full`, the caller is told, and the record has the provider's words and its limit when they name one."""
             if end_reason:
                 return
             record.context_full = context_full_record(error)
+            why = ("nothing more of it can be dropped" if dropping else "this call drops none of it")
             record.event({"type": "error", "error": {
                 "type": "provider_error", "code": "context_full", "param": None,
-                "message": "The conversation is longer than the model can read, and this call drops none of it: "
+                "message": f"The conversation is longer than the model can read, and {why}: "
                            f"{record.context_full['message'] or record.context_full['code']}"}})
             finish("context_full")
         if harness.when_context_is_full == "end_call":
             llm._rth_context_full = context_is_full
+        elif getattr(llm, "_rth_window", None) is not None:
+            llm._rth_context_full = functools.partial(context_is_full, dropping=True)
 
         transport = device.transport(on_device_event, finish)
         user_agg, assistant_agg = LLMContextAggregatorPair(context)

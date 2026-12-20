@@ -885,12 +885,15 @@ class Server:
             # the tasks' results the operator put into the call: tool data, kept apart from what the caller said
             d["tool_results"] = [dict(r) for r in call.record.tool_results]
             d["greeted"] = call.record.greeted          # the model was asked to speak first
-            # what the call did when the model's context filled: drop_oldest says the provider was allowed to drop the oldest
-            # of the conversation; context_full is the provider's words when the call ended for it, else null
+            # what the call did when the model's context filled: drop_oldest says the oldest of the conversation may have been
+            # dropped (context_dropped below says when, on the OpenAI wire and a GPT-Live brain); context_full is the
+            # provider's words when the call ended for it, else null
             d["when_context_is_full"] = call.record.when_context_is_full
             # what never reached the model because the call ended first (typed words, tasks' results, ms of held audio)
             d["undelivered"] = dict(call.record.undelivered)
             d["context_full"] = call.record.context_full
+            # what the harness dropped of the model's conversation to go on (drop_oldest): one entry per drop, numbers only
+            d["context_dropped"] = [dict(x) for x in call.record.context_dropped]
             if call.reason:
                 d["ended_reason"] = call.reason
             d["last_response_id"] = call.record.turns[-1].id if call.record.turns else None

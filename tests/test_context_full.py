@@ -1,8 +1,9 @@
 """What a call does when the model's context fills (the harness's `when_context_is_full`). By default (`end_call`) the
 provider is asked to drop nothing: OpenAI's truncation is "disabled" and Gemini Live's context window compression is off,
 and when the provider says the conversation is longer than the model reads, the call ends with `context_full`, the caller
-is told, and the record keeps the provider's words. `drop_oldest` lets the provider drop the oldest to go on, and the
-record says so."""
+is told, and the record keeps the provider's words. `drop_oldest` drops the oldest of the conversation to go on, the
+harness and never the provider (truncation stays "disabled"), and the record says so (test_context_window.py has the
+rest of it)."""
 import asyncio
 import json
 
@@ -78,7 +79,9 @@ def test_by_default_the_openai_provider_drops_nothing_and_a_full_context_ends_th
     assert rec["responses"][-1]["error"]["message"] == LIMITED
 
 
-def test_drop_oldest_lets_the_openai_provider_drop_the_oldest_and_the_record_says_so(mcp_url):
+def test_drop_oldest_drops_the_oldest_itself_with_the_providers_truncation_off_and_the_record_says_so(mcp_url):
+    """The provider is never asked to drop: it refuses the second answer, the harness deletes the first exchange by its ids
+    and asks for the answer again, and the call goes on."""
     fake = FakeRealtime([], window=100)
 
     async def go():
@@ -87,19 +90,25 @@ def test_drop_oldest_lets_the_openai_provider_drop_the_oldest_and_the_record_say
             await _two_typed(base, p, ends=False)
             return p, await p.hang_up()
     p, rec = asyncio.run(go())
-    assert fake.sessions[0]["truncation"] == "auto"
+    assert fake.sessions[0]["truncation"] == "disabled"
     assert rec["ended_reason"] == "hangup" and rec["context_full"] is None
     assert rec["when_context_is_full"] == "drop_oldest"
     assert not [e for e in p.events if e["type"] == "error"]
+    assert fake.refusals == 1 and len(fake.sessions[0]["deleted"]) == 2       # the first exchange: the typed words, the answer
+    (drop,) = rec["context_dropped"]
+    assert (drop["context"], drop["trigger"], drop["items"], drop["placed_items"]) == ("realtime", "refused", 2, 0)
+    assert [e for e in p.events if e["type"] == "realtime.context.dropped"][0]["items"] == 2
+    assert [t["status"] for t in rec["responses"]] == ["completed", "completed"]       # the second answered, once dropped
 
 
-def test_the_session_set_up_names_truncation_on_every_update(mcp_url):
-    """Every session.update the harness sends carries it: a later update (typed words switch the answer's modality)
-    must not put the provider back on its own default."""
+@pytest.mark.parametrize("when", ["end_call", "drop_oldest"])
+def test_the_session_set_up_names_truncation_on_every_update(mcp_url, when):
+    """Every session.update the harness sends carries it, "disabled" whatever the harness says: a later update (typed words
+    switch the answer's modality) must not put the provider back on its own default."""
     fake = FakeRealtime([])
 
     async def go():
-        async with serving(mcp_url, fake) as (base, server, creds):
+        async with serving(mcp_url, fake, when_context_is_full=when) as (base, server, creds):
             p = await Phone(base).call()
             await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello"}))
             await p.answers(1)
