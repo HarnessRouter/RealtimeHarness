@@ -48,6 +48,7 @@ from . import live
 from .config import transcription_language
 from .credentials import Connection, CredentialError, Credentials
 from .device import SAMPLE_RATE
+from . import ask
 from .tools import ToolExecutor
 
 # The provider says a response is done before Pipecat has started the tool calls it made, so the end of a
@@ -67,7 +68,7 @@ MAX_PROVIDER_RESUMES = 8
 # Design §5.2: the provider waits on a tool in silence, so the caller hears why before the wait starts.
 SAY_BEFORE_A_TOOL = "Before you use a tool, tell the caller in a few words what you are about to check."
 DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end",
-                 "realtime.input.text"}
+                 "realtime.input.text", "realtime.input_response"}
 TYPED_MAX = 4000                  # the most of one typed message the model is given; the rest is not sent
 TOOL_RESULT_MAX = 4000            # the most of one task's result the model is given (POST /v1/sessions/{id}/items)
 # A task's result that comes while the provider's connection is not ready (it is being replaced) waits this long for it,
@@ -764,9 +765,11 @@ def context_messages(history: list[dict]) -> list[dict]:
     return out
 
 
-def call_instructions(owner: str, has_tools: bool) -> str | None:
-    """The owner's instructions, and, when the call has tools, the one line design §5.2 adds."""
-    parts = [p for p in ((owner or "").strip(), SAY_BEFORE_A_TOOL if has_tools else "") if p]
+def call_instructions(owner: str, has_tools: bool, asking: bool = False) -> str | None:
+    """The owner's instructions, and, when the call has tools, the one line design §5.2 adds, and the one on questions
+    on the caller's screen when the call can put them (realtime_harness/ask.py)."""
+    parts = [p for p in ((owner or "").strip(), SAY_BEFORE_A_TOOL if has_tools else "",
+                         ask.INSTRUCTION if asking else "") if p]
     return "\n\n".join(parts) or None
 
 
@@ -827,6 +830,8 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
 
     gate = _gate_class()()
     llm = None
+    # the question standing on the call's screen (realtime_harness/ask.py); None: the call puts none
+    questions = ask.CallQuestions() if harness.ask_user else None
 
     def on_device_event(e: dict) -> None:
         t = str(e.get("type") or "")
@@ -850,19 +855,53 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                 return
             record.user_typed(text)
             loop.create_task(llm.rth_send_text(text))
+        elif t == "realtime.input_response":
+            # the caller's tapped answer to the question on their screen: checked against it, then their words
+            if questions is None or llm is None:
+                record.ignored_device_events += 1
+                return
+            try:
+                item, told = questions.answer(e)
+            except ask.Refused as r:
+                record.event({"type": "realtime.input_response.refused",
+                              "input_request_id": str(e.get("input_request_id") or "")[:64],
+                              "code": "input_response_invalid", "param": r.param, "message": r.detail})
+                return
+            record.event(ask.done_event(item, told))
+            record.user_typed(told)
+            loop.create_task(llm.rth_send_text(told))
 
     try:
         await executor.open()
         functions = executor.functions()
-        instructions = call_instructions(harness.instructions, bool(functions))
+        if questions is not None and any(f.get("name") == ask.TOOL_NAME for f in functions):
+            questions = None            # an MCP server's own ask_user keeps the name, and the call puts no question
+        if questions is not None:
+            functions = [*functions, ask.function()]
+        instructions = call_instructions(harness.instructions, bool(functions), questions is not None)
         llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
                                               earlier=context_messages(history or []), greet=greet)
         llm._rth_on_greet = record.note_greeted
         record.held = getattr(llm, "rth_busy", None)
 
         async def run_tool(params) -> None:
+            if questions is not None and params.function_name == ask.TOOL_NAME:
+                await params.result_callback(show_question(dict(params.arguments or {})))
+                return
             out = await executor.call(params.function_name, dict(params.arguments or {}), llm.rth_call_id(params.tool_call_id))
             await params.result_callback(out)
+
+        def show_question(args: dict) -> dict:
+            """The model's question, on the caller's screen at once: the tool returns, and the call goes on."""
+            try:
+                item, replaced = questions.ask(args)
+            except ask.Refused as r:
+                return {"error": "refused", "detail": f"{ask.TOOL_NAME}: {r.detail}"}
+            if replaced is not None:
+                record.event({"type": "realtime.input_request.closed", "input_request_id": replaced["id"],
+                              "reason": "replaced"})
+            record.event({"type": "realtime.input_request", "item": item})
+            return ask.tool_output(item)
         # a barge-in does not cancel a running tool (design §5.4): the provider answers the caller while the
         # call is open, and takes the late result afterwards; the result is always recorded
         llm.register_function(None, run_tool, cancel_on_interruption=False)
