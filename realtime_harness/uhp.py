@@ -28,13 +28,13 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
 from . import gemini, live, logs
-from .call import AnswersAll, CallRecord, NotReady, TextRefused, run_call
+from .call import AnswersAll, CallRecord, NotReady, TextRefused, billed, run_call
 from . import webrtc
 from .device import DeviceLink
 from .config import BRAIN_APIS, BRAIN_EFFORTS, ConfigError, HarnessConfig
-from .credentials import Brain, CredentialError, Credentials, HandedBrain, ServerCall
+from .credentials import Brain, CredentialError, Credentials, HandedBrain, HandedUpstreams, ServerCall
 from .brainturn import run_brain_turn
-from .textturn import Listener, TurnResult, run_text_turn
+from .textturn import Listener, TurnResult, failure, run_text_turn
 from .tools import TASK_ID, ToolExecutor
 
 VERSIONS = ["2026-10-04"]
@@ -215,13 +215,18 @@ class Task:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     subscribers: list[asyncio.Queue] = field(default_factory=list)
     runner: asyncio.Task | None = None
+    # how many times the turn was asked of the provider: 2 when the first failed before anything reached the caller and
+    # nothing was billed (Server._run), with that failure's type, code and param (never its words)
+    attempts: int = 1
+    first_attempt_error: dict | None = None
 
     def to_dict(self) -> dict:
         return {"id": self.id, "object": "response", "created_at": self.created_at, "status": self.status,
                 "error": self.error if self.status == "failed" else None, "incomplete_details": self.incomplete_details,
                 "previous_response_id": self.previous_response_id, "model": self.model,
                 "output": [dict(i) for i in self.output], "store": self.store, "usage": self.usage,
-                "metadata": dict(self.metadata)}
+                "metadata": dict(self.metadata), "attempts": self.attempts,
+                "first_attempt_error": dict(self.first_attempt_error) if self.first_attempt_error else None}
 
     def publish(self, ev: dict) -> None:
         for q in list(self.subscribers):
@@ -229,10 +234,24 @@ class Task:
 
 
 class StreamListener(Listener):
-    """A text turn's progress as UHP stream events (Streaming §2): per item, added, then its text, then done."""
+    """A text turn's progress as UHP stream events (Streaming §2): per item, added, then its text, then done. And as
+    `turn.*` log lines, codes and numbers only, as a call's steps are logged (logs.py)."""
 
     def __init__(self, task: Task):
         self.task = task
+        self.attempt = 1
+
+    def _where(self) -> str:
+        return f"sid={self.task.session.id} response={self.task.id} attempt={self.attempt}"
+
+    async def connected(self, code: str | None) -> None:
+        if code is None:
+            logs.line("INFO", f"turn.connect {self._where()} result=ok")
+        else:
+            logs.line("WARNING", f"turn.connect {self._where()} result=failed code={logs.code(code)}")
+
+    async def stepped(self, step: int, calls: int) -> None:
+        logs.line("INFO", f"turn.step {self._where()} step={step} tool_calls={calls}")
 
     def _index(self, item: dict) -> int:
         return next(i for i, it in enumerate(self.task.output) if it is item)
@@ -472,7 +491,7 @@ class Server:
             h = self._handed_harness(given)
         else:
             h = session.harness if session is not None else self.harness(str(meta.get("harness_id") or self.default_harness))
-        credentials = self._handed_upstream(upstream) if upstream is not None else self.credentials
+        credentials = self._handed_upstream(upstream, many=what == "turn") if upstream is not None else self.credentials
         if brain is not None:
             credentials = HandedBrain(credentials, self._handed_brain(brain))
         model = str(body.get("model") or h.default_model or self.models[0])
@@ -526,9 +545,18 @@ class Server:
             raise UhpError(400, "invalid_input", f"brain: {why}.", param="brain")
         return Brain(base_url=base, api_key=key, model=model, headers={}, api=api, reasoning_effort=effort)
 
-    def _handed_upstream(self, given) -> Credentials:
+    def _handed_upstream(self, given, many: bool = False) -> Credentials:
+        """The way to the provider an operator hands one call or text turn: {url, token} (ServerCall). A text turn's may
+        be a list of one or two of them (`many`): its first attempt runs on the first, and its one retry on the second
+        when there is one (HandedUpstreams). A call takes one."""
+        if many and isinstance(given, list):
+            if not 1 <= len(given) <= 2:
+                raise UhpError(400, "invalid_input", "upstream is an object {url, token}, or a list of one or two of them.",
+                               param="upstream")
+            return HandedUpstreams([self._handed_upstream(g) for g in given])
         if not isinstance(given, dict):
-            raise UhpError(400, "invalid_input", "upstream is an object: {url, token}.", param="upstream")
+            raise UhpError(400, "invalid_input", "upstream is an object: {url, token}." + (
+                " A list of one or two of them is for a text turn." if isinstance(given, list) else ""), param="upstream")
         try:
             return ServerCall(str(given.get("url") or ""), str(given.get("token") or ""))
         except CredentialError as e:
@@ -582,47 +610,78 @@ class Server:
 
     async def _run(self, task: Task, credentials: Credentials, handed_upstream: bool, earlier: list[dict], text: str,
                    instructions: str, max_step: int | None, timeout: float | None) -> None:
-        """`credentials` are this turn's way to the provider: an operator's upstream, held for this turn only and
-        forgotten when it ends (`handed_upstream`), or this server's own. `earlier` is the conversation the request's
-        input carried, after the session's own."""
+        """`credentials` are this turn's way to the provider: an operator's upstream (one, or two for the retry), held for
+        this turn only and forgotten when it ends (`handed_upstream`), or this server's own. `earlier` is the
+        conversation the request's input carried, after the session's own.
+
+        A turn that fails before anything reached the caller, with nothing billed, for a reason a new connection may not
+        meet (the provider could not be reached, or failed on its own side: `_again`), is asked once more on a new
+        connection, on the second upstream when the operator handed two. The response says so (`attempts`,
+        `first_attempt_error`)."""
         session = task.session
         executor = ToolExecutor(session.harness)
-        conn = None
+        brain_turn = live.is_live(task.model)
+        history = list(session.items) + earlier
+        listener = StreamListener(task)
         user_item = {"id": _rid("msg"), "type": "message", "role": "user", "status": "completed",
                      "content": [{"type": "input_text", "text": text}]}
         result = TurnResult(status="failed", error={"code": "harness_error", "message": "The turn did not run."})
+        logs.line("INFO", f"turn.start sid={session.id} response={task.id} kind={'brain' if brain_turn else 'text'} "
+                          f"model={logs.code(task.model)} upstream={'yes' if handed_upstream else 'no'} "
+                          f"earlier_items={len(history)}")
+
+        async def attempt() -> TurnResult:
+            conn = None
+            try:
+                if brain_turn:
+                    # a GPT-Live harness's typed turn: its brain answers, with the tools, and nothing is spoken
+                    h = session.harness
+                    b = credentials.brain(h.brain_model)
+                    return await run_brain_turn(
+                        b, api=b.api or h.brain_api,
+                        effort=b.reasoning_effort if b.reasoning_effort is not None else h.brain_reasoning_effort,
+                        instructions=instructions, executor=executor, history=history, text=text, listener=listener,
+                        cancelled=task.cancelled, max_step=max_step)
+                conn = await credentials.connect(task.model)
+                return await run_text_turn(conn, instructions=instructions, executor=executor, history=history,
+                                           text=text, listener=listener, cancelled=task.cancelled, max_step=max_step)
+            except CredentialError as e:
+                await listener.connected("provider_unavailable")
+                return TurnResult(status="failed", error=failure("provider_unavailable", str(e), True))
+            finally:
+                if conn is not None:
+                    await credentials.release(conn)
+
+        async def attempts() -> TurnResult:
+            first = await attempt()
+            if not self._again(task, first):
+                return first
+            err = first.error or {}
+            said = err.get("provider") or {}
+            task.attempts, listener.attempt = 2, 2
+            task.first_attempt_error = {"type": said.get("type") or "harness_error",
+                                        "code": said.get("code") or err.get("code") or "harness_error",
+                                        "param": said.get("param")}
+            logs.line("WARNING", f"turn.retry sid={session.id} response={task.id} attempt=2 "
+                                 f"first_type={logs.code(task.first_attempt_error['type'])} "
+                                 f"first_code={logs.code(task.first_attempt_error['code'])}")
+            credentials.again()
+            return await attempt()
+
         try:
             await executor.open()
-            if live.is_live(task.model):
-                # a GPT-Live harness's typed turn: its brain answers, with the tools, and nothing is spoken
-                h = session.harness
-                b = credentials.brain(h.brain_model)
-                turn = run_brain_turn(b, api=b.api or h.brain_api,
-                                      effort=b.reasoning_effort if b.reasoning_effort is not None else h.brain_reasoning_effort,
-                                      instructions=instructions, executor=executor,
-                                      history=list(session.items) + earlier, text=text, listener=StreamListener(task),
-                                      cancelled=task.cancelled, max_step=max_step)
-            else:
-                conn = await credentials.connect(task.model)
-                turn = run_text_turn(conn, instructions=instructions, executor=executor,
-                                     history=list(session.items) + earlier, text=text, listener=StreamListener(task),
-                                     cancelled=task.cancelled, max_step=max_step)
             if timeout:
                 try:
                     async with asyncio.timeout(timeout):
-                        result = await turn
+                        result = await attempts()
                 except TimeoutError:
                     result = TurnResult(status="incomplete", output=task.output, usage=task.usage)
                     task.incomplete_details = {"reason": "timeout_seconds"}
             else:
-                result = await turn
-        except CredentialError as e:
-            result = TurnResult(status="failed", error={"code": "provider_unavailable", "message": str(e)})
+                result = await attempts()
         except Exception as e:  # noqa: BLE001  # a failed task is a 200 with status failed, never a crash
             result = TurnResult(status="failed", error={"code": "harness_error", "message": f"The turn failed ({type(e).__name__})."})
         finally:
-            if conn is not None:
-                await credentials.release(conn)
             await executor.close()
             # what an operator handed for this turn alone goes as soon as it is over, however it ended
             if handed_upstream:
@@ -648,11 +707,27 @@ class Server:
         if session.expires:
             self.finished[session.id] = self.clock()
             self._sweep()
+        usage = task.usage or {}
+        logs.line("INFO" if task.status != "failed" else "WARNING",
+                  f"turn.end sid={session.id} response={task.id} status={task.status} "
+                  f"code={logs.code((task.error or {}).get('code')) if task.status == 'failed' else '-'} "
+                  f"attempts={task.attempts} input_tokens={int(usage.get('input_tokens') or 0)} "
+                  f"output_tokens={int(usage.get('output_tokens') or 0)}")
         terminal = {"completed": "response.completed", "incomplete": "response.incomplete"}.get(task.status, "response.failed")
         task.publish({"type": terminal, "response": task.to_dict()})
         task.done.set()
         for q in list(task.subscribers):
             q.put_nowait(None)
+
+    @staticmethod
+    def _again(task: Task, result: TurnResult) -> bool:
+        """Whether a typed turn's first attempt is asked once more, on a new connection: it failed for a reason a new
+        connection may not meet (the path's own `retry`: the provider could not be reached, or failed on its own side;
+        never a timeout, a caller's cancel, a full context or another refused request), before anything reached the
+        caller, so no tool ran, and with nothing billed."""
+        err = result.error or {}
+        return (result.status == "failed" and bool(err.get("retry")) and task.attempts == 1
+                and not task.cancelled.is_set() and not task.output and not result.output and not billed(result.usage))
 
     def continued(self, prev: str, meta: dict, kid: str) -> Session:
         """The session a `previous_response_id` continues: a text turn's, or a call's turn's. A call and the text

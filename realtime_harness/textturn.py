@@ -22,7 +22,7 @@ from typing import Awaitable, Callable
 import websockets
 
 from . import call as calls_
-from .call import no_room, openai_image_usage
+from .call import no_room, openai_image_usage, transient
 from .credentials import Connection
 from .tools import ToolExecutor
 
@@ -47,10 +47,24 @@ class TurnResult:
 
 
 class Listener:
-    """What a turn reports as it happens; the UHP layer turns these into stream events and the record."""
+    """What a turn reports as it happens; the UHP layer turns these into stream events and the record, and the log."""
     async def item_added(self, item: dict) -> None: ...
     async def text_delta(self, item: dict, delta: str) -> None: ...
     async def item_done(self, item: dict) -> None: ...
+    # the provider's connection is open (`code` None), or could not be opened (`code` says why); and a step began: a round
+    # of `calls` tool calls the model asked for, the `step`th of the turn. Codes and numbers only: they are logged
+    async def connected(self, code: str | None) -> None: ...
+    async def stepped(self, step: int, calls: int) -> None: ...
+
+
+def failure(code: str, message: str, retry: bool, provider: dict | None = None) -> dict:
+    """A failed turn's error: the `code` and `message` its response gives, and for the turn's one retry on a new
+    connection (uhp.Server._run) whether a new connection may not fail the same way (`retry`: the provider could not be
+    reached, or failed on its own side), with the provider's own `type`, `code` and `param` when it gave them (never its
+    words), which the response keeps as `first_attempt_error` when the turn was asked again."""
+    p = provider if isinstance(provider, dict) else {}
+    return {"code": code, "message": message, "retry": retry,
+            "provider": {k: (str(p[k]) if p.get(k) is not None else None) for k in ("type", "code", "param")}}
 
 
 def _add_usage(total: dict | None, u: dict | None) -> dict | None:
@@ -110,8 +124,10 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
     try:
         ws = await websockets.connect(conn.url, additional_headers=conn.headers, max_size=None, open_timeout=OPEN_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001  # the provider could not be reached; the message names no secret
-        return TurnResult(status="failed", error={"code": "provider_unavailable",
-                                                  "message": f"The model could not be reached ({type(e).__name__})."})
+        await listener.connected("provider_unavailable")
+        return TurnResult(status="failed", error=failure("provider_unavailable",
+                                                         f"The model could not be reached ({type(e).__name__}).", True))
+    await listener.connected(None)
     try:
         async def send(ev: dict) -> None:
             await ws.send(json.dumps(ev))
@@ -167,6 +183,7 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
             # the budget (Tasks §1.1: "at or after the budget"). Counted before the calls ran, as this was, a
             # budget of N ran N-1 rounds, and a budget of 1 ran no tool at all.
             steps += 1
+            await listener.stepped(steps, len(calls))
             if max_step is not None and steps > max_step:
                 result.status = "incomplete"          # the step budget ended the turn (Tasks §1.4)
                 return result
@@ -184,10 +201,14 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
                 return result
     except _ProviderError as e:
         return TurnResult(status="failed", output=result.output, usage=result.usage, model=result.model,
-                          error={"code": "provider_error", "message": str(e)})
-    except (asyncio.TimeoutError, websockets.ConnectionClosed) as e:
+                          error=failure("provider_error", str(e), transient(e.error), e.error))
+    except asyncio.TimeoutError as e:
+        # the provider went silent: a new connection would wait as long, so the turn ends here
         return TurnResult(status="failed", output=result.output, usage=result.usage, model=result.model,
-                          error={"code": "provider_error", "message": f"The model's connection ended ({type(e).__name__})."})
+                          error=failure("provider_error", f"The model's connection ended ({type(e).__name__}).", False))
+    except websockets.ConnectionClosed as e:
+        return TurnResult(status="failed", output=result.output, usage=result.usage, model=result.model,
+                          error=failure("provider_error", f"The model's connection ended ({type(e).__name__}).", True))
     finally:
         await ws.close()
 
@@ -277,4 +298,5 @@ async def _one_response(next_event: Callable[[], Awaitable[dict]], send: Callabl
                 return "incomplete", []
             details = resp.get("status_details") or {}
             err = details.get("error") or {}
-            raise _ProviderError({"code": err.get("code") or status, "message": err.get("message") or details.get("reason") or status})
+            raise _ProviderError({"type": err.get("type"), "code": err.get("code") or status, "param": err.get("param"),
+                                  "message": err.get("message") or details.get("reason") or status})

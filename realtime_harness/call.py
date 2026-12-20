@@ -585,6 +585,27 @@ def no_room(error: dict) -> bool:
     return "rate_limit" in str(error.get("code") or error.get("type") or "") and "too large" not in str(error.get("message") or "")
 
 
+# A provider's own failure, as its error names it: what a new request (an answer asked for once more, a typed turn on a
+# new connection) may not meet again.
+SERVER_CODES = frozenset({"server_error", "internal_error", "internal_server_error", "service_unavailable"})
+
+
+def transient(error: dict) -> bool:
+    """Whether the provider's error is its own failure (`server_error`), which the same request asked once more may not
+    meet. Never the request's own fault (`invalid_request_error`, a conversation longer than the model reads), and never a
+    lack of room, which is waited out where it comes (ROOM_WAITS_S)."""
+    if context_full(error) or no_room(error):
+        return False
+    return str(error.get("type") or "") == "server_error" or str(error.get("code") or "") in SERVER_CODES
+
+
+def billed(usage: dict | None) -> bool:
+    """Whether a response's usage, as the provider sent it, counts any token: one that does was billed."""
+    if not isinstance(usage, dict):
+        return False
+    return any(int(usage.get(k) or 0) > 0 for k in ("input_tokens", "output_tokens", "total_tokens"))
+
+
 def seed_parts(text: str, most: int = SEED_PART) -> list[str]:
     """`text` in consecutive parts of at most `most` characters that join back to it, each cut after a line's end, else a
     sentence's, else a space, where one falls in the part's second half."""
@@ -658,6 +679,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_placed: frozenset = frozenset()    # the ids of the items this connection was seeded with from the call's start
         _rth_drops: frozenset = frozenset()     # the event ids of the harness's deletes, to know a refusal of one
         _rth_refit = False          # an answer refused for a full context is asked for again, after a drop, and not done yet
+        _rth_once = False           # an answer the provider failed on its own side is asked for once more, and not done yet
         _rth_on_dropped = None      # told each drop (CallRecord.dropped)
         _rth_usage = None           # the usage of the response.done being handled, as the provider sent it
         _rth_ask_id = None          # the event id of the latest response.create, to know a refusal of it
@@ -826,7 +848,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             self._rth_stop_waiting()
             if self._rth_window is not None:
                 self._rth_window.restart()      # a new provider session: none of the old one's items, the window kept
-            self._rth_placed, self._rth_drops, self._rth_refit = frozenset(), frozenset(), False
+            self._rth_placed, self._rth_drops, self._rth_refit, self._rth_once = frozenset(), frozenset(), False, False
             await self._disconnect()
             self._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
             await self._connect()
@@ -858,9 +880,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_again: asyncio.Task | None = None      # the wait before it is asked for again, until that answer begins
 
         def rth_busy(self) -> bool:
-            """Whether the turn goes on although its response ended: an answer there was no room for is asked for again, or
-            one refused for a full context is, after a drop."""
-            return self._rth_again is not None or self._rth_refit
+            """Whether the turn goes on although its response ended: an answer there was no room for is asked for again, one
+            refused for a full context is, after a drop, and one the provider failed on its own side is, once."""
+            return self._rth_again is not None or self._rth_refit or self._rth_once
 
         def _rth_room_in(self, response) -> float | None:
             """How long to wait before an answer the provider had no room for is asked for again (no_room), or None: the
@@ -1038,6 +1060,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 logs.line("WARNING", f"call.context_full sid={self._rth_sid} code={logs.code(failed.get('code'))}")
             again = False                       # refused for a full context, it is asked for again after a drop
             usage, self._rth_usage = self._rth_usage, None
+            once, self._rth_once = self._rth_once, False
             if self._rth_window is not None:
                 # what the model read for this response, and what it wrote. Before Pipecat's own handling, which may ask for
                 # the next response at once (a tool's result): what is dropped goes before it
@@ -1048,16 +1071,28 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                     again = await self._rth_drop("refused", self._rth_window.refused_plan(limit))
                 elif not full and self._rth_window.over(read):
                     await self._rth_drop("proactive", self._rth_window.plan(self._rth_window.goal()))
-            if wait is not None or again:
+            # The provider failed on its own side before the answer began (no output item) and billed nothing: the same
+            # answer is asked for once more on the same connection. Never one that gave anything, whose tool may have
+            # run or whose words were heard, never one the provider counted tokens for, never twice in a row, and never
+            # for a full context or a lack of room, which have their own ways on above
+            retry = (bool(failed) and not full and wait is None and not again and not once and transient(failed)
+                     and not evt.response.output and not billed(usage))
+            if retry:
+                logs.line("WARNING", f"call.answer_retry sid={self._rth_sid} type={logs.code(failed.get('type'))} "
+                                     f"code={logs.code(failed.get('code'))}")
+            if wait is not None or again or retry:
                 evt.response.status = "incomplete"      # not the failure Pipecat would report: it is asked for again
             await super()._handle_evt_response_done(evt)
-            if failed and wait is None and not again and self._rth_on_failed is not None:
+            if failed and wait is None and not again and not retry and self._rth_on_failed is not None:
                 self._rth_on_failed(failed, bool(evt.response.output))
             if full and not again:
                 self._rth_context_full(failed)
-            if again:
+            if again or retry:
                 self._rth_typed_owed = self._rth_answer_owed = False        # the answer asked for again is theirs too
-                self._rth_refit = True
+                if again:
+                    self._rth_refit = True
+                else:
+                    self._rth_once = True
                 await self._rth_ask_answer()
                 return
             if wait is not None and not getattr(self, "_response_active", False):

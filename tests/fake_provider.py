@@ -30,6 +30,8 @@ tokens, as a provider does: what a response reads is its instructions and every 
 usage says it exactly (`input_tokens`), with what the response wrote (`output_tokens`). Over `window`, a session whose
 `truncation` is "disabled" refuses the response (context_length_exceeded; naming the limit with `says_limit`), and one on
 "auto" drops its oldest items until it fits, and tells nobody.
+`server_fail` fails that many responses, from the `server_fail_from`th asked for (counted from 0 across connections), on
+the provider's own side (`server_error`) before any output, with no usage (or with some, `server_fail_usage`).
 `conversation.item.delete` deletes an item by id and says so (conversation.item.deleted); an id the conversation does not
 hold is refused, as a provider refuses it. Each session's `deleted` holds the ids it deleted (`gone` the items), `orphans` the
 function call outputs a delete left without their call, at most, at any moment.
@@ -66,6 +68,7 @@ TOO_LONG = "Invalid 'item': string too long. Expected a string with maximum leng
 NO_ROOM = "Rate limit reached for this deployment. Try again in a moment."
 TOO_LARGE = "Request too large for throttling key. Capacity limit: 150000."
 OVER_WINDOW = "The conversation is longer than the model can read."
+SERVER_FAILED = "The server had an error while processing your request."
 SETUP_TOO_LONG = "Invalid 'session.instructions': string too long."
 
 
@@ -75,7 +78,10 @@ class FakeRealtime:
                  minted_for_audio: bool = False, session_delays: list[float] | None = None, refuse_over: int | None = None,
                  drop_on_item: bool = False, quiet_items: bool = False, slow: list[float] | None = None, tone_s: float = 0.4,
                  refuse_setup: bool = False, window: int | None = None, no_room: int = 0, no_room_says: str = NO_ROOM,
-                 count=None, audio_tokens: int = 0, says_limit: bool = False, lose: str = ""):
+                 count=None, audio_tokens: int = 0, says_limit: bool = False, lose: str = "",
+                 server_fail: int = 0, server_fail_from: int = 0, server_fail_usage: bool = False):
+        self.server_fail, self.server_fail_from, self.server_fail_usage = server_fail, server_fail_from, server_fail_usage
+        self.asked = 0                          # responses asked for, across connections
         self.lose = lose                        # an item whose words hold this is lost at once, and nobody is told
         self.refusals = 0                       # responses refused for the window
         self.count = count                      # text -> tokens: the fake reads in tokens, and its usage says how many
@@ -267,6 +273,17 @@ class FakeRealtime:
     async def _answer(self, s: dict, send, modalities: list[str]) -> None:
         """One response. A slow one (say_delay) is given while the provider goes on reading, as a real one does. Over the
         window it is refused (truncation "disabled"), or the oldest items go first ("auto")."""
+        self.asked += 1
+        if self.server_fail and self.asked > self.server_fail_from:
+            self.server_fail -= 1
+            rid = _id("resp")
+            await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
+            await send({"type": "response.done", "response": {
+                "id": rid, "status": "failed", "output": [], **({"usage": {"total_tokens": 12, "input_tokens": 12,
+                                                                        "output_tokens": 0}} if self.server_fail_usage else {}),
+                "status_details": {"type": "failed", "error": {"type": "server_error", "code": "server_error",
+                                                               "message": SERVER_FAILED}}}})
+            return
         if self.window is not None and self._read(s) > self.window and s.get("truncation") == "disabled":
             said = (f"This model's maximum context length is {self.window} tokens. " if self.says_limit else "") + OVER_WINDOW
             self.refusals += 1
