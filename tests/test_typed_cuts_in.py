@@ -126,7 +126,7 @@ def test_typed_words_cut_in_on_an_answer_that_is_all_here_and_only_playing(mcp_u
 
 def test_an_answer_tapped_on_the_screen_cuts_in_too(mcp_url):
     async def go():
-        async with ask_call.serving(mcp_url, FakeRealtime(["Please ask me."], tone_s=8.0)) as (base, server, creds):
+        async with ask_call.serving(mcp_url, FakeRealtime(["Please ask me."], tone_s=8.0), ask_user=True) as (base, server, creds):
             p = await Phone(base).call()
             await p.say()
             await p.answers(1)                                               # "Pick one on your screen", still being said
