@@ -65,6 +65,15 @@ def main(argv: list[str] | None = None) -> int:
                       f"finished_ttl_s={finished_ttl_s:g} finished_max={finished_max}")
     app = create_app(Server(harnesses, creds, keys, models=args.model, operator_keys=operators,
                             finished_ttl_s=finished_ttl_s, finished_max=finished_max))
+    # GPT-Live's start is counted exactly once o200k_base is loaded (the `tokens` extra); loading may fetch it once, so it is
+    # done beside the server, and a call that comes first is counted by the estimate (live.py ESTIMATE_SHARE)
+    import threading
+
+    from . import live
+
+    def tokenizer() -> None:
+        logs.line("INFO", f"serve token_count={'exact' if live.load_tokenizer() else 'estimate'}")
+    threading.Thread(target=tokenizer, name="rth-tokenizer", daemon=True).start()
     # log_config=None: the HTTP server's records go to the root logger, which logs.setup sends into the same log
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning", log_config=None)
     return 0

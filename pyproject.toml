@@ -22,6 +22,9 @@ webrtc = ["aiortc>=1.17,<2"]
 # calls on Gemini Live: Pipecat's Gemini Live service, on Google's client library (Apache-2.0), in the range
 # Pipecat 1.19.0 takes. A typed turn on Gemini Live needs nothing more than the core install.
 gemini = ["google-genai>=3.2,<4"]
+# GPT-Live's start counted exactly, in o200k_base tokens, so it is filled to the session's 8,192: without it, an estimate
+# that fills 88% of them
+tokens = ["tiktoken>=0.8"]
 
 [project.scripts]
 rth = "realtime_harness.cli:main"

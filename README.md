@@ -274,8 +274,15 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - Its first words of the answer come 0.55 to 0.85 s after the brain's answer reaches it.
   - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
     sooner.
-- **A long conversation**, or a long `input` on the call, is the brain's whole. GPT-Live takes 8,192 tokens of it when a
-  voice starts, so the voice gets the latest part that fits, and hands over what it does not have.
+- **A long conversation**, or a long `input` on the call, is the brain's whole. A GPT-Live session starts with at most
+  128 messages and 8,192 tokens (`o200k_base`), so the voice gets the latest of the conversation, filled to both. A
+  message the start holds only in part is split where a token begins, and its latest part goes in as it was written.
+  The voice hands over what it does not have. With the `tokens` extra (`pip install "realtime-harness[tokens]"`, which
+  adds `tiktoken`), the count is exact and the start is filled to 8,192 tokens. `tiktoken` reads `o200k_base` from its
+  cache (`TIKTOKEN_CACHE_DIR`), or fetches it once as the server starts; a call that comes before is counted by the
+  estimate. Without the extra, the count is an estimate that is at most 12% low, so the start is filled to 88% of them
+  (7,208). The `call.sent` line for `session.start` says `voice_start_messages=N of M`, whether one of them
+  is in part (`in_part`), and how it was counted (`count=exact` or `estimate`).
 - **Typed words** (`realtime.input.text`) go to the brain whole, since GPT-Live takes no typed turn, and the voice says
   its answer. When the brain is not through after 3 seconds, the voice says in a few words that it is on it.
   Typed while the voice speaks, they cut it off as Stop does: the brain has them at once, and a new voice (below) takes the
@@ -463,7 +470,8 @@ counts, codes and reasons:
 | `call.context_full` | The provider said the conversation is longer than the model can read, with its `code`. On `end_call` the call ends with `context_full`. |
 | `call.ended` | The reason, the minutes, the turns, the transport, the usage numbers, and what never reached the model because the call ended first: `undelivered_typed`, `undelivered_results`, `dropped_audio_ms`. |
 
-`tokens_est` is an estimate that runs high on most text and at most 12% low against `o200k_base`. No line holds what
+`tokens_est` is the exact `o200k_base` count when the `tokens` extra is installed (the `serve token_count=exact` line
+says it is loaded). Without it, it is an estimate that runs high on most text and at most 12% low. No line holds what
 anyone said, the instructions, a tool's result or a provider's message. Other libraries' lines (Pipecat, the HTTP
 server) are written at WARNING and above as where they came from (module, function, line), their message's length
 and an exception's type, never their message: Pipecat's lines can hold conversation text at any level. No setting
