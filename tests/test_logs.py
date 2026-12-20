@@ -16,7 +16,7 @@ from test_call_e2e import serving as serving_openai
 from test_live_call import MODEL
 from test_live_call import serving as serving_live
 
-SECRET = "the caller's card number is 4242"
+PLANTED = "the caller said the harbour opens at 4242"
 
 
 @pytest.fixture
@@ -34,18 +34,18 @@ def _from(name: str):
 
 def test_another_librarys_line_keeps_where_it_came_from_and_loses_its_text(lines):
     out = lines()
-    _from("pipecat.services.openai.realtime.llm").warning(SECRET)
-    _from("pipecat.services.openai.realtime.llm").info(SECRET)
-    _from("pipecat.services.openai.realtime.llm").debug(SECRET)
+    _from("pipecat.services.openai.realtime.llm").warning(PLANTED)
+    _from("pipecat.services.openai.realtime.llm").info(PLANTED)
+    _from("pipecat.services.openai.realtime.llm").debug(PLANTED)
     assert len(out) == 1, out
-    assert "pipecat.services.openai.realtime.llm" in out[0] and f"message withheld ({len(SECRET)} chars)" in out[0]
+    assert "pipecat.services.openai.realtime.llm" in out[0] and f"message withheld ({len(PLANTED)} chars)" in out[0]
     assert "4242" not in "".join(out)
 
 
 def test_no_level_writes_another_librarys_text_and_debug_is_only_the_harnesss_own(lines):
     out = lines("DEBUG")
-    _from("pipecat.processors.aggregators.llm_response_universal").debug(SECRET)
-    _from("pipecat.services.openai.realtime.llm").error(SECRET)
+    _from("pipecat.processors.aggregators.llm_response_universal").debug(PLANTED)
+    _from("pipecat.services.openai.realtime.llm").error(PLANTED)
     logs.line("DEBUG", "call.debug sid=s1 n=1")
     assert len(out) == 2, out
     assert "message withheld" in out[0] and "call.debug sid=s1 n=1" in out[1]
@@ -55,7 +55,7 @@ def test_no_level_writes_another_librarys_text_and_debug_is_only_the_harnesss_ow
 def test_an_exception_is_written_as_its_type_and_never_its_text_or_traceback(lines):
     out = lines()
     try:
-        raise ValueError(SECRET)
+        raise ValueError(PLANTED)
     except ValueError:
         _from("pipecat.workers.runner").exception("failed")
     assert len(out) == 1 and "[ValueError]" in out[0]
@@ -64,8 +64,8 @@ def test_an_exception_is_written_as_its_type_and_never_its_text_or_traceback(lin
 
 def test_the_standard_librarys_records_come_in_the_same_way(lines):
     out = lines()
-    logging.getLogger("some_library.server").error("Exception in application: %s", SECRET)
-    logging.getLogger("some_library.client").info("Request: %s", SECRET)
+    logging.getLogger("some_library.server").error("Exception in application: %s", PLANTED)
+    logging.getLogger("some_library.client").info("Request: %s", PLANTED)
     assert len(out) == 1 and "some_library.server" in out[0] and "message withheld" in out[0]
     assert "4242" not in "".join(out)
 
@@ -93,7 +93,7 @@ def test_serve_leaves_the_http_servers_logging_to_the_same_log(monkeypatch):
 
 def test_a_harness_module_that_logs_without_logs_line_is_withheld_too(lines):
     out = lines()
-    _from("realtime_harness.gemini_call").warning(SECRET)
+    _from("realtime_harness.gemini_call").warning(PLANTED)
     assert len(out) == 1 and "message withheld" in out[0] and "4242" not in out[0]
 
 
