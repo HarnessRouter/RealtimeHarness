@@ -527,3 +527,22 @@ def test_a_long_typed_message_and_a_long_result_arrive_whole(mcp_url):
     items = brain.requests[0]["input"]
     assert next(i for i in items if i.get("type") == "function_call_output")["output"] == result
     assert f"The caller typed: {typed}" in json.dumps(items)
+
+
+def test_data_the_call_is_only_to_know_reaches_the_brain_with_a_typed_question_too(mcp_url):
+    """Typed words go to the brain by themselves, with no transcript of the call: the fact is in its conversation already,
+    as a tool's output and not as the caller's words."""
+    fake, brain = FakeLive([]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            put = await _put(base, p, tool="screen", text="The caller opened the forecast page.", respond=False)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Tokyo?"}))
+            await p.answers(1)
+            return put
+    put = asyncio.run(go())
+    items = brain.requests[0]["input"]
+    out = next(i for i in items if i.get("type") == "function_call_output")
+    assert (out["call_id"], out["output"]) == (put["call_id"], "The caller opened the forecast page.")
+    assert "forecast page" not in json.dumps([i for i in items if i.get("role") == "user"])

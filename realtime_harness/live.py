@@ -322,19 +322,15 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             RESULT_READY_WAIT_S.
 
             With `respond` false it is data the call is only to know, and nothing is said: the voice keeps it to itself
-            (its thinking), and the brain reads it with the caller's next request (the hand-over's transcript)."""
+            (its thinking), and the brain has it with the caller's next request, spoken or typed."""
             if respond:
                 self._rth_resume = self._rth_quiet
             if not await self._rth_ready():
                 raise NotReady
             call_id = "rth_res_" + secrets.token_hex(8)
-            if not respond:
-                note = f"For this call to know, not said by the caller, from {name}: {text}"
-                await self._send_context_append(None, note, spoken=False)
-                self._transcript_fragments.append({"role": "user", "content": note + "\n"})
-                return call_id
             brain_knows(call_id, name, arguments, text)
-            await self._send_context_append(None, f"A result for the caller, from {name}: {text}", spoken=True)
+            about = "A result for the caller" if respond else "For this call to know, not said by the caller"
+            await self._send_context_append(None, f"{about}, from {name}: {text}", spoken=respond)
             return call_id
 
     settings = OpenAILiveLLMSettings(model=first.model, voice=harness.voice or None, system_instruction=voice)
