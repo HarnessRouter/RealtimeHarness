@@ -126,6 +126,7 @@ class Turn:
     output: list[dict] = field(default_factory=list)
     status: str = "in_progress"
     usage: dict | None = None
+    error: dict | None = None                # why it failed, when the provider said so
     message: dict | None = None          # the item carrying what the model said
     calls: dict[str, dict] = field(default_factory=dict)
 
@@ -169,7 +170,7 @@ class CallRecord:
         self._publish(ev)
 
     def response_dict(self, t: Turn) -> dict:
-        return {"id": t.id, "object": "response", "created_at": t.created_at, "status": t.status, "error": None,
+        return {"id": t.id, "object": "response", "created_at": t.created_at, "status": t.status, "error": t.error,
                 "incomplete_details": None, "previous_response_id": t.previous_response_id, "model": self.model,
                 "input": t.input, "output": t.output, "store": True, "usage": t.usage,
                 "metadata": {"session_id": self.session_id, "harness_id": self.harness_id, "realtime": True}}
@@ -249,7 +250,8 @@ class CallRecord:
         # belong to the turn that answers them, not to the one they cut off.
         if self.current is not None and not self.current.input:
             self.current.input.append(item)
-        elif self.current is None and self.turns and not self.turns[-1].input and self.turns[-1].status == "completed":
+        elif (self.current is None and self.turns and not self.turns[-1].input
+              and (self.turns[-1].status == "completed" or self.turns[-1].error)):
             self.turns[-1].input.append(item)
         else:
             self.pending_input.append(item)
@@ -394,6 +396,19 @@ class CallRecord:
                     and bool(t.output) and t.output[-1].get("type") == "message")
         self.end_turn("completed" if answered else "failed")
 
+    def answer_failed(self, error: dict, begun: bool) -> None:
+        """The provider gave no answer and said why: a turn that fails with its words. A turn opens as the model speaks, so
+        without this the caller's words had no turn at all. `begun`: some of the answer was given before it failed."""
+        t = self.current
+        if t is not None and t.calls_pending():
+            return                                  # the model has not been asked for this turn's answer yet
+        if t is not None and not begun and t.output and t.output[-1].get("type") == "message":
+            self.end_turn("completed")              # it had its answer: this one was to what came after
+        t = self.open_turn()
+        t.error = {"code": str(error.get("code") or error.get("type") or "provider_error"),
+                   "message": str(error.get("message") or "The model gave no answer.")[:300]}
+        self.end_turn("failed")
+
     def end_turn(self, status: str = "completed") -> None:
         self._cancel_ending()
         t = self.current
@@ -480,6 +495,17 @@ class _ResponseUsageTap:
         return message
 
 
+# A provider that has no room for an answer says so and gives none (measured on Azure, 2026-12-20: a response.done that
+# failed with `inference_rate_limit_exceeded`; its tokens are counted by the minute, for every call of the deployment). It is
+# asked again after each of these waits, a minute in all: the caller waits for an answer rather than getting none.
+ROOM_WAITS_S = (2.0, 4.0, 8.0, 15.0, 15.0, 15.0)
+
+
+def no_room(error: dict) -> bool:
+    """Whether the provider had no room for an answer just now. One too large for a whole minute never gets any."""
+    return "rate_limit" in str(error.get("code") or error.get("type") or "") and "too large" not in str(error.get("message") or "")
+
+
 def seed_parts(text: str, most: int = SEED_PART) -> list[str]:
     """`text` in consecutive parts of at most `most` characters that join back to it, each cut after a line's end, else a
     sentence's, else a space, where one falls in the part's second half."""
@@ -535,6 +561,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_answer_owed = False    # a response the harness asked for (a task's result, the greeting) is owed
         _rth_greet = greet          # the model speaks first on this call, once (cleared when it is asked to)
         _rth_on_greet = None        # told when the greeting is asked for (the record's `greeted`)
+        _rth_on_failed = None       # told the provider's error when it gave no answer (CallRecord.answer_failed)
         _rth_refused = None         # told (the provider's message, its param) when it refuses the session's own set-up
         # the event ids of the session updates sent on this connection, and of the messages the call starts with
         _rth_setups: frozenset = frozenset()
@@ -633,6 +660,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             """A new provider connection, on a fresh credential, seeded with `messages` (what each side said)."""
             self._rth_seed = list(messages)
             self._rth_answer_owed = self._rth_taken_over = self._rth_cut = False       # the new connection has no response for them to follow
+            self._rth_stop_waiting()
             await self._disconnect()
             self._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
             await self._connect()
@@ -660,8 +688,36 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             if not self._rth_cut:
                 await super()._handle_evt_audio_transcript_delta(evt)
 
+        _rth_full = 0               # how often in a row the provider had no room for an answer
+        _rth_again: asyncio.Task | None = None      # the wait before it is asked for again, until that answer begins
+
+        def rth_busy(self) -> bool:
+            """Whether the turn goes on although its response ended: an answer there was no room for is asked for again."""
+            return self._rth_again is not None
+
+        def _rth_room_in(self, response) -> float | None:
+            """How long to wait before an answer the provider had no room for is asked for again (no_room), or None: the
+            response is no such one, some of it was given, or it was asked for often enough."""
+            error = ((response.status_details or {}).get("error") or {}) if response.status == "failed" else {}
+            if response.output or not no_room(error) or self._rth_full >= len(ROOM_WAITS_S):
+                self._rth_full = 0
+                return None
+            self._rth_full += 1
+            return ROOM_WAITS_S[self._rth_full - 1]
+
+        async def _rth_when_there_is_room(self, wait: float) -> None:
+            await asyncio.sleep(wait)
+            if not getattr(self, "_response_active", False):
+                await self._create_response()
+
+        def _rth_stop_waiting(self) -> None:
+            again, self._rth_again = self._rth_again, None
+            if again is not None and again is not asyncio.current_task():
+                again.cancel()
+
         async def _handle_evt_response_created(self, evt):
             unanswered.clear()                  # it takes in everything put in before it
+            self._rth_stop_waiting()            # and what an answer is still owed to
             await super()._handle_evt_response_created(evt)
 
         async def _rth_put(self, *items) -> bool:
@@ -789,7 +845,18 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         async def _handle_evt_response_done(self, evt):
             owed = getattr(self, "_rth_typed_owed", False) or self._rth_answer_owed
             self._rth_cut = False
+            wait = self._rth_room_in(evt.response)
+            failed = (evt.response.status_details or {}).get("error") if evt.response.status == "failed" else None
+            if wait is not None:
+                evt.response.status = "incomplete"      # not the failure Pipecat would report: it is asked for again
             await super()._handle_evt_response_done(evt)
+            if failed and wait is None and self._rth_on_failed is not None:
+                self._rth_on_failed(failed, bool(evt.response.output))
+            if wait is not None and not getattr(self, "_response_active", False):
+                self._rth_typed_owed = self._rth_answer_owed = False        # that answer is the one to these too
+                self._rth_stop_waiting()
+                self._rth_again = asyncio.get_running_loop().create_task(self._rth_when_there_is_room(wait))
+                return
             if owed:
                 self._rth_typed_owed = self._rth_answer_owed = False
                 if not getattr(self, "_response_active", False):     # Pipecat made none for a tool's result
@@ -1121,6 +1188,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                                               earlier=context_messages(history or []), greet=greet)
         llm._rth_on_greet, llm._rth_on_refused = record.note_greeted, record.refused
         record.held = getattr(llm, "rth_busy", None)
+        llm._rth_on_failed = record.answer_failed
         llm._rth_on_brain_usage, llm._rth_on_voice_seconds = record.brain_usage, record.voice_seconds     # GPT-Live's two
 
         async def run_tool(params) -> None:

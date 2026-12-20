@@ -13,7 +13,9 @@ from realtime_harness.credentials import Connection
 from realtime_harness.textturn import Listener, run_text_turn
 from realtime_harness.tools import ToolExecutor
 
-from fake_provider import OVER_WINDOW, FakeRealtime
+from fake_provider import NO_ROOM, OVER_WINDOW, TOO_LARGE, FakeRealtime
+
+from realtime_harness import call
 
 ASKED = "my-deployment"
 
@@ -59,6 +61,20 @@ def test_a_message_longer_than_the_model_can_read_fails_with_the_providers_reaso
     fake = FakeRealtime([], window=len(long))
     assert asyncio.run(_turn(fake, long)).status == "completed"
     assert fake.sessions[0]["items"][0]["content"][0]["text"] == long                    # what fits is read whole
+
+
+def test_a_typed_turn_waits_for_room_and_says_so_when_there_is_none(monkeypatch):
+    """The provider counts tokens by the minute for everyone: a turn it had no room for just now is asked for again. One too
+    large for a whole minute never gets any, so it fails at once."""
+    monkeypatch.setattr(call, "ROOM_WAITS_S", (0.01, 0.01))
+    fake = FakeRealtime([], no_room=2)
+    assert asyncio.run(_turn(fake)).status == "completed" and fake.sessions[0]["creates"] == 3
+    full = FakeRealtime([], no_room=9)
+    none = asyncio.run(_turn(full))
+    assert none.status == "failed" and NO_ROOM in none.error["message"] and full.sessions[0]["creates"] == 3
+    large = FakeRealtime([], no_room=9, no_room_says=TOO_LARGE)
+    never = asyncio.run(_turn(large))
+    assert never.status == "failed" and TOO_LARGE in never.error["message"] and large.sessions[0]["creates"] == 1
 
 
 def test_a_typed_turns_usage_carries_the_image_tokens_the_provider_reported():

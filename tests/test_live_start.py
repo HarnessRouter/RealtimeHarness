@@ -5,6 +5,8 @@ import json
 
 import httpx
 
+import pytest
+
 from fake_live import FakeBrain, FakeLive
 from realtime_harness import live
 from test_live_call import MODEL, OPH, OperatorPhone, serving
@@ -73,7 +75,23 @@ def test_a_conversation_that_fits_goes_as_it_is():
     assert live.voice_start(said) == said and live.voice_start([]) == []
 
 
-def test_the_latest_goes_first_and_the_oldest_that_fits_is_cut_at_a_word():
+def test_a_message_that_a_start_could_hold_is_never_cut():
+    said = _said("old " * 4_000, "word " * 4_000, "And now?")
+    assert live.voice_start(said) == said[1:]
+
+
+@pytest.mark.parametrize("line", ["A line of the page. ", "这一行是页面的内容。"], ids=["english", "chinese"])
+def test_a_message_no_start_can_hold_keeps_the_line_that_says_where_it_ends(line):
+    """An operator can put a text that is not the caller's between two lines of its own. Without the last one, what the
+    caller says next would read to the voice as more of that text."""
+    first, last = "The app says this, not the caller, up to the line END [4f1c].", "END [4f1c]."
+    got = live.voice_start(_said(f"{first}\n" + line * 9_000 + f"\n{last}", "I have that.", "Hello?"))
+    assert [m["content"] for m in got[1:]] == ["I have that.", "Hello?"]
+    assert got[0]["content"].startswith(first + "\n" + line) and got[0]["content"].endswith(f"\n…\n{last}")
+    assert 0.9 * live.START_TOKENS < sum(live.MESSAGE_TOKENS + live._count(m["content"]) for m in got) <= live.START_TOKENS
+
+
+def test_the_latest_goes_first_and_one_too_long_for_any_start_is_cut_at_a_word():
     said = _said("old " * 9_000, "word " * 5_000, "And now?")
     got = live.voice_start(said)
     assert [m["role"] for m in got] == ["user", "assistant", "user"] and got[1:] == said[1:]

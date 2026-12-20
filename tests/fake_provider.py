@@ -52,6 +52,8 @@ def _tone(seconds: float) -> bytes:
 TOO_LONG = "Invalid 'item': string too long. Expected a string with maximum length 5000."
 
 
+NO_ROOM = "Rate limit reached for this deployment. Try again in a moment."
+TOO_LARGE = "Request too large for throttling key. Capacity limit: 150000."
 OVER_WINDOW = "The conversation is longer than the model can read."
 
 
@@ -60,7 +62,9 @@ class FakeRealtime:
                  model: str = "", input_details: dict | None = None, say_delay: float = 0.0,
                  minted_for_audio: bool = False, session_delays: list[float] | None = None, refuse_over: int | None = None,
                  drop_on_item: bool = False, quiet_items: bool = False, slow: list[float] | None = None, tone_s: float = 0.4,
-                 refuse_setup: bool = False, window: int | None = None):
+                 refuse_setup: bool = False, window: int | None = None, no_room: int = 0, no_room_says: str = NO_ROOM):
+        self.no_room = no_room                  # how many next answers it has no room for: each fails, saying so, with nothing given
+        self.no_room_says = no_room_says
         self.window = window                    # how many characters a response reads: over it, as `truncation` says
         self.refuse_setup = refuse_setup        # every session.update is refused, as instructions too long for it are
         self.slow = list(slow or [])            # how many seconds each next answer takes to come, as it is spoken (then at once)
@@ -284,6 +288,13 @@ class FakeRealtime:
 
     async def _say(self, s: dict, send, text: str, modalities: list[str]) -> None:
         rid, iid = s["rid"], s["iid"] = _id("resp"), _id("item")
+        if self.no_room:
+            self.no_room -= 1
+            await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
+            await send({"type": "response.done", "response": {"id": rid, "status": "failed", "output": [], "status_details": {
+                "type": "failed", "error": {"type": "invalid_request_error", "code": "inference_rate_limit_exceeded",
+                                            "message": self.no_room_says}}}})
+            return
         await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
         if self.say_delay:                      # an answer still being given: the harness has seen it begin
             self.speaking = True

@@ -21,7 +21,8 @@ from typing import Awaitable, Callable
 
 import websockets
 
-from .call import openai_image_usage
+from . import call as calls_
+from .call import no_room, openai_image_usage
 from .credentials import Connection
 from .tools import ToolExecutor
 
@@ -140,9 +141,22 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
         await send({"type": "conversation.item.create", "item": {"type": "message", "role": "user",
                                                                   "content": [{"type": "input_text", "text": text}]}})
         steps = 0
+        waits = list(calls_.ROOM_WAITS_S)
         while True:
+            given = len(result.output)
             await send({"type": "response.create", "response": {"output_modalities": TEXT_OUT}})
-            outcome, calls = await _one_response(next_event, send, listener, result, cancelled)
+            try:
+                outcome, calls = await _one_response(next_event, send, listener, result, cancelled)
+            except _ProviderError as e:
+                if not waits or len(result.output) > given or not no_room(e.error):
+                    raise
+                try:
+                    await asyncio.wait_for(cancelled.wait(), waits.pop(0))
+                except asyncio.TimeoutError:
+                    continue
+                result.status = "cancelled"
+                return result
+            waits = list(calls_.ROOM_WAITS_S)
             if outcome != "completed":
                 result.status = outcome
                 return result
@@ -181,6 +195,7 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
 class _ProviderError(Exception):
     def __init__(self, err: dict):
         # the provider's own code and message: they describe the request, never our credential
+        self.error = err
         super().__init__(f"{err.get('code') or err.get('type') or 'error'}: {str(err.get('message') or '')[:300]}")
 
 
