@@ -53,7 +53,8 @@ PIECE_TOO_LONG = "Content is over the limit of 500 tokens."
 class FakeLive:
     def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
                  seconds: list[float] | None = None, refuse: str = "", silent_close: bool = False,
-                 unfinished: str = ""):
+                 unfinished: str = "", refuse_setup: bool = False):
+        self.refuse_setup = refuse_setup     # every session.start is refused, as instructions too long for it are
         self.unfinished = unfinished         # a piece with these words is still going in when the session closes
         self.silent_close = silent_close     # a session it is asked to close, it closes with no word and no last count
         self.refuse = refuse                 # a piece with these words is refused, as one over the limit is
@@ -85,6 +86,12 @@ class FakeLive:
         s = {"start": first["session"], "sent": [], "auth": h.get("Authorization") or h.get("api-key"),
              "handovers": 0, "id": _id("live")}
         self.sessions.append(s)
+        if self.refuse_setup:
+            await ws.send(json.dumps({"event_id": _id("event"), "type": "error", "error": {
+                "type": "invalid_request_error", "code": "invalid_value", "param": "session.instructions",
+                "message": "Invalid 'session.instructions': string too long.", "client_event_id": first.get("event_id")}}))
+            await ws.wait_closed()
+            return
 
         async def send(ev: dict) -> None:
             await ws.send(json.dumps({"event_id": _id("event"), **ev}))

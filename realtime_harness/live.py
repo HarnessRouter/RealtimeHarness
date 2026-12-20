@@ -219,6 +219,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         _rth_on_greet = None
         _rth_greet = greet
         _rth_on_refused = None                     # (why, call_id, tool): a text the provider would not take (CallRecord.refused)
+        _rth_refused = None                        # (message, param): the provider refused the session's own set-up (call._seeded)
         _rth_on_brain_usage = None                 # (tokens, model): one response of the brain (CallRecord.brain_usage)
         _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
         _rth_seconds = 0.0                         # what this connection's session has reported so far
@@ -352,6 +353,12 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 return
             if result is not None and self._rth_on_refused is not None:      # the voice does not have this piece of it
                 self._rth_on_refused(str(evt.error.message or evt.error.code)[:300], *result)
+            setup = not self._session_started_on_connection and evt.error.type == "invalid_request_error"
+            if (setup or str(evt.error.param or "").startswith("session.")) and self._rth_refused is not None:
+                # session.start refused: its instructions or settings, which a new connection would only have refused
+                # again. The call ends and says why, as on the OpenAI wire.
+                self._rth_refused(str(evt.error.message or evt.error.code or "")[:300], evt.error.param)
+                return
             await super()._handle_evt_error(evt)
 
         async def _report_usage(self, usage):
