@@ -360,7 +360,7 @@ max_call_minutes: 20            # default 30; the call ends with reason "budget"
 transcription_model: ""         # the provider's model that transcribes the caller; empty: the provider's default
 languages: [en-US]              # what callers speak (BCP-47), the most likely first; left out, detected per line
 brain_model: gpt-5.5            # GPT-Live only: the model it hands the reasoning to, with the tools
-ask_user: true                  # default true: the model may put a question on the caller's screen; false: none
+ask_user: true                  # default false; true: the model may put a question on the caller's screen
 disabled_tools: [delete_account]
 mcp_servers:
   - name: orders
@@ -554,7 +554,8 @@ The caller taps the answer or says it.
   - One that does not is `realtime.input_response.refused` {input_request_id, code, param, message}, and the
     question still stands.
 - The model's next question replaces the standing one (`realtime.input_request.closed`, reason `replaced`).
-- The harness's `ask_user: false` takes the tool away, and the call is a conversation only.
+- It is off unless the harness sets `ask_user: true`, because the caller's app has to show the event. Without it there is no
+  such tool, and the call is a conversation only.
 
 A mute takes effect at once. If the caller was heard since the last one, the model then hears one second of silence, so
 that words said right up to the mute end their turn and are answered (hold-to-talk, let go right after the last word).
