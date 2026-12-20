@@ -308,7 +308,8 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
     it ends. The time between two turns is on the turn before it; the call's `usage` has all of it. A connection that drops
     reports no last count, so the seconds since its previous report are missing.
   - `input_tokens`, `output_tokens`, `total_tokens` and `cache_read_tokens` (inside `input_tokens`): the brain's, and
-    `brain_model` names the brain. A text turn on the brain has the same fields and no `voice_seconds`.
+    `brain_model` names the brain. A text turn on the brain has the same fields and no `voice_seconds`. A turn the voice
+    answers without the brain has its `voice_seconds`, zero tokens and no `brain_model`.
 - **The deployment** of a GPT-Live model on Azure is named as the model (`gpt-live-1.2`). `RTH_AZURE_DEPLOYMENT`
   is the realtime model's.
 
