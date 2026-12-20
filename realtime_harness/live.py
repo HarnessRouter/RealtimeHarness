@@ -71,12 +71,24 @@ def chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:
     return out + ([rest] if rest else [])
 
 
+def callers_speak(languages: list[str]) -> str:
+    """The harness's `languages` in words, for the voice and the brain alike ("" when it names none). The GPT-Live session
+    has no field for a language (Pipecat's SessionConfig, and the wire refuses a field it does not know), so what the other
+    wires take as the transcription's setting is an instruction here."""
+    if not languages:
+        return ""
+    if len(languages) == 1:
+        return f"The caller speaks {languages[0]}: take what they say as that language."
+    return (f"The caller speaks one of these languages, the most likely first: {', '.join(languages)}. Take what they say "
+            "as one of them.")
+
+
 def brain_service(brain: "Brain", harness):
     """The brain's LLM service: the Responses API (`brain_api: responses`, the default), where a reasoning model takes
     tools and a reasoning effort together, or chat completions (`brain_api: chat`). Azure refuses function tools with a
     reasoning effort on chat completions for a reasoning model (measured on gpt-6.1, 2026-10-19), so a brain that must
     reason and call tools runs on Responses. Nothing is stored at the provider (Pipecat sends store false)."""
-    system = (harness.instructions or "").strip() or None
+    system = "\n\n".join(p for p in ((harness.instructions or "").strip(), callers_speak(harness.languages)) if p) or None
     # an operator's per-call brain says how it is asked and how much it reasons (credentials.Brain), over the harness's
     api = getattr(brain, "api", "") or getattr(harness, "brain_api", "responses")
     if api == "chat":
@@ -121,7 +133,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     worker = BackendLLMWorker(llm=brain_llm, context=LLMContext(list(said), tools) if tools else LLMContext(list(said)),
                               name=f"rth-brain-{secrets.token_hex(6)}", pairing_instruction=BRAIN_PAIRING,
                               transform_output=told)
-    voice = "\n\n".join(p for p in ((harness.instructions or "").strip(), VOICE_NOTE) if p)
+    voice = "\n\n".join(p for p in ((harness.instructions or "").strip(), callers_speak(harness.languages), VOICE_NOTE) if p)
     start = said + ([{"role": "developer", "content": GREETING}] if greet else [])
 
     class Live(OpenAILiveLLMService):

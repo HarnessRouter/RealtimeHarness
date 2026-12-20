@@ -284,8 +284,9 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - **The voice connection**: the upstream's mint answers
     `{"provider": "openai-live", "url": "wss://…/live/sessions", "token": "…", "deployment": "…"}`. The token opens
     that one connection.
+- **Languages.** The GPT-Live session has no field for a language, so the harness's `languages` are told to the voice and to
+  the brain, in one line of their instructions.
 - **Not yet:**
-  - The harness's `languages` are not passed to GPT-Live, which detects the caller's language itself.
   - The record has no usage for the voice, which the provider counts in seconds.
 - **The deployment** of a GPT-Live model on Azure is named as the model (`gpt-live-1.2`). `RTH_AZURE_DEPLOYMENT`
   is the realtime model's.

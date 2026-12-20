@@ -414,3 +414,26 @@ def test_a_mute_right_after_the_last_word_ends_the_turn_on_gpt_live_too(mcp_url)
             return await p.hang_up()
     rec = asyncio.run(go())
     assert _messages(rec["responses"][0])[-1] == "The weather in Paris: clear, 18 degrees."
+
+
+@pytest.mark.parametrize("languages,line", [
+    (["nl-NL"], "The caller speaks nl-NL: take what they say as that language."),
+    (["nl-NL", "en-US"], "The caller speaks one of these languages, the most likely first: nl-NL, en-US. Take what they say as one of them."),
+    ([], "")])
+def test_the_languages_callers_speak_are_told_to_the_voice_and_the_brain(mcp_url, languages, line):
+    """The GPT-Live session has no field for a language, and refuses one it does not know: it is said in words."""
+    fake, brain = FakeLive(["What is the weather in Paris?"]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain, languages=languages) as (base, server, creds):
+            p = await Phone(base).call({"model": MODEL})
+            await p.say()
+            await p.answers(1)
+    asyncio.run(go())
+    start = fake.sessions[0]["start"]
+    heard, thought = start["instructions"], str(brain.requests[0].get("instructions") or "")
+    assert not [k for k in start if "language" in k]
+    if line:
+        assert heard.startswith(f"Answer in English.\n\n{line}\n\n") and f"Answer in English.\n\n{line}" in thought
+    else:
+        assert "The caller speaks" not in heard + thought
