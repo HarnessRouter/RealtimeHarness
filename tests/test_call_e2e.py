@@ -8,11 +8,13 @@ import json
 import math
 
 import httpx
+import pytest
 import uvicorn
 import websockets
 
 from conftest import free_port
-from fake_provider import TOO_LONG, FakeRealtime
+from fake_provider import NO_ROOM, TOO_LARGE, TOO_LONG, FakeRealtime
+from realtime_harness import call
 from realtime_harness.config import HarnessConfig, McpServer
 from realtime_harness.credentials import Connection, Credentials
 from realtime_harness.uhp import Server, create_app
@@ -274,6 +276,45 @@ def test_a_provider_that_drops_is_replaced_and_the_new_one_knows_what_was_said(m
         assert seam["seeded_messages"] >= 2
         assert p.said(rec["responses"][-1]) == "You asked about Tokyo."        # from the seeded transcript
         assert p.events[-1]["reason"] == "hangup"
+    asyncio.run(go())
+
+
+def test_an_answer_the_provider_has_no_room_for_is_asked_for_again_in_the_same_turn(mcp_url, monkeypatch):
+    """Its tokens are counted by the minute, for everyone: the caller waits a little, and is answered once."""
+    monkeypatch.setattr(call, "ROOM_WAITS_S", (0.8, 0.8, 0.8))        # longer than the grace a turn ends after
+
+    async def go():
+        fake = FakeRealtime(["What is the weather in Paris?", "Which city did I just ask about?"], no_room=2)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            await p.say()
+            await p.answers(2)
+            rec = await p.hang_up()
+        assert fake.no_room == 0 and fake.connections == 1
+        assert [r["status"] for r in rec["responses"]] == ["completed", "completed"]
+        assert "Paris" in p.said(rec["responses"][0]) and p.said(rec["responses"][1]) == "You asked about Paris."
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("says, asked", [(NO_ROOM, 2), (TOO_LARGE, 1)])
+def test_an_answer_that_never_comes_fails_its_turn_with_the_providers_words_and_the_call_goes_on(mcp_url, monkeypatch, says, asked):
+    """It used to end as a turn completed with nothing said."""
+    monkeypatch.setattr(call, "ROOM_WAITS_S", (0.05,))
+
+    async def go():
+        fake = FakeRealtime(["Which city did I just ask about?", "Hello there."], no_room=asked, no_room_says=says)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.until("response.failed")
+            await p.say()
+            await p.answers(1)
+            rec = await p.hang_up()
+        first, second = rec["responses"]
+        assert first["status"] == "failed" and first["error"] == {"code": "inference_rate_limit_exceeded", "message": says}
+        assert second["status"] == "completed" and second["error"] is None
     asyncio.run(go())
 
 
