@@ -52,6 +52,7 @@ BRAIN_PAIRING = ("You are the backend of a voice assistant on a call. The assist
 # gpt-live-1.1 and not by gpt-live-1.2, which keeps it as context; an instruction to say it is spoken by both at once,
 # and starts no hand-over. A greeting as commentary is spoken by both, so the greeting stays commentary.
 SAY_NOW = "Tell the caller now, in your own words: "
+TALKING_S = 1.0                    # a voice whose last word is longer ago than this has stopped talking
 USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voice's last count of its seconds
 # How a provider says no to a text, when the brain's request fails: the status of a request it will not take, or, in a stream
 # that had begun, words that say it is too long. Any other failure is not the text's, which stays in the conversation.
@@ -270,13 +271,17 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 pass
             except Exception:  # noqa: BLE001  # the provider's connection failed: the same as it closing
                 pass
-            if not self._disconnecting and self._rth_dropped is not None:
+            if not self._disconnecting and not self._rth_leaving and self._rth_dropped is not None:
                 asyncio.get_running_loop().create_task(self._rth_dropped())
 
         async def _send_context_append(self, delegation_id, text: str, *, spoken: bool, result: tuple[str, str] | None = None):
             if spoken and self._rth_quiet:
                 if not self._rth_resume:
                     return                        # the answer the caller stopped, come late: it is not said
+                if self._rth_new_voice is not None and await self._rth_talks_on():
+                    await self._rth_new_voice()
+                    await self._rth_ready()
+                    delegation_id = None                        # the hand-over it was for went with the voice before it
                 self._rth_quiet = self._rth_resume = False      # what the caller asked next: the voice is heard again
             if delegation_id is not None or text == GREETING or (not spoken and result is None):
                 await super()._send_context_append(delegation_id, text, spoken=spoken)
@@ -321,26 +326,60 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """The brain's own id for a function call."""
             return tool_call_id or None
 
-        async def _rth_replace(self, messages: list[dict]) -> bool:
-            """A new session, on a fresh credential, started from `messages` (what each side said)."""
+        async def _rth_replace(self, messages: list[dict], keep_brain: bool = False) -> bool:
+            """A new session, on a fresh credential, started from `messages` (what each side said). With `keep_brain` only
+            the voice is new (run_call's new_voice): the brain stays at its work, with what it has not been told yet of the
+            call, and the old session, still open, is closed in the wire's own way, for its last count of seconds."""
             await self._close_open_turns()
-            await self._disconnect()
-            self._rth_seed, self._rth_seconds = list(messages), 0.0
+            untold = list(self._transcript_fragments), self._delegated_before
+            self._rth_leaving = keep_brain
+            try:
+                if keep_brain:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._close_session(), USAGE_WAIT_S)
+                await self._disconnect()
+            finally:
+                self._rth_leaving = False
+            if keep_brain:
+                self._transcript_fragments[:], self._delegated_before = untold
+            self._rth_seed, self._rth_seconds, self._rth_word_at = list(messages), 0.0, None
             await self._connect()
             return self._websocket is not None
+
+        _rth_leaving = False                # the voice is being replaced, and the brain is not
+        _rth_word_at = None                 # when the voice's last word came, heard or not
+        _rth_new_voice = None               # run_call's: a new voice in place of one that talks on
+
+        def _rth_talking(self) -> bool:
+            return self._rth_word_at is not None and asyncio.get_running_loop().time() - self._rth_word_at < TALKING_S
+
+        async def _rth_talks_on(self) -> bool:
+            """Whether the voice is still at it: True at its next word, False once none has come for TALKING_S."""
+            last = self._rth_word_at
+            while self._rth_talking():
+                if self._rth_word_at != last:
+                    return True
+                await asyncio.sleep(0.05)
+            return False
+
+        async def _detach_backend(self):
+            if not self._rth_leaving:
+                await super()._detach_backend()
 
         # the caller pressed Stop (rth_cancel_response): the voice is silent until they speak, or until the answer to
         # what they typed next (or a new result) is said (_rth_resume)
         _rth_quiet = False
         _rth_resume = False
 
-        async def rth_cancel_response(self) -> None:
-            """The device's Stop. The GPT-Live wire has no cancel, so the harness stops the voice itself. Its audio goes on
+        async def rth_cancel_response(self, typed: bool = False) -> None:
+            """The voice is cut off, by the device's Stop or by words the caller typed. The GPT-Live wire has no cancel, so
+            the harness stops the voice itself. Its audio goes on
             as silence of the same length, so the stream keeps its pace. Its words are dropped, and its turn closes where
             the caller stopped it. This lasts until the caller speaks, or until the answer to what they type next is said,
             or a new result: the rest of the stopped answer, still coming from the voice in the meantime, is not heard
-            (measured on Azure: its last word came 4 s after Stop). An answer to the stopped request that comes later is
-            not said."""
+            (measured on Azure: its last word came 4 s after Stop). The voice would say that next answer only once it is
+            through with the stopped one (over 35 s into a long result, measured on gpt-live-1.2): while it still talks, a new
+            voice takes its place (_send_context_append). An answer to the stopped request that comes later is not said."""
             self._rth_quiet, self._rth_resume = True, False
             await self._close_turn("assistant")
 
@@ -350,6 +389,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             await super()._handle_evt_audio_delta(evt)
 
         async def _handle_evt_transcript_delta(self, evt):
+            if evt.role != "user" and (evt.delta or "").strip():
+                self._rth_word_at = asyncio.get_running_loop().time()
             if evt.role == "user" and (evt.delta or "").strip():
                 self._rth_quiet = self._rth_resume = False    # the caller speaks: the conversation goes on
             elif self._rth_quiet:

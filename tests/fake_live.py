@@ -33,6 +33,15 @@ SPOKEN = ">>"
 SAY_NOW = "Tell the caller now, in your own words: "
 
 
+def _audio(pcm: bytes) -> str:
+    return base64.b64encode(pcm).decode()
+
+
+def _tone(seconds: float) -> bytes:
+    return b"".join(int(3000 * math.sin(2 * math.pi * 440 * i / SAMPLE_RATE)).to_bytes(2, "little", signed=True)
+                    for i in range(int(SAMPLE_RATE * seconds)))
+
+
 def _id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(8)}"
 
@@ -43,7 +52,8 @@ PIECE_TOO_LONG = "Content is over the limit of 500 tokens."
 
 class FakeLive:
     def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
-                 seconds: list[float] | None = None, refuse: str = ""):
+                 seconds: list[float] | None = None, refuse: str = "", silent_close: bool = False):
+        self.silent_close = silent_close     # a session it is asked to close, it closes with no word and no last count
         self.refuse = refuse                 # a piece with these words is refused, as one over the limit is
         self.utterances = list(utterances)
         self.word_s = word_s                 # seconds between the words it says: a voice slow enough to be stopped
@@ -78,6 +88,19 @@ class FakeLive:
             await ws.send(json.dumps({"event_id": _id("event"), **ev}))
         await send({"type": "session.started", "session": {**first["session"], "id": s["id"], "status": "active"}})
         speaking, quiet = False, 0.0
+        mouth, saying = asyncio.Lock(), set()
+
+        async def say(text: str) -> None:
+            """What it is told to say comes after all it is saying already (as gpt-live-1.2, where an answer waited over 35 s
+            for the end of a long result); a slow voice goes on hearing its session meanwhile."""
+            async def one() -> None:
+                with contextlib.suppress(websockets.ConnectionClosed):
+                    async with mouth:
+                        await self._say(send, text)
+            if not self.word_s:
+                await one()
+                return
+            saying.add(asyncio.create_task(one()))
         try:
             async for raw in ws:
                 ev = json.loads(raw)
@@ -107,15 +130,21 @@ class FakeLive:
                 if t in ("session.commentary.append", "session.thinking.append", "session.instructions.append"):
                     await send({"type": t.replace(".append", ".appended"), "start_ms": 0, "end_ms": 0})
                     if t == "session.commentary.append":
-                        await self._say(send, ev["content"])
+                        await say(ev["content"])
                     elif t == "session.instructions.append" and ev["content"].startswith(SAY_NOW):
-                        await self._say(send, ev["content"][len(SAY_NOW):])
+                        await say(ev["content"][len(SAY_NOW):])
                 elif t == "session.close":
+                    if self.silent_close:
+                        await ws.close()
+                        return
                     await send({"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 3}})
                     await ws.close()
                     return
         except websockets.ConnectionClosed:
             pass
+        finally:
+            for task in saying:
+                task.cancel()
 
     async def _hear(self, s: dict, send, ws) -> bool:
         """The caller's next utterance: its words, the voice's own line, and the hand-over. True: the connection went."""
@@ -137,9 +166,10 @@ class FakeLive:
     async def _say(self, send, text: str) -> None:
         for w in text.split(" "):
             await send({"type": "session.output_transcript.delta", "delta": " " + w})
-            await send({"type": "session.output_audio.delta", "delta": base64.b64encode(bytes(960)).decode()})
+            await send({"type": "session.output_audio.delta", "delta": _audio(_tone(max(self.word_s, 0.02)))})
             if self.word_s:
                 await asyncio.sleep(self.word_s)
+        await send({"type": "session.output_audio.delta", "delta": _audio(bytes(SAMPLE_RATE))})      # half a second of silence
 
 
 class FakeBrain:

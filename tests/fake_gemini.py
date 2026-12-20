@@ -68,7 +68,11 @@ TOO_LONG = "The input token count exceeds the maximum number of tokens allowed."
 class FakeGemini:
     def __init__(self, utterances: list[str] | None = None, drop_after: int | None = None, resumable: bool = True,
                  go_away_after: int | None = None, setup_delay: float = 0.0, late_transcript: bool = False,
-                 barge_in: bool = False, usage_extra: dict | None = None, call_ids: bool = True, refuse_over: int | None = None):
+                 barge_in: bool = False, usage_extra: dict | None = None, call_ids: bool = True, refuse_over: int | None = None,
+                 slow: list[float] | None = None, tone_s: float = 0.4):
+        self.slow = list(slow or [])              # how many seconds each next answer takes to come, as it is spoken
+        self.tone_s = tone_s                      # how long the audio of an answer is that comes at once
+        self.empty_turns = 0                      # turns marked complete with nothing in them, and no answer under way
         self.refuse_over = refuse_over            # a text with more characters than this closes the connection, with why
         self.setup_delay, self.late_transcript, self.barge_in = setup_delay, late_transcript, barge_in
         self.usage_extra = dict(usage_extra or {})
@@ -119,10 +123,14 @@ class FakeGemini:
                         if not turns and conn["generating"]:
                             self.cancels += 1
                             conn["generating"].cancel()
+                            conn["generating"] = None
+                            await send({"serverContent": {"outputTranscription": {"text": "toolate"}}})       # on its way already
                             await send({"serverContent": {"interrupted": True}})
                             await send({"serverContent": {"turnComplete": True}, "usageMetadata": self._usage(5)})
                         elif turns:
                             await self._respond(conn, send)
+                        else:
+                            self.empty_turns += 1
                 elif "realtimeInput" in m:
                     conn["realtime_inputs"] = conn.get("realtime_inputs", 0) + 1
                     typed = m["realtimeInput"].get("text")
@@ -241,7 +249,11 @@ class FakeGemini:
 
     async def _say(self, conn: dict, send, text: str) -> None:
         async def speak() -> None:
-            pcm = _tone(0.4)
+            for k in range(int((self.slow.pop(0) if self.slow else 0.0) / 0.2)):
+                await send({"serverContent": {"outputTranscription": {"text": f"word{k} "}, "modelTurn": {"parts": [{"inlineData": {
+                    "mimeType": f"audio/pcm;rate={OUT_RATE}", "data": base64.b64encode(_tone(0.2)).decode()}}]}}})
+                await asyncio.sleep(0.2)
+            pcm = _tone(self.tone_s)
             words = re.findall(r"\S+\s*", text)
             for i, at in enumerate(range(0, len(pcm), 4800)):
                 sc = {"modelTurn": {"parts": [{"inlineData": {"mimeType": f"audio/pcm;rate={OUT_RATE}",

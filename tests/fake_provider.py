@@ -56,7 +56,10 @@ class FakeRealtime:
     def __init__(self, utterances: list[str], drop_after: int | None = None, refuse_after: int | None = None,
                  model: str = "", input_details: dict | None = None, say_delay: float = 0.0,
                  minted_for_audio: bool = False, session_delays: list[float] | None = None, refuse_over: int | None = None,
-                 drop_on_item: bool = False, quiet_items: bool = False):
+                 drop_on_item: bool = False, quiet_items: bool = False, slow: list[float] | None = None, tone_s: float = 0.4):
+        self.slow = list(slow or [])            # how many seconds each next answer takes to come, as it is spoken (then at once)
+        self.tone_s = tone_s                    # how long the audio of an answer is that comes at once
+        self.cancels = 0                        # answers cut off by a response.cancel
         self.drop_on_item = drop_on_item        # the connection goes, once, as an item comes: nothing is said of it
         self.quiet_items = quiet_items          # an item is taken and nothing is said of it
         self.refuse_over = refuse_over          # an item with more characters than this is refused, as one too long is
@@ -128,6 +131,18 @@ class FakeRealtime:
                         and len(str(m["item"].get("output") or self._text(m["item"]))) > self.refuse_over:
                     await send({"type": "error", "error": {"type": "invalid_request_error", "code": "string_above_max_length",
                                                            "event_id": m.get("event_id"), "message": TOO_LONG}})
+                elif t == "response.cancel":
+                    if s.get("answering") is None or s["answering"].done():
+                        await send({"type": "error", "error": {"type": "invalid_request_error", "code": "response_cancel_not_active",
+                                                               "message": "Cancellation failed: no active response found"}})
+                        continue
+                    self.cancels += 1
+                    s["answering"].cancel()
+                    await asyncio.gather(s["answering"], return_exceptions=True)
+                    where = {"response_id": s["rid"], "item_id": s["iid"], "output_index": 0, "content_index": 0}
+                    await send({"type": "response.output_audio.delta", **where, "delta": base64.b64encode(_tone(0.1)).decode()})
+                    await send({"type": "response.output_audio_transcript.delta", **where, "delta": "toolate"})    # on its way already
+                    await send({"type": "response.done", "response": {"id": s["rid"], "status": "cancelled", "output": []}})
                 elif t == "conversation.item.delete":
                     s["items"] = [i for i in s["items"] if i["id"] != m["item_id"]]
                     await send({"type": "conversation.item.deleted", "item_id": m["item_id"]})
@@ -190,7 +205,7 @@ class FakeRealtime:
 
     async def _answer(self, s: dict, send, modalities: list[str]) -> None:
         """One response. A slow one (say_delay) is given while the provider goes on reading, as a real one does."""
-        if not self.say_delay:
+        if not self.say_delay and not self.slow:
             await self._respond(s, send, modalities)
             return
         if s.get("answering") is not None and not s["answering"].done():
@@ -245,7 +260,7 @@ class FakeRealtime:
         await self._say(s, send, "Hello.", modalities)
 
     async def _say(self, s: dict, send, text: str, modalities: list[str]) -> None:
-        rid, iid = _id("resp"), _id("item")
+        rid, iid = s["rid"], s["iid"] = _id("resp"), _id("item")
         await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
         if self.say_delay:                      # an answer still being given: the harness has seen it begin
             self.speaking = True
@@ -262,7 +277,12 @@ class FakeRealtime:
             details_in = {"text_tokens": 100, "audio_tokens": 0, "cached_tokens": 0}
             details_out = {"text_tokens": 30, "audio_tokens": 0}
         else:
-            pcm = _tone(0.4)
+            slow = self.slow.pop(0) if self.slow else 0.0
+            for k in range(int(slow / 0.2)):
+                await send({"type": "response.output_audio.delta", **where, "delta": base64.b64encode(_tone(0.2)).decode()})
+                await send({"type": "response.output_audio_transcript.delta", **where, "delta": f"word{k} "})
+                await asyncio.sleep(0.2)
+            pcm = _tone(self.tone_s)
             for i in range(0, len(pcm), 4800):
                 await send({"type": "response.output_audio.delta", **where, "delta": base64.b64encode(pcm[i:i + 4800]).decode()})
             await send({"type": "response.output_audio_transcript.delta", **where, "delta": text})

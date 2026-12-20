@@ -267,7 +267,7 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
     sooner.
 - **Typed words** (`realtime.input.text`) go to the brain whole, since GPT-Live takes no typed turn, and the voice says
-  its answer.
+  its answer. Typed while the voice speaks, they cut it off as Stop does, and the brain has them at once.
 - **A task's result** put into the call (`POST /v1/sessions/{id}/items`) is said by the voice, all of it, handed over in pieces
   the wire takes (500 tokens each). The brain has it whole, as a tool's output, for what the caller asks about it next.
 - **A text turn** (`POST /v1/responses`) on a GPT-Live model is answered by the brain alone, with the harness's tools,
@@ -275,7 +275,11 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
 - **Stop** (`realtime.response.cancel`). The GPT-Live wire has no cancel, so the harness stops the voice itself:
   - its audio goes on as silence of the same length, so the stream keeps its pace;
   - its words are dropped, and its turn ends where the caller stopped it;
-  - the voice is heard again once the caller speaks or types, or a new result comes into the call.
+  - the voice is heard again once the caller speaks, or once it says the answer to what they type next, or a new result;
+  - the voice itself talks on, unheard, and would say that next thing only after all of it (a question typed during a long
+    result had no answer after 35 s, measured on gpt-live-1.2). If it is still at it then, a new voice session, started from what was said so far, takes its
+    place and says it: the stream has `realtime.session.provider_reconnected`. It counts as no dropped connection, the brain
+    keeps its work and all it knows, and what the caller says aloud in the second or so it takes is not heard.
 - **The brain's answer is always said.** Everything the brain writes, other than its reasoning, is for the
   caller; it is told to write nothing else.
 - **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.
@@ -535,10 +539,13 @@ played.
 **From the device**, six events are honoured:
 - `realtime.input.mute` and `realtime.input.unmute`;
 - `realtime.response.cancel` and `realtime.session.end`;
-- `realtime.input.text` {text}: words the caller typed during the call. They are answered aloud, as speech is, and
-  kept as the caller's message (`realtime.input_transcript.done` with `typed: true`). They may be as long as the model's
-  provider takes; words it does not take get no answer, and the stream has `realtime.input_text.refused` {code, message},
-  with its reason. The call goes on.
+- `realtime.input.text` {text}: words the caller typed during the call. They are answered aloud, as speech is, and, as
+  speech does, they cut in: typed while the model speaks, they stop it first, as `realtime.response.cancel` does (the device
+  gets `realtime.output_audio.cleared`, and the turn ends `cancelled`), and are answered at once. An answer to a question on
+  the screen does the same. What was put into the call stays known to the model. They are kept as the caller's message
+  (`realtime.input_transcript.done` with `typed: true`). They may be as long as the model's provider takes; words it does
+  not take get no answer, and the stream has `realtime.input_text.refused` {code, message}, with its reason. The call goes
+  on.
 - `realtime.input_response`: the caller's answer to a question on their screen (below).
 
 Any other event is ignored and counted in the record.

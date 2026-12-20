@@ -179,6 +179,7 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
                 asyncio.get_running_loop().create_task(self._rth_dropped())
 
         async def _handle_session_ready(self, session):
+            self._rth_cut = False                    # the answer that was cut off went with its connection
             if self._context is None:
                 # The session's first connection: the context is the call's from the start, so the earlier
                 # messages are sent now (without asking for an answer) and the caller's audio is taken at once.
@@ -222,6 +223,13 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             await super().start_llm_usage_metrics(with_images(tokens, images))
 
         async def _handle_server_message(self, message):
+            sc = message.server_content
+            if self._rth_cut and sc is not None:
+                if sc.interrupted or sc.turn_complete:
+                    self._rth_cut = False
+                else:
+                    message = message.model_copy(update={"server_content": sc.model_copy(
+                        update={"model_turn": None, "output_transcription": None})})
             await super()._handle_server_message(message)
             if message.server_content is not None and message.server_content.turn_complete:
                 self._rth_text = None
@@ -293,10 +301,15 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             finally:
                 self._rth_switching = False
 
-        async def rth_cancel_response(self) -> None:
-            """The device asked to cut the model off: a client turn marked complete interrupts the generation."""
-            if self._session is None or self._disconnecting:
+        _rth_cut = False            # the answer under way was cut off: what still comes of it is not heard
+
+        async def rth_cancel_response(self, typed: bool = False) -> None:
+            """The model is cut off, by the device's Stop or by words the caller typed: a client turn marked complete
+            interrupts the generation. Before typed words it is sent only over an answer still under way: after one that is
+            all here it would ask for another, beside the words' own."""
+            if self._session is None or self._disconnecting or (typed and not self._bot_is_responding):
                 return
+            self._rth_cut = self._bot_is_responding         # its end is still to come, as an interruption or as a turn
             try:
                 await self._session.send_client_content(turn_complete=True)
             except Exception as e:  # noqa: BLE001  # a send that fails is a dropped connection, reported as one

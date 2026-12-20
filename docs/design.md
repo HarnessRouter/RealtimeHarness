@@ -488,7 +488,8 @@ few event types. It reuses everything else:
    `realtime.response.cancel`, `realtime.session.end`; and one is the caller's own input, as their
    speech is: `realtime.input.text` {text}, words the caller typed during the call, which the model
    answers aloud and the record keeps as the caller's message (on the stream as
-   `realtime.input_transcript.done` with `typed: true`). They have no length limit of the harness's;
+   `realtime.input_transcript.done` with `typed: true`). As speech does, they cut in on what the model
+   is saying: it stops as for `realtime.response.cancel`, and they are answered at once. They have no length limit of the harness's;
    words the model's provider will not take come back as `realtime.input_text.refused` {code, message},
    with its reason. It widens nothing: the same caller says the
    same thing another way. So does `realtime.input_response` {input_request_id, answer | answers}, the
