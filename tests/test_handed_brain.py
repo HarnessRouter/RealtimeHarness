@@ -63,10 +63,11 @@ def test_a_server_beside_the_harness_may_relay_gpt_live_over_plain_ws_on_a_loopb
     {"provider": "openai-live", "url": "ws://res.example/live", "token": "t", "deployment": "d"},
     {"provider": "openai-live", "url": "ws://10.0.0.5:8080/live", "token": "t", "deployment": "d"},
     {"provider": "openai-live", "url": "ws://127.0.0.1.example/live", "token": "t", "deployment": "d"},
+    {"provider": "openai-live", "url": "ws://localhost@other.example/live", "token": "t", "deployment": "d"},
     {"provider": "openai-live", "url": "https://res.example/live", "token": "t", "deployment": "d"},
     {"provider": "openai-live", "url": "wss://res.example/live", "deployment": "d"},
     {"provider": "openai-live", "url": "wss://res.example/live", "token": "t"},
-], ids=["ws", "ws-private-address", "ws-lookalike-name", "https", "no-token", "no-deployment"])
+], ids=["ws", "ws-private-address", "ws-lookalike-name", "ws-userinfo", "https", "no-token", "no-deployment"])
 def test_a_gpt_live_mint_answer_that_cannot_be_used_is_refused_without_its_token(monkeypatch, answer):
     _upstream(monkeypatch, answer)
     with pytest.raises(CredentialError) as e:
