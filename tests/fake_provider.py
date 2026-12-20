@@ -52,12 +52,16 @@ def _tone(seconds: float) -> bytes:
 TOO_LONG = "Invalid 'item': string too long. Expected a string with maximum length 5000."
 
 
+OVER_WINDOW = "The conversation is longer than the model can read."
+
+
 class FakeRealtime:
     def __init__(self, utterances: list[str], drop_after: int | None = None, refuse_after: int | None = None,
                  model: str = "", input_details: dict | None = None, say_delay: float = 0.0,
                  minted_for_audio: bool = False, session_delays: list[float] | None = None, refuse_over: int | None = None,
                  drop_on_item: bool = False, quiet_items: bool = False, slow: list[float] | None = None, tone_s: float = 0.4,
-                 refuse_setup: bool = False):
+                 refuse_setup: bool = False, window: int | None = None):
+        self.window = window                    # how many characters a response reads: over it, as `truncation` says
         self.refuse_setup = refuse_setup        # every session.update is refused, as instructions too long for it are
         self.slow = list(slow or [])            # how many seconds each next answer takes to come, as it is spoken (then at once)
         self.tone_s = tone_s                    # how long the audio of an answer is that comes at once
@@ -114,6 +118,7 @@ class FakeRealtime:
                 elif t == "session.update":
                     sess = m.get("session") or {}
                     s["instructions"] = sess.get("instructions") or s["instructions"]
+                    s["truncation"] = sess.get("truncation") or s.get("truncation") or "auto"
                     if sess.get("tools") is not None:
                         s["tools"] = [x.get("name") for x in sess["tools"]]
                         s["described"] = {x.get("name"): x.get("description") for x in sess["tools"]}
@@ -165,6 +170,14 @@ class FakeRealtime:
                     s["creates"] = s.get("creates", 0) + 1
                     asked = (m.get("response") or {}).get("output_modalities")
                     s["responses"].append(asked)
+                    held = lambda: sum(len(self._text(i)) for i in s["items"])  # noqa: E731
+                    if self.window is not None and held() > self.window and s.get("truncation") == "disabled":
+                        await send({"type": "response.done", "response": {"id": _id("resp"), "status": "failed", "output": [],
+                                    "status_details": {"type": "failed", "error": {"type": "invalid_request_error",
+                                                                                   "code": "context_length_exceeded", "message": OVER_WINDOW}}}})
+                        continue
+                    while self.window is not None and held() > self.window:     # "auto": the oldest go, and nobody is told
+                        s["items"].pop(0)
                     await self._answer(s, send, asked or s["modalities"])
                 if self.refuse_after is not None and s["answers"] >= self.refuse_after and self.refused < 1:
                     self.refused += 1

@@ -86,7 +86,8 @@ class FakeLive:
         s = {"start": first["session"], "sent": [], "auth": h.get("Authorization") or h.get("api-key"),
              "handovers": 0, "id": _id("live")}
         self.sessions.append(s)
-        if self.refuse_setup:
+        words = [str(p.get("text") or "") for m in s["start"].get("input") or [] for p in m["content"]]
+        if self.refuse_setup or len(s["start"].get("input") or []) > 128 or sum(map(len, words)) / 4 > 8192:
             await ws.send(json.dumps({"event_id": _id("event"), "type": "error", "error": {
                 "type": "invalid_request_error", "code": "invalid_value", "param": "session.instructions",
                 "message": "Invalid 'session.instructions': string too long.", "client_event_id": first.get("event_id")}}))

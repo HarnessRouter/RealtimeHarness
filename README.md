@@ -266,6 +266,8 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - Its first words of the answer come 0.55 to 0.85 s after the brain's answer reaches it.
   - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
     sooner.
+- **A long conversation**, or a long `input` on the call, is the brain's whole. GPT-Live takes 8,192 tokens of it when a
+  voice starts, so the voice gets the latest part that fits, and hands over what it does not have.
 - **Typed words** (`realtime.input.text`) go to the brain whole, since GPT-Live takes no typed turn, and the voice says
   its answer. When the brain is not through after 3 seconds, the voice says in a few words that it is on it.
   Typed while the voice speaks, they cut it off as Stop does: the brain has them at once, and a new voice (below) takes the

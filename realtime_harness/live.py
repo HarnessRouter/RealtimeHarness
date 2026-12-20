@@ -34,20 +34,30 @@ LIVE_PREFIX = "gpt-live"
 # what the voice is told besides the owner's instructions: it hands over what needs work, and speaks the answer
 VOICE_NOTE = ("You have a backend that holds the tools and does the reasoning. Hand it any request that needs facts, a "
               "lookup, a tool or careful thought, tell the caller briefly that you are on it, and say its answer when "
-              "it comes. Never make up an answer the backend has not given.")
+              "it comes. Never make up an answer the backend has not given. Your backend also has the whole conversation "
+              "so far and all that was given to it for this call, and you may have only the latest part: when something is "
+              "not here, hand the request over rather than say that you do not know it.")
+# What a session may start with, as gpt-live-1.2 takes it (measured on Azure, 2026-12-20): 8,192 tokens and 128 messages in
+# all, where a message costs some tokens of its own. The voice gets the latest of the conversation that fits (voice_start);
+# the brain has all of it. Counted by an estimate that runs high on most text and at most 12% low (_tokens; against
+# o200k_base: prose, JSON, code, ids, names, ten languages), hence the room left.
+START_TOKENS, START_MESSAGES, MESSAGE_TOKENS = 7_000, 120, 8
+_PIECE = re.compile(r"[A-Za-z]+|[0-9]{1,3}|[^\sA-Za-z0-9]|\n+|[ \t]{2,}")
 GREETING = "Greet the caller now, briefly, as your instructions describe."
 # how the brain works with the voice, in place of Pipecat's own: everything it writes is told to the caller. Pipecat's
 # asks the brain to mark what the caller should hear, and a brain that leaves its answer unmarked (measured: gpt-5.5,
 # 2026-12-19, twice in four hand-overs) has it kept from the caller; so nothing it answers is unmarked here, and it is
-# told to write nothing the caller should not hear
+# told to write nothing the caller should not hear. Pipecat's also leaves small talk to the assistant; but gpt-live-1.2 hands
+# every turn over, a lone "Hi there!" too (measured 2026-12-20), and what the brain leaves unsaid nobody says
 BRAIN_PAIRING = ("You are the backend of a voice assistant on a call. The assistant talks with the caller and sends you "
                  "requests: the conversation so far, or words the caller typed. Do what needs your tools or careful "
-                 "reasoning; the assistant handles small talk itself. Everything you write is told to the caller, in "
-                 "the assistant's own words: write only the result, a question you cannot go on without, or news the "
-                 "caller should have now, as short plain spoken sentences, with no headings, lists, Markdown or raw "
-                 "JSON. Never describe your steps or say that you are using a tool. A request may arrive while you "
-                 "work on an earlier one: follow the latest, and do not repeat work already done. A result that came in "
-                 "by itself says whether the caller is told of it: answer what the request asks, and never recite a "
+                 "reasoning. Everything you write is told to the caller, in the assistant's own words, and the caller "
+                 "waits for it: answer every request, one that needs no tool too (a greeting, thanks, small talk) in a "
+                 "few friendly words, never with nothing. Write only the answer, a question you cannot go on without, "
+                 "or news the caller should have now, as short plain spoken sentences, with no headings, lists, "
+                 "Markdown or raw JSON. Never describe your steps or say that you are using a tool. A request may arrive "
+                 "while you work on an earlier one: follow the latest, and do not repeat work already done. A result "
+                 "that came in by itself says whether the caller is told of it: answer what the request asks, and never recite a "
                  "result they did not ask for.")
 # What comes before a result the operator put into the call, in the brain's conversation: whether the caller hears it. Without
 # this the brain took the result for one it still had to give, and wrote it out whole behind its answer to the next question,
@@ -123,6 +133,34 @@ def brain_service(brain: "Brain", harness):
         settings.reasoning = OpenAIResponsesReasoningConfig(effort=effort)
     return OpenAIResponsesHttpLLMService(api_key=brain.api_key, base_url=brain.base_url,
                                          default_headers=brain.headers or None, settings=settings)
+
+
+def _tokens(piece: str) -> int:
+    """About how many tokens one _PIECE of a text is."""
+    if piece[0].isascii():
+        return 1 + (len(piece) - 1) // 6 if piece[0].isalpha() else 1
+    return 3 if piece[0] > "\uffff" else 1
+
+
+def voice_start(messages: list[dict]) -> list[dict]:
+    """What a voice starts with of `messages` (what each side said, oldest first): the latest that fit a session's start,
+    the oldest of those cut to its beginning when only that fits."""
+    kept, room = [], START_TOKENS
+    for m in reversed(messages[-START_MESSAGES:]):
+        text, room, end = m["content"], room - MESSAGE_TOKENS, 0
+        for piece in _PIECE.finditer(text):
+            room -= _tokens(piece.group())
+            if room < 0:
+                break
+            end = piece.end()
+        else:
+            kept.append(m)
+            continue
+        part = text[:end].rsplit(None, 1)[0] if end else ""      # never half a word
+        if part:
+            kept.append({**m, "content": part})
+        break
+    return kept[::-1]
 
 
 def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Connection", harness, functions: list[dict],
@@ -276,7 +314,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 await super()._send_session_config()
                 return
             shared = self._context
-            self._context = LLMContext(seed)
+            ask = seed[-1:] if seed and seed[-1]["role"] == "developer" else []       # GREETING: no message of the conversation
+            self._context = LLMContext(voice_start(seed[:len(seed) - len(ask)]) + ask)
             try:
                 await super()._send_session_config()
             finally:
