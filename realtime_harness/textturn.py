@@ -129,9 +129,11 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
 
         created = await until("session.created")
         result.model = str((created.get("session") or {}).get("model") or "")
+        # The provider's own default ("auto") drops the oldest of what does not fit the model's window and answers from the
+        # rest, as if it had read it all. A typed turn is read whole, or it fails with the provider's reason
         await send({"type": "session.update", "session": {
             "type": "realtime", "instructions": instructions, "output_modalities": TEXT_OUT,
-            "tools": executor.functions(), "tool_choice": "auto"}})
+            "tools": executor.functions(), "tool_choice": "auto", "truncation": "disabled"}})
         await until("session.updated")
         for ev in history_events(history):
             await send(ev)

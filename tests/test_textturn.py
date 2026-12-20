@@ -13,7 +13,7 @@ from realtime_harness.credentials import Connection
 from realtime_harness.textturn import Listener, run_text_turn
 from realtime_harness.tools import ToolExecutor
 
-from fake_provider import FakeRealtime
+from fake_provider import OVER_WINDOW, FakeRealtime
 
 ASKED = "my-deployment"
 
@@ -48,6 +48,17 @@ def test_a_turn_the_provider_fails_still_names_the_model():
     result = asyncio.run(_turn(FakeRealtime([], refuse_after=0, model="gpt-realtime-2.1-2026-10-01")))
     assert result.status == "failed" and result.error["code"] == "provider_error"
     assert result.model == "gpt-realtime-2.1-2026-10-01"
+
+
+def test_a_message_longer_than_the_model_can_read_fails_with_the_providers_reason_and_is_never_answered_in_part():
+    """Left to itself the provider drops the oldest of what does not fit and answers from the rest, as if it had read it."""
+    long = "A line of the document. " * 500
+    over = asyncio.run(_turn(FakeRealtime([], window=10_000), long))
+    assert over.status == "failed" and over.error["code"] == "provider_error" and OVER_WINDOW in over.error["message"]
+    assert over.output == []
+    fake = FakeRealtime([], window=len(long))
+    assert asyncio.run(_turn(fake, long)).status == "completed"
+    assert fake.sessions[0]["items"][0]["content"][0]["text"] == long                    # what fits is read whole
 
 
 def test_a_typed_turns_usage_carries_the_image_tokens_the_provider_reported():
