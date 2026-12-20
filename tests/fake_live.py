@@ -10,6 +10,9 @@ event the harness sent on it but its audio, and `auth` the credential it opened 
 `FakeBrain` is an OpenAI-compatible chat completions API (streamed): asked about the weather with a weather tool
 offered, it calls the tool for the city named, then answers from the result; anything else it answers "Hello.". What
 it wants said begins with Pipecat's spoken mark. `requests` holds each request's body, `auth` each one's key.
+With `count` (a function from text to tokens) a Responses request is read in tokens, its instructions and every input
+item's text, and its usage says how many (`input_tokens`; `reads` holds each); over `window` it is refused at once for
+the model's context (HTTP 400, naming the window with `says_limit`), as a provider refuses it.
 """
 from __future__ import annotations
 
@@ -193,7 +196,10 @@ class FakeLive:
 
 class FakeBrain:
     def __init__(self, think_s: float = 0.0, refuse_over: int | None = None, refuse_in_stream: bool = False,
-                 fail: int = 0):
+                 fail: int = 0, count=None, window: int | None = None, says_limit: bool = False):
+        self.count, self.window, self.says_limit = count, window, says_limit
+        self.reads: list[int] = []           # with `count`: what each request read, in tokens
+        self.refusals = 0                    # requests refused for the window
         self.fail, self.failed = fail, 0     # how many requests the provider cannot answer at all (HTTP 503), and has not
         self.refuse_over = refuse_over       # an input with more characters than this is refused, as one too long is,
         self.refuse_in_stream = refuse_in_stream     # at once (HTTP 400), or in the stream of an answer that had begun
@@ -242,6 +248,17 @@ class FakeBrain:
                  if t.get("type") == "function"]
         return {"messages": msgs, "tools": tools}
 
+    def _read(self, body: dict) -> int:
+        """What a Responses request reads, in `count`'s tokens: its instructions and the text of every input item."""
+        n = self.count(str(body.get("instructions") or ""))
+        for it in body.get("input") or []:
+            content = it.get("content")
+            if isinstance(content, list):
+                content = " ".join(str(c.get("text") or "") for c in content if isinstance(c, dict))
+            n += self.count(str(content or "")) + self.count(str(it.get("arguments") or "")) \
+                + self.count(str(it.get("output") or "")) + self.count(str(it.get("name") or ""))
+        return n
+
     def app(self) -> FastAPI:
         app = FastAPI()
 
@@ -255,6 +272,14 @@ class FakeBrain:
             if self.failed < self.fail:
                 self.failed += 1
                 return JSONResponse({"error": {"type": "server_error", "message": "Overloaded."}}, 503, {"x-should-retry": "false"})
+            read = self._read(body) if self.count is not None else 40
+            if self.count is not None:
+                self.reads.append(read)
+                if self.window is not None and read > self.window:
+                    self.refusals += 1
+                    said = (f"This model's maximum context length is {self.window} tokens. " if self.says_limit else "") + TOO_LONG
+                    return JSONResponse({"error": {"type": "invalid_request_error", "code": "context_length_exceeded",
+                                                   "param": "input", "message": said}}, 400)
             long = self.refuse_over is not None and len(json.dumps(body.get("input"))) > self.refuse_over
             if long and not self.refuse_in_stream:
                 return JSONResponse({"error": {"type": "invalid_request_error", "code": "context_length_exceeded",
@@ -269,7 +294,7 @@ class FakeBrain:
             def response(status: str, output: list) -> dict:
                 return {"id": rid, "object": "response", "created_at": 0, "model": model, "status": status,
                         "output": output, "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
-                        "usage": {"input_tokens": 40, "output_tokens": 10, "total_tokens": 50,
+                        "usage": {"input_tokens": read, "output_tokens": 10, "total_tokens": read + 10,
                                   "input_tokens_details": {"cached_tokens": self.cached},
                                   "output_tokens_details": {"reasoning_tokens": 0}}}
 

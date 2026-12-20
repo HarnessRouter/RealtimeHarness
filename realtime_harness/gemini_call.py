@@ -407,7 +407,12 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
         model=gemini.model_name(model), voice=gemini.voice_of(harness.voice), language=None,
         # A sliding window over the context lets a session go on past the Live API's own limits (it holds an audio-only
         # session for 15 minutes) by dropping the oldest of it. Only a harness that allows dropping gets it
-        # (when_context_is_full: drop_oldest); without it the provider ends the session at its limits
+        # (when_context_is_full: drop_oldest); without it the provider ends the session at its limits. Gemini Live has no
+        # way to delete an item, so this is the provider's own drop, not the harness's (window.py): it keeps the latest of
+        # the conversation, cut where a caller's turn starts, and the system instruction, and the earlier messages, sent
+        # as the conversation's first turns, go first. Only the setup's prefix turns would be kept (the Live API's
+        # SlidingWindow says so); google-genai's LiveConnectConfig has no such field, and moving the call's messages into
+        # the system instruction instead would change where they are read
         context_window_compression=ContextWindowCompressionParams(enabled=harness.when_context_is_full == "drop_oldest"))
     # the key passed here is never sent: every connection authenticates with its own credential (_connect)
     llm = GeminiCall(context, api_key="per-connection", settings=settings, system_instruction=instructions,

@@ -22,6 +22,17 @@ what that response answers in.
 `session_delays`: per connection, in order, how many seconds `session.updated` waits (a session slow to be ready; a
 connection past the list's end waits none).
 Each session's `sent` holds every event the harness sent on it but its audio, in order.
+
+The conversation's size: `window` is how much a response reads at most. Without `count` it is characters of the items'
+words and the usage is a fixed 100 tokens in, 30 out. With `count` (a function from text to tokens) the fake reads in
+tokens, as a provider does: what a response reads is its instructions and every item (a spoken item's words and
+`audio_tokens` more for its audio, a function call its name and arguments, an output its text), and each response.done's
+usage says it exactly (`input_tokens`), with what the response wrote (`output_tokens`). Over `window`, a session whose
+`truncation` is "disabled" refuses the response (context_length_exceeded; naming the limit with `says_limit`), and one on
+"auto" drops its oldest items until it fits, and tells nobody.
+`conversation.item.delete` deletes an item by id and says so (conversation.item.deleted); an id the conversation does not
+hold is refused, as a provider refuses it. Each session's `deleted` holds the ids it deleted (`gone` the items), `orphans` the
+function call outputs a delete left without their call, at most, at any moment.
 """
 from __future__ import annotations
 
@@ -63,7 +74,13 @@ class FakeRealtime:
                  model: str = "", input_details: dict | None = None, say_delay: float = 0.0,
                  minted_for_audio: bool = False, session_delays: list[float] | None = None, refuse_over: int | None = None,
                  drop_on_item: bool = False, quiet_items: bool = False, slow: list[float] | None = None, tone_s: float = 0.4,
-                 refuse_setup: bool = False, window: int | None = None, no_room: int = 0, no_room_says: str = NO_ROOM):
+                 refuse_setup: bool = False, window: int | None = None, no_room: int = 0, no_room_says: str = NO_ROOM,
+                 count=None, audio_tokens: int = 0, says_limit: bool = False, lose: str = ""):
+        self.lose = lose                        # an item whose words hold this is lost at once, and nobody is told
+        self.refusals = 0                       # responses refused for the window
+        self.count = count                      # text -> tokens: the fake reads in tokens, and its usage says how many
+        self.audio_tokens = audio_tokens        # with `count`: what a spoken item costs beyond its words
+        self.says_limit = says_limit            # a refusal for a full context names the window
         self.no_room = no_room                  # how many next answers it has no room for: each fails, saying so, with nothing given
         self.no_room_says = no_room_says
         self.window = window                    # how many characters a response reads: over it, as `truncation` says
@@ -100,7 +117,7 @@ class FakeRealtime:
     async def _serve(self, ws) -> None:
         self.connections += 1
         s = {"items": [], "tools": [], "instructions": "", "answers": 0, "loud": 0, "quiet": 0, "speaking": False,
-             "modalities": ["audio"], "asked": [], "responses": [], "sent": []}
+             "modalities": ["audio"], "asked": [], "responses": [], "sent": [], "deleted": [], "gone": [], "orphans": 0, "reads": []}
         delay = self.session_delays[self.connections - 1] if self.connections <= len(self.session_delays) else 0.0
         self.sessions.append(s)
 
@@ -161,7 +178,17 @@ class FakeRealtime:
                     await send({"type": "response.output_audio_transcript.delta", **where, "delta": "toolate"})    # on its way already
                     await send({"type": "response.done", "response": {"id": s["rid"], "status": "cancelled", "output": []}})
                 elif t == "conversation.item.delete":
+                    if not any(i["id"] == m.get("item_id") for i in s["items"]):
+                        await send({"type": "error", "error": {
+                            "type": "invalid_request_error", "code": "item_delete_invalid_item_id", "param": "item_id",
+                            "event_id": m.get("event_id"), "message": "The conversation has no item with that id."}})
+                        continue
+                    s["gone"] += [i for i in s["items"] if i["id"] == m["item_id"]]
                     s["items"] = [i for i in s["items"] if i["id"] != m["item_id"]]
+                    s["deleted"].append(m["item_id"])
+                    calls = {i.get("call_id") for i in s["items"] if i.get("type") == "function_call"}
+                    s["orphans"] = max(s["orphans"], sum(1 for i in s["items"] if i.get("type") == "function_call_output"
+                                                         and i.get("call_id") not in calls))
                     await send({"type": "conversation.item.deleted", "item_id": m["item_id"]})
                 elif t == "conversation.item.create":
                     item = {**m["item"], "id": m["item"].get("id") or _id("item")}
@@ -169,20 +196,14 @@ class FakeRealtime:
                     if not self.quiet_items:
                         await send({"type": "conversation.item.added", "item": item})
                         await send({"type": "conversation.item.done", "item": item})
+                    if self.lose and self.lose in self._text(item):
+                        s["items"].remove(item)
                 elif t == "input_audio_buffer.append":
                     await self._hear(s, send, base64.b64decode(m.get("audio") or ""))
                 elif t == "response.create":
                     s["creates"] = s.get("creates", 0) + 1
                     asked = (m.get("response") or {}).get("output_modalities")
                     s["responses"].append(asked)
-                    held = lambda: sum(len(self._text(i)) for i in s["items"])  # noqa: E731
-                    if self.window is not None and held() > self.window and s.get("truncation") == "disabled":
-                        await send({"type": "response.done", "response": {"id": _id("resp"), "status": "failed", "output": [],
-                                    "status_details": {"type": "failed", "error": {"type": "invalid_request_error",
-                                                                                   "code": "context_length_exceeded", "message": OVER_WINDOW}}}})
-                        continue
-                    while self.window is not None and held() > self.window:     # "auto": the oldest go, and nobody is told
-                        s["items"].pop(0)
                     await self._answer(s, send, asked or s["modalities"])
                 if self.refuse_after is not None and s["answers"] >= self.refuse_after and self.refused < 1:
                     self.refused += 1
@@ -228,8 +249,33 @@ class FakeRealtime:
                             "content_index": 0, "transcript": words})
                 await self._answer(s, send, s["modalities"])      # server turn detection answers on its own
 
+    def _size(self, item: dict) -> int:
+        """What an item counts: its characters without `count`, else its tokens."""
+        if self.count is None:
+            return len(self._text(item))
+        if item.get("type") == "function_call":
+            return self.count(str(item.get("name") or "")) + self.count(str(item.get("arguments") or ""))
+        if item.get("type") == "function_call_output":
+            return self.count(str(item.get("output") or ""))
+        spoken = any(p.get("type") in ("input_audio", "output_audio") for p in item.get("content") or [])
+        return self.count(self._text(item)) + (self.audio_tokens if spoken else 0)
+
+    def _read(self, s: dict) -> int:
+        """What a response reads now: every item, and with `count` the instructions too."""
+        return (self.count(s["instructions"]) if self.count is not None else 0) + sum(self._size(i) for i in s["items"])
+
     async def _answer(self, s: dict, send, modalities: list[str]) -> None:
-        """One response. A slow one (say_delay) is given while the provider goes on reading, as a real one does."""
+        """One response. A slow one (say_delay) is given while the provider goes on reading, as a real one does. Over the
+        window it is refused (truncation "disabled"), or the oldest items go first ("auto")."""
+        if self.window is not None and self._read(s) > self.window and s.get("truncation") == "disabled":
+            said = (f"This model's maximum context length is {self.window} tokens. " if self.says_limit else "") + OVER_WINDOW
+            self.refusals += 1
+            await send({"type": "response.done", "response": {"id": _id("resp"), "status": "failed", "output": [],
+                        "status_details": {"type": "failed", "error": {"type": "invalid_request_error",
+                                                                       "code": "context_length_exceeded", "message": said}}}})
+            return
+        while self.window is not None and self._read(s) > self.window and s["items"]:   # "auto": the oldest go, untold
+            s["items"].pop(0)
         if not self.say_delay and not self.slow:
             await self._respond(s, send, modalities)
             return
@@ -289,6 +335,7 @@ class FakeRealtime:
 
     async def _say(self, s: dict, send, text: str, modalities: list[str]) -> None:
         rid, iid = s["rid"], s["iid"] = _id("resp"), _id("item")
+        read = self._read(s)                    # what this response reads: the conversation as it begins
         if self.no_room:
             self.no_room -= 1
             await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
@@ -328,13 +375,17 @@ class FakeRealtime:
             details_out = {"text_tokens": 10, "audio_tokens": 20}
         s["items"].append(done)
         await send({"type": "response.output_item.done", "response_id": rid, "output_index": 0, "item": done})
+        usage = {"total_tokens": 130, "input_tokens": 100, "output_tokens": 30}
+        if self.count is not None:
+            usage = {"total_tokens": read + self._size(done), "input_tokens": read, "output_tokens": self._size(done)}
+            s["reads"].append(read)
         await send({"type": "response.done", "response": {"id": rid, "status": "completed", "output": [done], "usage": {
-            "total_tokens": 130, "input_tokens": 100, "output_tokens": 30,
-            "input_token_details": self.input_details or details_in, "output_token_details": details_out}}})
+            **usage, "input_token_details": self.input_details or details_in, "output_token_details": details_out}}})
         s["answers"] += 1
 
     async def _call(self, s: dict, send, name: str, args: dict) -> None:
         rid, iid, cid = _id("resp"), _id("item"), _id("call")
+        read = self._read(s)
         await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
         item = {"id": iid, "type": "function_call", "status": "in_progress", "call_id": cid, "name": name, "arguments": ""}
         await send({"type": "response.output_item.added", "response_id": rid, "output_index": 0, "item": item})
@@ -345,5 +396,8 @@ class FakeRealtime:
         done = {**item, "status": "completed", "arguments": arguments}
         s["items"].append(done)
         await send({"type": "response.output_item.done", "response_id": rid, "output_index": 0, "item": done})
-        await send({"type": "response.done", "response": {"id": rid, "status": "completed", "output": [done], "usage": {
-            "total_tokens": 110, "input_tokens": 100, "output_tokens": 10}}})
+        usage = {"total_tokens": 110, "input_tokens": 100, "output_tokens": 10}
+        if self.count is not None:
+            usage = {"total_tokens": read + self._size(done), "input_tokens": read, "output_tokens": self._size(done)}
+            s["reads"].append(read)
+        await send({"type": "response.done", "response": {"id": rid, "status": "completed", "output": [done], "usage": usage}})

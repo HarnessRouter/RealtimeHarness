@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import json
 import re
 import secrets
 from typing import TYPE_CHECKING, Awaitable, Callable
@@ -259,10 +260,26 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     tools = ToolsSchema(standard_tools=[FunctionSchema(
         name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
         required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
+    from pipecat.frames.frames import LLMMessagesAppendFrame
+
+    from . import window as window_
+    from .call import context_full, context_full_record
+
     said = [dict(m) for m in earlier]
     # the brain: the owner's instructions, the tools, and how it works with the voice (BRAIN_PAIRING). The line a
     # realtime model gets about speaking before a tool (call.call_instructions) is the voice's to follow, not the brain's
     brain_llm = brain_service(brain, harness)
+    # drop_oldest: the brain's input is the harness's to build (its whole conversation, sent whole on every request), so the
+    # oldest of it is taken out before a request that would pass the window less the reserve, never the messages the call
+    # was placed with, which are its first (window.BrainWindow). The voice has no such control: its provider keeps its own
+    # context, and the wire has no way to take anything out of it
+    trim = (window_.BrainWindow(harness.context_window_tokens, harness.context_reserve_percent,
+                                harness.context_target_percent, placed=len(said),
+                                base=window_.count(harness.instructions or "") + window_.count(BRAIN_PAIRING)
+                                + window_.count(json.dumps(functions, default=str)))
+            if harness.when_context_is_full == "drop_oldest" else None)
+    # a request refused for a full context is asked again once, after a drop; and whether the one under way failed
+    refit = {"again": False, "failed": False}
 
     async def told(output):
         # what the brain answers is for the caller; only its reasoning summaries are kept from them
@@ -286,14 +303,39 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                                                                    "function": {"name": name, "arguments": arguments}}]},
             {"role": "tool", "tool_call_id": call_id, "content": (TOLD if told else NOT_TOLD) + text}])
 
+    def brain_dropped(ctx, trigger: str, positions: list[int], freed: int) -> None:
+        """Takes the messages at `positions` out of the brain's conversation (`ctx`, the worker's own, changed in place), and
+        says so in the record and the log."""
+        ctx.set_messages(window_.take_out(ctx.messages, positions))
+        # the worker keeps where a request held for the current step lands, as a position in this conversation: it moves
+        # back by what was taken out before it, or it would wait on a message that is not coming and run the model again
+        waiting = getattr(worker, "_request_awaiting_run", None)
+        if waiting is not None:
+            worker._request_awaiting_run = waiting - sum(1 for k in positions if k < waiting)
+        entry = window_.dropped(trigger, "brain", len(positions), freed, trim, trim.read, trim.estimate(ctx.messages),
+                                trim.placed)
+        logs.line("INFO", window_.log_line(llm._rth_sid, entry))
+        if llm._rth_on_dropped is not None:
+            llm._rth_on_dropped(entry)
+
     @brain_llm.event_handler("on_before_process_frame")
     async def brain_asked(_llm, frame):
         if isinstance(frame, LLMContextFrame):
+            # The worker's own handler, registered before this one, has read the conversation's length for the request it
+            # holds; taking the oldest out after it leaves that in order
+            if trim is not None:
+                positions, freed = trim.before(frame.context.messages)
+                if positions:
+                    brain_dropped(frame.context, "proactive", positions, freed)
+                trim.asked(frame.context.messages)
+            refit["failed"] = False
             held[:] = given
 
     @brain_llm.event_handler("on_after_process_frame")
     async def brain_answered(_llm, frame):
         if isinstance(frame, LLMContextFrame):      # without an error: the provider took what was new in it
+            if not refit["failed"]:
+                refit["again"] = False
             for key in held:
                 given.pop(key, None)
             held.clear()
@@ -307,6 +349,24 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         status = extract_http_status_code(error.exception) if error.exception is not None else None
         body = getattr(error.exception, "body", None)
         why = str((body.get("message") if isinstance(body, dict) else None) or error.error)
+        refit["failed"] = True
+        code = body.get("code") if isinstance(body, dict) else None
+        if (trim is not None and not refit["again"] and (status in REFUSED_STATUS or error.exception is None)
+                and (TOO_LONG.search(why) or context_full({"code": code, "message": why}))):
+            # drop_oldest: the brain's conversation is too long for it. The oldest of it goes, and the same request is asked
+            # again, once, with all that was new in it; nothing is left out and nobody is told of a failure
+            positions, freed = trim.refused(worker.context.messages, context_full_record({"message": why}).get("limit_tokens"))
+            logs.line("WARNING", f"call.context_full sid={llm._rth_sid} code={logs.code(code)} context=brain")
+            if positions:
+                brain_dropped(worker.context, "refused", positions, freed)
+                refit["again"] = True
+                held.clear()                    # what was new in it is new still, for the request asked again
+                # asked again as the worker asks for a request of its own: counted as pending until the conversation has it,
+                # so the worker is never seen idle between the refusal and the request asked again (the voice would be told
+                # the brain is done)
+                worker._requests_pending += 1
+                await worker.queue_frame(LLMMessagesAppendFrame(messages=[], run_llm=True))
+                return
         new = [k for k in held if k in given]
         if new and (status in REFUSED_STATUS or (error.exception is None and TOO_LONG.search(error.error))):
             for key in new:
@@ -334,6 +394,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         _rth_on_greet = None
         _rth_greet = greet
         _rth_on_refused = None                     # (why, call_id, tool): a text the provider would not take (CallRecord.refused)
+        _rth_on_dropped = None                     # drop_oldest: told each drop of the brain's oldest (CallRecord.dropped)
         _rth_refused = None                        # (message, param): the provider refused the session's own set-up (call._seeded)
         _rth_on_brain_usage = None                 # (tokens, model): one response of the brain (CallRecord.brain_usage)
         _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
@@ -707,6 +768,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     report = brain_llm.start_llm_usage_metrics
 
     async def metered(tokens):
+        if trim is not None:
+            trim.after(int(getattr(tokens, "prompt_tokens", 0) or 0))      # what the brain read for the request
         if llm._rth_on_brain_usage is not None:
             llm._rth_on_brain_usage(tokens, brain.model)
         await report(tokens)
