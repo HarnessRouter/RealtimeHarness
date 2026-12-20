@@ -214,6 +214,11 @@ response that began before never read it, even when it ends after.
   the answer itself, at most three times for one that never begins. Only one response is ever asked for at a time.
 - **Calls in parallel:** each result is answered as it comes. A call that is still running, or never settles, holds
   none of the others.
+- **An answer cut off before it said anything** (0.4.12): a response is the answer to what it took in as it began only
+  once it ends having said something (audio, text or a function call), or completed. Cancelled, incomplete or failed with
+  no output at all, as when the caller barges in a few milliseconds after it began, it spoke to none of it: each result
+  is owed an answer again, from when the provider had it, and the next response to begin takes it in (the caller's own,
+  or the harness's ask once the call is idle). One that had begun to speak keeps its results as answered.
 - **A replaced connection:** what was owed an answer on the dropped connection is answered on the new one, which starts
   from what was said so far.
 
@@ -560,7 +565,8 @@ counts, codes and reasons:
 | `call.drop_refused` | The provider would not delete an item the harness dropped, with its `code` and `param`. The call goes on. |
 | `call.answer_retry` | The provider failed an answer on its own side before it began, with its `type` and `code`: the answer is asked for once more. |
 | `call.response` | Each response, as it begins (`event=created`) and as it ends (`event=done`): its `id`, `status` and `output_items`. |
-| `call.tool_result` | Each result of the model's own tool calls, as a response takes it in: `ms` (how long the tool ran), `answered_by` (`response`, or `rth` when the harness asked for that response itself) and `wait_ms` (from the provider having the result to that response beginning). |
+| `call.tool_result` | Each result of the model's own tool calls, once the response that took it in has ended having said something, or completed: `ms` (how long the tool ran), `answered_by` (`response`, or `rth` when the harness asked for that response itself) and `wait_ms` (from the provider having the result to that response beginning). |
+| `call.tool_result_requeued` | A response that took results in ended with no output at all (`reason=cancelled_no_output`, or `incomplete_no_output`, `failed_no_output`): `count` results are owed an answer again. |
 | `call.answer_asked` | The harness asked for an answer itself, with how many items were `owed` one ([Every tool result gets an answer](#every-tool-result-gets-an-answer)). `call.answer_ask_refused` (with the provider's `code`) and `call.answer_unasked` (after three asks with no response) are its rare ends. |
 | `call.tool_result_unanswered` | At the call's end, how many results were still owed an answer (`count`), when any were. |
 | `call.ended` | The reason, the minutes, the turns, the transport, the usage numbers, and what never reached the model because the call ended first: `undelivered_typed`, `undelivered_results`, `dropped_audio_ms`. |

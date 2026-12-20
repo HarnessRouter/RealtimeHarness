@@ -40,7 +40,9 @@ read it. "both" with weather offered calls it for Paris and Lisbon in one respon
 order", with both tools offered, is one response that calls weather (fast) and order_status (`tool_delay`), thinks
 `think_s`, then says a line whose audio is `tone_s` long: the next answers (one the harness asks for the first result) are
 under way while the second result comes. "the weather while you talk" is one response that calls weather, thinks, then
-speaks the same way. `drop_on_output`: the
+speaks the same way. `barge_in`: the provider's own turn detection cuts off an answer under way (a slow one) when
+it hears the caller start to speak, as `interrupt_response` does: the answer ends `cancelled`, with no output when none
+of its audio had begun, else with what it had said (counted in `barged`). `drop_on_output`: the
 connection goes, once, soon after the provider has a tool's result (function_call_output). Each session's `began` holds,
 per response asked for or begun on its own, the ids of the items the conversation held as it began.
 `conversation.item.delete` deletes an item by id and says so (conversation.item.deleted); an id the conversation does not
@@ -91,8 +93,10 @@ class FakeRealtime:
                  refuse_setup: bool = False, window: int | None = None, no_room: int = 0, no_room_says: str = NO_ROOM,
                  count=None, audio_tokens: int = 0, says_limit: bool = False, lose: str = "",
                  server_fail: int = 0, server_fail_from: int = 0, server_fail_usage: bool = False,
-                 tool_delay: float = 0.0, ack_delay: float = 0.0, drop_on_output: bool = False, think_s: float = 0.3):
+                 tool_delay: float = 0.0, ack_delay: float = 0.0, drop_on_output: bool = False, think_s: float = 0.3,
+                 barge_in: bool = False):
         self.think_s = think_s
+        self.barge_in, self.barged = barge_in, 0
         self.tool_delay, self.ack_delay, self.drop_on_output = tool_delay, ack_delay, drop_on_output
         self.server_fail, self.server_fail_from, self.server_fail_usage = server_fail, server_fail_from, server_fail_usage
         self.asked = 0                          # responses asked for, across connections
@@ -263,6 +267,19 @@ class FakeRealtime:
                 s["speaking"] = True
                 s["speech_item"] = _id("item")
                 await send({"type": "input_audio_buffer.speech_started", "audio_start_ms": 0, "item_id": s["speech_item"]})
+                if self.barge_in and s.get("answering") is not None and not s["answering"].done():
+                    s["answering"].cancel()
+                    await asyncio.gather(s["answering"], return_exceptions=True)
+                    self.barged += 1
+                    self.speaking = False
+                    out = []
+                    if s.get("voiced") == s["rid"]:     # its audio had begun: what it said stays in the conversation
+                        out = [{"id": s["iid"], "type": "message", "role": "assistant", "status": "incomplete",
+                                "content": [{"type": "output_audio", "transcript": "word0 "}]}]
+                        s["items"] += out
+                    await send({"type": "response.done", "response": {
+                        "id": s["rid"], "status": "cancelled", "output": out,
+                        "status_details": {"type": "cancelled", "reason": "turn_detected"}}})
         else:
             s["quiet"] += ms
             if s["speaking"] and s["quiet"] >= 500:
@@ -418,6 +435,7 @@ class FakeRealtime:
         await send({"type": "response.output_item.added", "response_id": rid, "output_index": 0, "item": item})
         await send({"type": "conversation.item.added", "item": item})
         where = {"response_id": rid, "item_id": iid, "output_index": 0, "content_index": 0}
+        s["voiced"] = rid                       # its output begins
         if modalities == ["text"]:
             await send({"type": "response.output_text.delta", **where, "delta": text})
             await send({"type": "response.output_text.done", **where, "text": text})
