@@ -540,7 +540,9 @@ words as the provider transcribes them, on the message `.done` then names) and `
 `realtime.tool_result.delivered` {call_id, name, chars, and task_id and status when the operator named the task} (a task's
 result the operator put into the call), `realtime.tool_result.refused` {call_id, name, code, message} (the model's provider
 did not take it after all), `realtime.input_text.refused` {code, message} (nor words the caller typed), and
-`realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed` or `error`. The
+`realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed`, `session_refused`
+(the model's provider refused the call's set-up, its instructions, tools or settings; an `error` event before it has the
+provider's reason) or `error`. The
 device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
 

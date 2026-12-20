@@ -294,6 +294,23 @@ def test_a_refused_request_does_not_end_the_providers_connection(mcp_url):
     asyncio.run(go())
 
 
+def test_a_provider_that_refuses_the_calls_set_up_ends_the_call_with_its_reason(mcp_url):
+    async def go():
+        fake = FakeRealtime(["What is the weather in Paris?"], refuse_setup=True)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.until("realtime.session.ended")
+            rec = await p.hang_up()
+        return p, rec, fake
+    p, rec, fake = asyncio.run(go())
+    # going on would leave the caller with a model that has none of the harness's instructions or tools
+    assert p.events[-1]["type"] == "realtime.session.ended" and p.events[-1]["reason"] == "session_refused"
+    err = next(e["error"] for e in p.events if e["type"] == "error")
+    assert err["code"] == "session_refused" and err["param"] == "session.instructions"
+    assert "Invalid 'session.instructions': string too long." in err["message"]
+    assert not fake.sessions[0]["answers"] and rec["status"] in ("ended", "failed")
+
+
 def test_the_callers_words_reach_the_device_as_the_provider_streams_them_then_whole(mcp_url):
     async def go():
         fake = FakeRealtime(["What is the weather in Paris?"])

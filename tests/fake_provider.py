@@ -56,7 +56,9 @@ class FakeRealtime:
     def __init__(self, utterances: list[str], drop_after: int | None = None, refuse_after: int | None = None,
                  model: str = "", input_details: dict | None = None, say_delay: float = 0.0,
                  minted_for_audio: bool = False, session_delays: list[float] | None = None, refuse_over: int | None = None,
-                 drop_on_item: bool = False, quiet_items: bool = False, slow: list[float] | None = None, tone_s: float = 0.4):
+                 drop_on_item: bool = False, quiet_items: bool = False, slow: list[float] | None = None, tone_s: float = 0.4,
+                 refuse_setup: bool = False):
+        self.refuse_setup = refuse_setup        # every session.update is refused, as instructions too long for it are
         self.slow = list(slow or [])            # how many seconds each next answer takes to come, as it is spoken (then at once)
         self.tone_s = tone_s                    # how long the audio of an answer is that comes at once
         self.cancels = 0                        # answers cut off by a response.cancel
@@ -105,7 +107,11 @@ class FakeRealtime:
                 t = m.get("type")
                 if t != "input_audio_buffer.append":
                     s["sent"].append(m)
-                if t == "session.update":
+                if t == "session.update" and self.refuse_setup:
+                    await send({"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value",
+                                                           "param": "session.instructions", "event_id": m.get("event_id"),
+                                                           "message": "Invalid 'session.instructions': string too long."}})
+                elif t == "session.update":
                     sess = m.get("session") or {}
                     s["instructions"] = sess.get("instructions") or s["instructions"]
                     if sess.get("tools") is not None:

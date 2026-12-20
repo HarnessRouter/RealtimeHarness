@@ -512,6 +512,13 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_answer_owed = False    # a response the harness asked for (a task's result, the greeting) is owed
         _rth_greet = greet          # the model speaks first on this call, once (cleared when it is asked to)
         _rth_on_greet = None        # told when the greeting is asked for (the record's `greeted`)
+        _rth_refused = None         # told (the provider's message, its param) when it refuses the session's own set-up
+        _rth_setups: frozenset = frozenset()     # the event ids of the session updates sent on this connection
+
+        async def send_client_event(self, event):
+            if isinstance(event, ev.SessionUpdateEvent):
+                self._rth_setups = self._rth_setups | {event.event_id}
+            await super().send_client_event(event)
 
         async def _auth_headers(self) -> dict[str, str]:
             return dict((await connections()).headers)
@@ -555,7 +562,16 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 return True                   # an item of the harness's: whoever put it in is told (_rth_put)
             if getattr(err, "code", None) == "response_cancel_not_active":
                 return True                   # the response ended as it was cancelled (rth_cancel_response)
-            await self.push_error(error_msg=f"The provider refused a request ({getattr(err, 'code', None) or getattr(err, 'type', None)}).")
+            code = getattr(err, "code", None) or getattr(err, "type", None)
+            message, param = str(getattr(err, "message", None) or "")[:300], getattr(err, "param", None)
+            if getattr(err, "event_id", None) in self._rth_setups or str(param or "").startswith("session."):
+                # the session's own set-up was refused: going on would leave the caller with a model that has none of
+                # the harness's instructions or tools, so the call ends and says why
+                if self._rth_refused is not None:
+                    self._rth_refused(message or str(code), param)
+                return True
+            await self.push_error(error_msg=f"The provider refused a request ({code}): {message}"
+                                            + (f" [{param}]" if param else ""))
             return True
 
         def _rth_note_usage(self, usage: dict | None) -> None:
@@ -1169,6 +1185,18 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                 await replace_connection(keep_brain=True)
                 await release(old)
         llm._rth_dropped, llm._rth_new_voice = provider_dropped, new_voice
+
+        def session_refused(message: str, param: str | None) -> None:
+            """The provider refused the session's set-up (its instructions, tools or settings): the call ends with
+            `session_refused`, and the record has the provider's reason."""
+            if end_reason:
+                return
+            record.event({"type": "error", "error": {"type": "provider_error", "code": "session_refused",
+                                                     "message": f"The model's provider refused the call's set-up: {message}",
+                                                     "param": param}})
+            finish("session_refused")
+        if hasattr(llm, "_rth_refused"):
+            llm._rth_refused = session_refused
 
         transport = device.transport(on_device_event, finish)
         user_agg, assistant_agg = LLMContextAggregatorPair(context)
