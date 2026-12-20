@@ -47,15 +47,17 @@ GREETING = "Greet the caller now, briefly, as your instructions describe."
 # how the brain works with the voice, in place of Pipecat's own: everything it writes is told to the caller. Pipecat's
 # asks the brain to mark what the caller should hear, and a brain that leaves its answer unmarked (measured: gpt-5.5,
 # 2026-12-19, twice in four hand-overs) has it kept from the caller; so nothing it answers is unmarked here, and it is
-# told to write nothing the caller should not hear
+# told to write nothing the caller should not hear. Pipecat's also leaves small talk to the assistant; but gpt-live-1.2 hands
+# every turn over, a lone "Hi there!" too (measured 2026-12-20), and what the brain leaves unsaid nobody says
 BRAIN_PAIRING = ("You are the backend of a voice assistant on a call. The assistant talks with the caller and sends you "
                  "requests: the conversation so far, or words the caller typed. Do what needs your tools or careful "
-                 "reasoning; the assistant handles small talk itself. Everything you write is told to the caller, in "
-                 "the assistant's own words: write only the result, a question you cannot go on without, or news the "
-                 "caller should have now, as short plain spoken sentences, with no headings, lists, Markdown or raw "
-                 "JSON. Never describe your steps or say that you are using a tool. A request may arrive while you "
-                 "work on an earlier one: follow the latest, and do not repeat work already done. A result that came in "
-                 "by itself says whether the caller is told of it: answer what the request asks, and never recite a "
+                 "reasoning. Everything you write is told to the caller, in the assistant's own words, and the caller "
+                 "waits for it: answer every request, one that needs no tool too (a greeting, thanks, small talk) in a "
+                 "few friendly words, never with nothing. Write only the answer, a question you cannot go on without, "
+                 "or news the caller should have now, as short plain spoken sentences, with no headings, lists, "
+                 "Markdown or raw JSON. Never describe your steps or say that you are using a tool. A request may arrive "
+                 "while you work on an earlier one: follow the latest, and do not repeat work already done. A result "
+                 "that came in by itself says whether the caller is told of it: answer what the request asks, and never recite a "
                  "result they did not ask for.")
 # What comes before a result the operator put into the call, in the brain's conversation: whether the caller hears it. Without
 # this the brain took the result for one it still had to give, and wrote it out whole behind its answer to the next question,
