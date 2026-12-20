@@ -195,6 +195,29 @@ connection goes before the provider says it has it goes in again on the next one
 session's `undelivered` counts what never reached the model: `typed` (messages), `results` and `audio_ms`. The
 `realtime.session.ended` event carries the same counts, and so does the `call.ended` log line.
 
+## Nothing is cut
+
+Since 0.4.8 nothing is cut or dropped without a word. Text goes whole to the model, the caller, the API answer and the
+record: what the caller types, a task's result, a tool's result, a question on the caller's screen with every option,
+and every error a provider or a tool gives. Nothing waits on a timer and is then dropped ([above](#when-a-connection-drops)).
+Where a limit is real, it is refused loudly, with its number:
+
+| Limit | Number | What happens |
+|---|---|---|
+| A question's arguments (`ask_user`) | 1,000,000 characters | The tool is refused, and the model is told the number. |
+| A task result's `arguments` (`POST /v1/sessions/{id}/items`) | 1,000,000 characters | `422` on `arguments`, with the limit and the request's own length. |
+| A GPT-Live voice's start | 128 messages, 8,192 tokens | The voice starts with the latest that fit; the brain has all of it. The log says how many. |
+| The model's context | the provider's | By default the call ends with `context_full` ([when_context_is_full](#when-the-models-context-is-full)). |
+| A finished session an operator's text turn placed | 86,400 seconds, 100,000 sessions | Settable (`RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX`). A request for a dropped one gets `410 session_expired`. |
+| A call | `max_call_minutes` | The call ends with `budget`. |
+| A provider connection that drops | 2 replacements (8 resumes on Gemini) | The call ends with `provider_closed`. |
+| A device that drops | 20 seconds | The call ends with `device_lost`. |
+| A harness's `languages` | 32 codes, 512 characters, 35 per code | The harness is refused. |
+
+What is held while the provider is not ready, and is still held when the call ends, is counted in the session's
+`undelivered`. A message over 20,000 characters goes to the OpenAI wire as consecutive parts, never shortened. The log
+is the one place that holds no text: sizes and codes only ([the log](#the-log)).
+
 ## In HarnessRouter
 
 [HarnessRouter](https://github.com/HarnessRouter/harnessrouter) runs the Realtime Harness as its `realtime`
