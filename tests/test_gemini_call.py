@@ -473,7 +473,7 @@ def test_all_the_audio_said_before_a_gemini_session_is_ready_reaches_it(mcp_url)
 
 def test_what_a_gemini_call_ends_on_before_its_session_is_ready_is_counted(mcp_url):
     async def go():
-        fake = FakeGemini([], setup_delay=60.0)
+        fake = FakeGemini([], setup_delay=5.0)    # far past the hang-up; the stand-in's own close waits it out
         async with serving(mcp_url, fake) as (base, server, creds):
             p = await Phone(base).call()
             await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello?"}))
