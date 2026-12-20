@@ -60,6 +60,7 @@ class Phone:
 
     def __init__(self, base: str):
         self.base, self.events, self.ws = base, [], None
+        self.page: list[dict] = []              # what its own socket was told, beside the audio
 
     async def call(self, body: dict | None = None) -> "Phone":
         async with httpx.AsyncClient() as c:
@@ -77,8 +78,9 @@ class Phone:
 
     async def _drain(self, ws) -> None:
         try:
-            async for _ in ws:
-                pass
+            async for m in ws:
+                if isinstance(m, str):
+                    self.page.append(json.loads(m))
         except websockets.ConnectionClosed:
             pass
 

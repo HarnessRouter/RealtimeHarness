@@ -25,7 +25,7 @@ async def _tap(p: Phone, **answer) -> None:
 def test_a_question_goes_on_the_screen_the_call_goes_on_and_a_tap_answers_it(mcp_url):
     async def go():
         fake = FakeRealtime(["Please ask me which city."])
-        async with serving(mcp_url, fake) as (base, server, creds):
+        async with serving(mcp_url, fake, ask_user=True) as (base, server, creds):
             p = await Phone(base).call()
             await p.say()
             await p.answers(1)
@@ -56,7 +56,7 @@ def test_a_question_goes_on_the_screen_the_call_goes_on_and_a_tap_answers_it(mcp
 def test_an_answer_that_does_not_fit_is_refused_and_the_question_stands(mcp_url):
     async def go():
         fake = FakeRealtime(["Please ask me which city."])
-        async with serving(mcp_url, fake) as (base, server, creds):
+        async with serving(mcp_url, fake, ask_user=True) as (base, server, creds):
             p = await Phone(base).call()
             await p.say()
             await p.answers(1)
@@ -83,7 +83,7 @@ def test_an_answer_that_does_not_fit_is_refused_and_the_question_stands(mcp_url)
 def test_a_set_of_questions_takes_answers_and_skips(mcp_url):
     async def go():
         fake = FakeRealtime(["Please ask me two things."])
-        async with serving(mcp_url, fake) as (base, server, creds):
+        async with serving(mcp_url, fake, ask_user=True) as (base, server, creds):
             p = await Phone(base).call()
             await p.say()
             await p.answers(1)
@@ -120,11 +120,15 @@ def test_a_harness_with_questions_off_offers_no_tool_and_takes_no_answer(mcp_url
     assert p.events[-1]["ignored_device_events"] == 1
 
 
-def test_the_owner_turns_questions_off_in_the_harness_file():
-    assert HarnessConfig.from_dict({"id": "h"}).ask_user is True
-    for off in (False, "false", "False", "off", "0", "no"):
+def test_questions_on_the_screen_are_off_unless_the_harness_turns_them_on():
+    """The question is an event the caller's app has to show; an app that does not know it would hear "pick one on your
+    screen" with nothing there. So a harness that says nothing offers no such tool."""
+    assert HarnessConfig.from_dict({"id": "h"}).ask_user is False
+    assert HarnessConfig(id="h", name="H").ask_user is False
+    for off in (False, "false", "False", "off", "0", "no", None, ""):
         assert HarnessConfig.from_dict({"id": "h", "ask_user": off}).ask_user is False
-    assert HarnessConfig.from_dict({"id": "h", "ask_user": True}).ask_user is True
+    for on in (True, "true", "True", "on", "1", "yes"):
+        assert HarnessConfig.from_dict({"id": "h", "ask_user": on}).ask_user is True
 
 
 def test_the_instruction_line_is_there_only_when_the_call_can_ask():
@@ -173,3 +177,7 @@ def test_answers_are_checked_by_kind():
     assert replaced["id"] == first["id"] and q.pending["id"] == second["id"]
     item, _ = q.ask({"title": "Trip", "questions": [{"question": "Where?"}, {"question": "When?"}]})
     assert "in their own words, not one by one" in q.answer({"input_request_id": item["id"], "answer": "Rome in May"})[1]
+    long = "word " * 2000 + "end"                                  # the caller's own words, all of them
+    for asked, field in [({"question": "Notes?"}, "answer"), ({"title": "Trip", "questions": [{"question": "Where?"}, {"question": "When?"}]}, "answer")]:
+        item, _ = q.ask(asked)
+        assert long in q.answer({"input_request_id": item["id"], field: long})[1]

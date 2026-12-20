@@ -10,7 +10,7 @@ import httpx
 import uvicorn
 
 from conftest import free_port
-from fake_gemini import FakeGemini
+from fake_gemini import TOO_LONG, FakeGemini
 from realtime_harness.config import HarnessConfig, McpServer
 from realtime_harness.uhp import Server, create_app
 from test_call_e2e import KEY, Phone
@@ -84,3 +84,57 @@ def test_data_that_asks_for_no_answer_is_refused_on_gemini_which_answers_all_it_
     r, rec = asyncio.run(go())
     assert r.status_code == 422 and r.json()["error"]["param"] == "respond"
     assert not rec["tool_results"]
+
+
+def test_a_long_result_and_long_typed_words_go_in_whole_on_gemini(mcp_url):
+    result, typed = "x" * 20000 + " end", "y" * 20000 + " end"
+
+    async def go():
+        fake = FakeGemini([])
+        async with serving(mcp_url, fake) as (base, c):
+            p = await Phone(base).call()
+            await c.post(f"/v1/sessions/{p.id}/items", headers=OP, json={"tool": "research", "text": result})
+            await p.answers(1)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": typed}))
+            await p.answers(2)
+            await p.hang_up()
+        return fake
+    assert asyncio.run(go()).connections[0]["typed"] == [WRAPPER + result, typed]
+
+
+def test_a_text_gemini_closes_the_connection_over_is_told_in_its_words_and_the_call_goes_on(mcp_url):
+    """The Live API has no refusal of its own for a text: it closes the connection and says why. The stream says it, for a
+    result by its call_id, and the call goes on over a new connection."""
+    async def go():
+        fake = FakeGemini([], refuse_over=5000)
+        async with serving(mcp_url, fake) as (base, c):
+            p = await Phone(base).call()
+            r = await c.post(f"/v1/sessions/{p.id}/items", headers=OP, json={"tool": "research", "text": "x" * 6000})
+            await p.until("realtime.tool_result.refused")
+            await p.until("realtime.session.provider_reconnected")
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "y" * 6000}))
+            await p.until("realtime.input_text.refused")
+            await p.until("realtime.session.provider_reconnected", n=2)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello"}))
+            await p.answers(1)
+            await p.hang_up()
+        return p, r
+    p, r = asyncio.run(go())
+    (result,) = [e for e in p.events if e["type"] == "realtime.tool_result.refused"]
+    (typed,) = [e for e in p.events if e["type"] == "realtime.input_text.refused"]
+    assert (result["call_id"], result["name"], result["code"]) == (r.json()["call_id"], "research", "provider_refused")
+    assert TOO_LONG in result["message"] and TOO_LONG in typed["message"]
+
+
+def test_a_connection_gemini_closes_after_a_text_was_answered_blames_no_text(mcp_url):
+    async def go():
+        fake = FakeGemini([])
+        async with serving(mcp_url, fake) as (base, c):
+            p = await Phone(base).call()
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello"}))
+            await p.answers(1)
+            await fake.connections[0]["ws"].close(1007, "Request contains an invalid argument.")
+            await p.until("realtime.session.provider_reconnected")
+            await p.hang_up()
+        return p
+    assert not [e for e in asyncio.run(go()).events if e["type"].endswith(".refused")]

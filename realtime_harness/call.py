@@ -70,8 +70,10 @@ MAX_PROVIDER_RESUMES = 8
 SAY_BEFORE_A_TOOL = "Before you use a tool, tell the caller in a few words what you are about to check."
 DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end",
                  "realtime.input.text", "realtime.input_response"}
-TYPED_MAX = 4000                  # the most of one typed message the model is given; the rest is not sent
-TOOL_RESULT_MAX = 4000            # the most of one task's result the model is given (POST /v1/sessions/{id}/items)
+# What a caller types and what an operator puts into a call have no length limit of the harness's: the provider has each
+# whole, and one it will not take comes back in its own words (TextRefused, CallRecord.refused). How long an item waits for
+# the provider to say it has it; one that says nothing has it, as far as the call knows.
+ITEM_ACK_S = 5.0
 # A task's result that comes while the provider's connection is not ready (it is being replaced) waits this long for it,
 # and is not delivered after that (`NotReady`).
 RESULT_READY_WAIT_S = 10.0
@@ -92,6 +94,10 @@ class AnswersAll(Exception):
 class NotReady(Exception):
     """A task's result could not go into the call: its provider connection was not ready in RESULT_READY_WAIT_S, or
     the call is ending. Nothing of it was sent."""
+
+
+class TextRefused(Exception):
+    """The provider would not take a text put into the call; this says why, in the provider's words."""
 
 
 async def wait_until(ready: Callable[[], bool], seconds: float) -> bool:
@@ -128,6 +134,7 @@ class CallRecord:
     """A realtime session's record and its event stream: one `sequence_number` across the whole call."""
 
     def __init__(self, session_id: str, harness_id: str, model: str, publish: Callable[[dict], None]):
+        self.speaking = False               # the model's voice is being played to the caller (_recorder_class)
         self.session_id = session_id
         self.harness_id = harness_id
         self.model = model
@@ -203,6 +210,14 @@ class CallRecord:
                  "created_at": int(time.time())}
         self.tool_results.append(entry)
         self.event({"type": "realtime.tool_result.delivered", "call_id": call_id, "name": name, "chars": int(chars), **ends})
+
+    def refused(self, why: str, call_id: str | None = None, name: str = "") -> None:
+        """A text the provider would not take, in its own words, on the stream: the caller's typed words
+        (realtime.input_text.refused), or, with its `call_id` and tool, one the operator put into the call, when the provider
+        says so only after it was delivered (realtime.tool_result.refused)."""
+        said = {"code": "provider_refused", "message": f"The model's provider did not take this text: {why}"}
+        self.event({"type": "realtime.tool_result.refused", "call_id": call_id, "name": name, **said} if call_id else
+                   {"type": "realtime.input_text.refused", **said})
 
     def user_saying(self, delta: str, source: str | None = None) -> None:
         """The caller's words as the provider transcribes them, before the transcript is final: each piece is a
@@ -479,6 +494,17 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
       (`_ResponseUsageTap`): Pipecat drops them."""
     from pipecat.services.openai.realtime import events as ev
 
+    # the items the harness puts into the conversation and the provider has not answered for yet, each by its own id and by
+    # its event's: "" once the provider has it, its words when it will not take it, None when the connection went first
+    waits: dict[str, asyncio.Future] = {}
+    unanswered: set[str] = set()            # and the ones no response begun since they went in has taken in
+
+    def answered(key, said: str | None) -> bool:
+        w = waits.get(key or "")
+        if w is not None and not w.done():
+            w.set_result(said)
+        return w is not None
+
     class Seeded(cls):
         _rth_seed = list(earlier)
         _rth_dropped = None
@@ -525,6 +551,10 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             # On the OpenAI realtime wire the session goes on after an error event; only the socket closing
             # ends it, and that is handled as a drop. Report it, and keep reading.
             err = getattr(evt, "error", None)
+            if answered(getattr(err, "event_id", None), getattr(err, "message", None) or getattr(err, "code", None) or "refused"):
+                return True                   # an item of the harness's: whoever put it in is told (_rth_put)
+            if getattr(err, "code", None) == "response_cancel_not_active":
+                return True                   # the response ended as it was cancelled (rth_cancel_response)
             await self.push_error(error_msg=f"The provider refused a request ({getattr(err, 'code', None) or getattr(err, 'type', None)}).")
             return True
 
@@ -543,6 +573,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 await super()._receive_task_handler()
             except Exception:  # noqa: BLE001  # the provider's connection failed: the same as it closing
                 pass
+            for key in list(waits):
+                answered(key, None)
             if not self._disconnecting and self._rth_dropped is not None:
                 # not from inside this task: reconnecting cancels it
                 asyncio.get_running_loop().create_task(self._rth_dropped())
@@ -557,18 +589,73 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         async def _rth_replace(self, messages: list[dict]) -> bool:
             """A new provider connection, on a fresh credential, seeded with `messages` (what each side said)."""
             self._rth_seed = list(messages)
-            self._rth_answer_owed = False       # the new connection has no response for it to follow
+            self._rth_answer_owed = self._rth_taken_over = self._rth_cut = False       # the new connection has no response for them to follow
             await self._disconnect()
             self._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
             await self._connect()
             return self._websocket is not None
 
-        async def rth_cancel_response(self) -> None:
-            return None                       # the InterruptionFrame cancels the response on this wire
+        _rth_cut = False            # the response under way was cancelled: what still comes of it is not heard
+        _rth_taken_over = False     # an answer was owed as typed words cut in: theirs is the answer to it too
+
+        async def rth_cancel_response(self, typed: bool = False) -> None:
+            """The model is cut off. The provider cancels a response by itself only when it hears the caller speak over it,
+            and Pipecat leaves it to the provider: a response still under way is cancelled here, and what comes of it until
+            the provider has the cancel is dropped. (One that is all here is only playing: the InterruptionFrame ends that.)
+            An answer owed at its end, to a result that came meanwhile, is left to the `typed` words' own (rth_send_text)."""
+            if typed and (getattr(self, "_rth_typed_owed", False) or self._rth_answer_owed):
+                self._rth_taken_over, self._rth_typed_owed, self._rth_answer_owed = True, False, False
+            if getattr(self, "_response_active", False):
+                self._rth_cut = True
+                await self.send_client_event(ev.ResponseCancelEvent())
+
+        async def _handle_evt_audio_delta(self, evt):
+            if not self._rth_cut:
+                await super()._handle_evt_audio_delta(evt)
+
+        async def _handle_evt_audio_transcript_delta(self, evt):
+            if not self._rth_cut:
+                await super()._handle_evt_audio_transcript_delta(evt)
+
+        async def _handle_evt_response_created(self, evt):
+            unanswered.clear()                  # it takes in everything put in before it
+            await super()._handle_evt_response_created(evt)
+
+        async def _rth_put(self, *items) -> bool:
+            """Items of the harness's into the conversation, marked as its own (Pipecat takes one it did not mark for the
+            model's), until the provider has them. One it will not take raises TextRefused, and the others are taken out
+            again; NotReady when the connection went before it said. False when a response begun since they went in (one
+            that was owed) has taken them in already, and is their answer."""
+            mine = []
+            for item in items:
+                e = ev.ConversationItemCreateEvent(item=item)
+                w = waits[item.id] = waits[e.event_id] = asyncio.get_running_loop().create_future()
+                mine.append((item, e, w))
+            try:
+                for item, e, _ in mine:
+                    self._messages_added_manually[item.id] = True
+                    unanswered.add(item.id)
+                    await self.send_client_event(e)
+                await asyncio.wait([w for _, _, w in mine], timeout=ITEM_ACK_S)
+            finally:
+                for item, e, _ in mine:
+                    waits.pop(item.id, None)
+                    waits.pop(e.event_id, None)
+            said = [w.result() if w.done() else "" for _, _, w in mine]
+            if None in said:
+                raise NotReady
+            if any(said):
+                for (item, _, _), why in zip(mine, said):
+                    self._messages_added_manually.pop(item.id, None)
+                    if not why:
+                        await self.send_client_event(ev.ConversationItemDeleteEvent(item_id=item.id))
+                raise TextRefused(next(why for why in said if why))
+            return mine[-1][0].id in unanswered
 
         async def rth_send_text(self, text: str) -> None:
             """Words the caller typed: a user message in the conversation, then the model's answer to it. Pipecat's own
-            message append sends a user's words as a system item, so the item is sent here."""
+            message append sends a user's words as a system item, so the item is sent here. TextRefused, with no answer
+            asked for, when the provider will not take them."""
             for _ in range(100):                 # typed before the provider's session is ready: wait for it, up to 10 s
                 if getattr(self, "_api_session_ready", False) and self._websocket is not None:
                     break
@@ -577,7 +664,16 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 await asyncio.sleep(0.1)
             else:
                 return
-            await self._send_message_item(text, role="user")
+            owed, self._rth_taken_over = self._rth_taken_over, False
+            try:
+                waiting = await self._rth_put(ev.ConversationItem(type="message", role="user",
+                                                                  content=[ev.ItemContent(type="input_text", text=text)]))
+            except TextRefused:
+                if owed:
+                    await self._rth_ask_answer()
+                raise
+            if not waiting:
+                return
             # then the answer, as Pipecat creates one (it holds it while a response is still being given). It needs the
             # context the aggregators share, which Pipecat takes in only with their first frame: a call that begins
             # with typed words has had none yet, and a tool's result would then have no answer after it
@@ -594,8 +690,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             """A task's result the operator put into the call: a tool's data, as a function call named for the tool and
             its output, never a system or user message; then the model's answer to it, asked for as for typed words, unless
             `respond` is false (the model then knows it from its next answer on, and one being given goes on). The
-            items are sent here, marked as added by the harness (Pipecat's own way would send the text as a system item).
-            Returns the call_id they went in under, a fresh one (`rth_res_…`) that no call of the model's has.
+            items are sent here (Pipecat's own way would send the text as a system item). Returns the call_id they went in
+            under, a fresh one (`rth_res_…`) that no call of the model's has; TextRefused when the provider will not take it.
 
             A result that comes while the connection is being replaced waits for the new one, up to RESULT_READY_WAIT_S;
             raises NotReady, having sent nothing, if it is not ready by then. A result that comes while the model is
@@ -604,11 +700,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                                              and not getattr(self, "_disconnecting", False)), RESULT_READY_WAIT_S):
                 raise NotReady
             call_id = "rth_res_" + secrets.token_hex(8)
-            for item in (ev.ConversationItem(type="function_call", call_id=call_id, name=name, arguments=arguments),
-                         ev.ConversationItem(type="function_call_output", call_id=call_id, output=text)):
-                self._messages_added_manually[item.id] = True        # Pipecat's mark for an item it did not hear
-                await self.send_client_event(ev.ConversationItemCreateEvent(item=item))
-            if respond:
+            waiting = await self._rth_put(ev.ConversationItem(type="function_call", call_id=call_id, name=name, arguments=arguments),
+                                          ev.ConversationItem(type="function_call_output", call_id=call_id, output=text))
+            if respond and waiting:
                 await self._rth_ask_answer()
             return call_id
 
@@ -626,12 +720,15 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         async def _handle_evt_conversation_item_added(self, evt):
             # A function call the harness put in to carry a task's result: no model asked for it and nothing runs for
             # it, so Pipecat, which tracks every function call item it is told of, is not told of it.
+            if answered(evt.item.id, ""):
+                unanswered.add(evt.item.id)         # a response begun while it was on its way did not have it
             if evt.item.type == "function_call" and self._messages_added_manually.pop(evt.item.id, None):
                 return
             await super()._handle_evt_conversation_item_added(evt)
 
         async def _handle_evt_response_done(self, evt):
             owed = getattr(self, "_rth_typed_owed", False) or self._rth_answer_owed
+            self._rth_cut = False
             await super()._handle_evt_response_done(evt)
             if owed:
                 self._rth_typed_owed = self._rth_answer_owed = False
@@ -720,7 +817,8 @@ def _transcript_source(frame) -> str | None:
 
 
 def _recorder_class():
-    from pipecat.frames.frames import (ExternalFunctionCallCancelFrame, ExternalFunctionCallInProgressFrame,
+    from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
+                                       ExternalFunctionCallCancelFrame, ExternalFunctionCallInProgressFrame,
                                        ExternalFunctionCallResultFrame, FunctionCallCancelFrame,
                                        FunctionCallInProgressFrame, FunctionCallResultFrame, InterimTranscriptionFrame,
                                        InterruptionFrame, LLMFullResponseEndFrame, MetricsFrame, TranscriptionFrame,
@@ -775,6 +873,8 @@ def _recorder_class():
                 for d in f.data or []:
                     if isinstance(d, LLMUsageMetricsData):
                         self.record.usage(d.value)
+            elif isinstance(f, (BotStartedSpeakingFrame, BotStoppedSpeakingFrame)):
+                self.record.speaking = isinstance(f, BotStartedSpeakingFrame)       # as it is played, not as it comes
             elif isinstance(f, InterruptionFrame):
                 self.record.speech_started()
                 self.interrupted()
@@ -892,6 +992,26 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
     # the question standing on the call's screen (realtime_harness/ask.py); None: the call puts none
     questions = ask.CallQuestions() if harness.ask_user else None
 
+    async def stop_speaking(typed: bool = False) -> None:
+        """The model is cut off, by the device's Stop or by words `typed` while it speaks: its answer stops at the provider,
+        and what is queued of it is dropped, here and on the device (realtime.output_audio.cleared)."""
+        if llm is not None:
+            await llm.rth_cancel_response(typed)
+        await worker.queue_frame(InterruptionFrame())
+
+    typing = asyncio.Lock()                 # what the caller types goes in one after another, in the order it came
+
+    async def send_typed(text: str) -> None:
+        async with typing:
+            try:
+                if record.speaking and worker is not None:
+                    await stop_speaking(typed=True)           # typed words cut in, as spoken ones do
+                await llm.rth_send_text(text)
+            except TextRefused as r:
+                record.refused(str(r))
+            except NotReady:                # the connection went with them, as with words it was hearing
+                pass
+
     def on_device_event(e: dict) -> None:
         t = str(e.get("type") or "")
         if t not in DEVICE_EVENTS:
@@ -903,18 +1023,16 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         elif t == "realtime.input.unmute":
             gate.unmute()
         elif t == "realtime.response.cancel" and worker is not None:
-            loop.create_task(worker.queue_frame(InterruptionFrame()))
-            if llm is not None:
-                loop.create_task(llm.rth_cancel_response())       # a wire with no cancel of its own (Gemini)
+            loop.create_task(stop_speaking())
         elif t == "realtime.session.end":
             finish("hangup")
         elif t == "realtime.input.text":
-            text = str(e.get("text") or "").strip()[:TYPED_MAX]
+            text = str(e.get("text") or "").strip()
             if not text or llm is None:
                 record.ignored_device_events += 1
                 return
             record.user_typed(text)
-            loop.create_task(llm.rth_send_text(text))
+            loop.create_task(send_typed(text))
         elif t == "realtime.input_response":
             # the caller's tapped answer to the question on their screen: checked against it, then their words
             if questions is None or llm is None:
@@ -929,7 +1047,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                 return
             record.event(ask.done_event(item, told))
             record.user_typed(told)
-            loop.create_task(llm.rth_send_text(told))
+            loop.create_task(send_typed(told))
 
     try:
         await executor.open()
@@ -941,7 +1059,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         instructions = call_instructions(harness.instructions, bool(functions), questions is not None)
         llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
                                               earlier=context_messages(history or []), greet=greet)
-        llm._rth_on_greet = record.note_greeted
+        llm._rth_on_greet, llm._rth_on_refused = record.note_greeted, record.refused
         record.held = getattr(llm, "rth_busy", None)
         llm._rth_on_brain_usage, llm._rth_on_voice_seconds = record.brain_usage, record.voice_seconds     # GPT-Live's two
 
@@ -1001,16 +1119,39 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                     finish("provider_closed")
                     return
                 reconnects += 1
-                said = context_messages(list(history or []) + [dict(i) for t in record.turns for i in t.input + t.output])
-                try:
-                    ok = await llm._rth_replace(said)
-                except Exception:  # noqa: BLE001  # no new connection (the mint refused): the call cannot go on
-                    ok = False
-                if not ok:
-                    finish("provider_closed")
+                await replace_connection()
+
+        async def replace_connection(**how) -> None:
+            """A new provider connection, started from what was said so far; without one the call ends."""
+            said = context_messages(list(history or []) + [dict(i) for t in record.turns for i in t.input + t.output])
+            try:
+                ok = await llm._rth_replace(said, **how)
+            except Exception:  # noqa: BLE001  # no new connection (the mint refused): the call cannot go on
+                ok = False
+            if not ok:
+                finish("provider_closed")
+                return
+            record.event({"type": "realtime.session.provider_reconnected", "seeded_messages": len(said)})
+
+        async def new_voice() -> None:
+            """GPT-Live: the voice still talks, unheard, after the caller cut it off, and would say what comes next only after
+            all of that. A new one takes its place. It is the harness's own doing, so no drop is counted. Its connection is
+            opened first: when there is none to be had (the mint refused one more), the voice there is goes on."""
+            async with switching:
+                if end_reason or not llm._rth_talking():
                     return
-                record.event({"type": "realtime.session.provider_reconnected", "seeded_messages": len(said)})
-        llm._rth_dropped = provider_dropped
+                old, had = opened[-1], len(opened)
+                if not await llm._rth_prepare():
+                    for c in opened[had:]:
+                        await release(c)
+                    del opened[had:]
+                    return
+                if end_reason:
+                    await llm._rth_unprepare()
+                    return
+                await replace_connection(keep_brain=True)
+                await release(old)
+        llm._rth_dropped, llm._rth_new_voice = provider_dropped, new_voice
 
         transport = device.transport(on_device_event, finish)
         user_agg, assistant_agg = LLMContextAggregatorPair(context)
@@ -1035,7 +1176,6 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             wire); the record keeps it as a tool result, never as the caller's words."""
             if end_reason:
                 raise NotReady
-            text = text[:TOOL_RESULT_MAX]
             call_id = await llm.rth_send_tool_result(name, text, arguments, respond)
             record.tool_result(name, call_id, len(text), task, respond)
             return call_id

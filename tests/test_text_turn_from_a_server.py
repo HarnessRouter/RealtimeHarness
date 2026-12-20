@@ -15,10 +15,9 @@ from conftest import free_port
 from fake_gemini import FakeGemini
 from fake_provider import FakeRealtime
 from realtime_harness import gemini, uhp
-from realtime_harness.call import TYPED_MAX
 from realtime_harness.config import HarnessConfig
 from realtime_harness.credentials import Connection, Credentials
-from realtime_harness.uhp import INPUT_ITEMS_MAX, INPUT_TEXT_MAX, Server, UhpError, create_app
+from realtime_harness.uhp import Server, UhpError, create_app
 
 KEY, OP = "caller-key", "operator-key"
 H, HOP = {"Authorization": f"Bearer {KEY}"}, {"Authorization": f"Bearer {OP}"}
@@ -327,31 +326,9 @@ def test_the_conversation_in_an_input_holds_user_and_assistant_messages_only():
     assert e.value.status == 400 and e.value.param == "input"
 
 
-# ── the limits on an input ──────────────────────────────────────────────────────────────────────
-def test_the_new_message_is_held_to_what_a_caller_may_type_on_a_call():
-    assert TYPED_MAX == 4000
-    assert uhp._turn_input("x" * TYPED_MAX)[1] == "x" * TYPED_MAX
-    with pytest.raises(UhpError) as e:
-        uhp._turn_input("x" * (TYPED_MAX + 1))
-    assert e.value.status == 400 and e.value.param == "input" and "4000" in e.value.message
-    joined = [{"role": "user", "content": "x" * 2000}, {"role": "user", "content": "y" * 2000}]   # one message, joined
-    with pytest.raises(UhpError):
-        uhp._turn_input(joined)
-
-
-def test_the_conversation_an_input_carries_is_bounded_as_a_whole():
-    said = [{"role": r, "content": "z" * 3000} for _ in range(11) for r in ("user", "assistant")]   # 66,000 characters
-    with pytest.raises(UhpError) as e:
-        uhp._turn_input(said + [{"role": "user", "content": "Hello"}])
-    assert e.value.param == "input" and str(INPUT_TEXT_MAX) in e.value.message
-    assert len(uhp._turn_input(said[:20] + [{"role": "user", "content": "Hello"}])[0]) == 20
-    with pytest.raises(UhpError) as e:
-        uhp._turn_input([{"role": "user", "content": "a"}] * (INPUT_ITEMS_MAX + 1))
-    assert e.value.param == "input" and str(INPUT_ITEMS_MAX) in e.value.message
-
-
-def test_an_input_over_the_limit_is_refused_before_anything_runs():
-    server, c = _app()
-    r = c.post("/v1/responses", headers=HOP, json={"input": "x" * (TYPED_MAX + 1), "harness": neo(), "upstream": UPSTREAM})
-    assert r.status_code == 400 and r.json()["error"]["param"] == "input"
-    assert server.tasks == {} and server.sessions == {}
+# ── an input of any length ──────────────────────────────────────────────────────────────────────
+def test_an_input_has_no_limit_of_the_harnesss():
+    assert uhp._turn_input("x" * 100000)[1] == "x" * 100000
+    said = [{"role": r, "content": "z" * 3000} for _ in range(150) for r in ("user", "assistant")]      # 300 items
+    earlier, text = uhp._turn_input(said + [{"role": "user", "content": "Hello"}])
+    assert text == "Hello" and len(earlier) == 300 and all(len(i["content"][0]["text"]) == 3000 for i in earlier)

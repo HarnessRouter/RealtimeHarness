@@ -23,7 +23,7 @@ import secrets
 import uvicorn
 import websockets
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from conftest import free_port
 
@@ -33,13 +33,30 @@ SPOKEN = ">>"
 SAY_NOW = "Tell the caller now, in your own words: "
 
 
+def _audio(pcm: bytes) -> str:
+    return base64.b64encode(pcm).decode()
+
+
+def _tone(seconds: float) -> bytes:
+    return b"".join(int(3000 * math.sin(2 * math.pi * 440 * i / SAMPLE_RATE)).to_bytes(2, "little", signed=True)
+                    for i in range(int(SAMPLE_RATE * seconds)))
+
+
 def _id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(8)}"
 
 
+TOO_LONG = "Your input exceeds the context window of this model. Please adjust your input and try again."
+PIECE_TOO_LONG = "Content is over the limit of 500 tokens."
+
+
 class FakeLive:
     def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
-                 seconds: list[float] | None = None):
+                 seconds: list[float] | None = None, refuse: str = "", silent_close: bool = False,
+                 unfinished: str = ""):
+        self.unfinished = unfinished         # a piece with these words is still going in when the session closes
+        self.silent_close = silent_close     # a session it is asked to close, it closes with no word and no last count
+        self.refuse = refuse                 # a piece with these words is refused, as one over the limit is
         self.utterances = list(utterances)
         self.word_s = word_s                 # seconds between the words it says: a voice slow enough to be stopped
         self.drop_after = drop_after
@@ -73,6 +90,19 @@ class FakeLive:
             await ws.send(json.dumps({"event_id": _id("event"), **ev}))
         await send({"type": "session.started", "session": {**first["session"], "id": s["id"], "status": "active"}})
         speaking, quiet = False, 0.0
+        mouth, saying = asyncio.Lock(), set()
+
+        async def say(text: str) -> None:
+            """What it is told to say comes after all it is saying already (as gpt-live-1.2, where an answer waited over 35 s
+            for the end of a long result); a slow voice goes on hearing its session meanwhile."""
+            async def one() -> None:
+                with contextlib.suppress(websockets.ConnectionClosed):
+                    async with mouth:
+                        await self._say(send, text)
+            if not self.word_s:
+                await one()
+                return
+            saying.add(asyncio.create_task(one()))
         try:
             async for raw in ws:
                 ev = json.loads(raw)
@@ -94,18 +124,34 @@ class FakeLive:
                     continue
                 s["sent"].append(ev)
                 t = ev.get("type")
+                if self.refuse and self.refuse in str(ev.get("content") or ""):
+                    await send({"type": "error", "client_event_id": ev.get("event_id"),
+                                "error": {"type": "invalid_request_error", "code": "string_above_max_length",
+                                          "message": PIECE_TOO_LONG}})
+                    continue
                 if t in ("session.commentary.append", "session.thinking.append", "session.instructions.append"):
                     await send({"type": t.replace(".append", ".appended"), "start_ms": 0, "end_ms": 0})
                     if t == "session.commentary.append":
-                        await self._say(send, ev["content"])
+                        await say(ev["content"])
                     elif t == "session.instructions.append" and ev["content"].startswith(SAY_NOW):
-                        await self._say(send, ev["content"][len(SAY_NOW):])
+                        await say(ev["content"][len(SAY_NOW):])
                 elif t == "session.close":
+                    if self.silent_close:
+                        await ws.close()
+                        return
+                    for e in s["sent"]:
+                        if self.unfinished and self.unfinished in str(e.get("content") or ""):
+                            await send({"type": "error", "client_event_id": e.get("event_id"), "error": {
+                                "type": "server_error", "code": "context_injection_incomplete",
+                                "message": "The session closed before the estimated context injection completed."}})
                     await send({"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 3}})
                     await ws.close()
                     return
         except websockets.ConnectionClosed:
             pass
+        finally:
+            for task in saying:
+                task.cancel()
 
     async def _hear(self, s: dict, send, ws) -> bool:
         """The caller's next utterance: its words, the voice's own line, and the hand-over. True: the connection went."""
@@ -127,13 +173,18 @@ class FakeLive:
     async def _say(self, send, text: str) -> None:
         for w in text.split(" "):
             await send({"type": "session.output_transcript.delta", "delta": " " + w})
-            await send({"type": "session.output_audio.delta", "delta": base64.b64encode(bytes(960)).decode()})
+            await send({"type": "session.output_audio.delta", "delta": _audio(_tone(max(self.word_s, 0.02)))})
             if self.word_s:
                 await asyncio.sleep(self.word_s)
+        await send({"type": "session.output_audio.delta", "delta": _audio(bytes(SAMPLE_RATE))})      # half a second of silence
 
 
 class FakeBrain:
-    def __init__(self, think_s: float = 0.0):
+    def __init__(self, think_s: float = 0.0, refuse_over: int | None = None, refuse_in_stream: bool = False,
+                 fail: int = 0):
+        self.fail, self.failed = fail, 0     # how many requests the provider cannot answer at all (HTTP 503), and has not
+        self.refuse_over = refuse_over       # an input with more characters than this is refused, as one too long is,
+        self.refuse_in_stream = refuse_in_stream     # at once (HTTP 400), or in the stream of an answer that had begun
         self.think_s = think_s               # seconds before each answer: a brain slower than the voice's sentence
         self.requests: list[dict] = []
         self.auth: list[str | None] = []
@@ -189,6 +240,13 @@ class FakeBrain:
             self.auth.append(request.headers.get("api-key") or request.headers.get("authorization"))
             if self.think_s:
                 await asyncio.sleep(self.think_s)
+            if self.failed < self.fail:
+                self.failed += 1
+                return JSONResponse({"error": {"type": "server_error", "message": "Overloaded."}}, 503, {"x-should-retry": "false"})
+            long = self.refuse_over is not None and len(json.dumps(body.get("input"))) > self.refuse_over
+            if long and not self.refuse_in_stream:
+                return JSONResponse({"error": {"type": "invalid_request_error", "code": "context_length_exceeded",
+                                               "param": "input", "message": TOO_LONG}}, 400)
             a = self._answer(self._as_chat(body))
             rid, model, n = _id("resp"), body.get("model"), [0]
 
@@ -205,6 +263,10 @@ class FakeBrain:
 
             async def stream():
                 yield ev({"type": "response.created", "response": response("in_progress", [])})
+                if long:
+                    yield ev({"type": "response.failed", "response": {**response("failed", []), "error": {
+                        "code": "invalid_prompt", "message": TOO_LONG}}})
+                    return
                 if "call" in a:
                     name, args = a["call"]
                     item = {"type": "function_call", "id": _id("fc"), "call_id": _id("call"), "name": name,

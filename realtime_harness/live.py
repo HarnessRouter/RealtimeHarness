@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import re
 import secrets
 from typing import TYPE_CHECKING, Awaitable, Callable
 
@@ -45,13 +46,33 @@ BRAIN_PAIRING = ("You are the backend of a voice assistant on a call. The assist
                  "the assistant's own words: write only the result, a question you cannot go on without, or news the "
                  "caller should have now, as short plain spoken sentences, with no headings, lists, Markdown or raw "
                  "JSON. Never describe your steps or say that you are using a tool. A request may arrive while you "
-                 "work on an earlier one: follow the latest, and do not repeat work already done.")
+                 "work on an earlier one: follow the latest, and do not repeat work already done. A result that came in "
+                 "by itself says whether the caller is told of it: answer what the request asks, and never recite a "
+                 "result they did not ask for.")
+# What comes before a result the operator put into the call, in the brain's conversation: whether the caller hears it. Without
+# this the brain took the result for one it still had to give, and wrote it out whole behind its answer to the next question,
+# which the voice has only when all of it is written (measured on Azure, 2026-12-20, gpt-6.1-sol at low effort: 1,300 tokens,
+# over 9 s, for an answer of two sentences)
+TOLD = "(The assistant is telling the caller this now. Do not say it again unless they ask.)\n"
+NOT_TOLD = "(The caller has not been told this. It is for you to know when they ask about it.)\n"
 # What is said outside a hand-over (the brain's answer to typed words, a task's result) goes to the voice as an
 # instruction to say it. Measured on Azure (2026-12-19): commentary that answers no hand-over is spoken by
 # gpt-live-1.1 and not by gpt-live-1.2, which keeps it as context; an instruction to say it is spoken by both at once,
 # and starts no hand-over. A greeting as commentary is spoken by both, so the greeting stays commentary.
 SAY_NOW = "Tell the caller now, in your own words: "
+# words the caller typed are not answered yet after ANSWER_WAIT_S: the voice says this much, as it does by itself after a
+# spoken request, so that they are not met with silence
+ANSWER_WAIT_S = 3.0
+ON_IT = "that you have what they typed and are on it. Say only that, in a few words: the answer is still to come."
+# the session's word for a text that was still going in as the session closed: the harness closed it for a new voice
+NOT_ALL_IN = "context_injection_incomplete"
+TALKING_S = 1.0                    # a voice whose last word is longer ago than this has stopped talking
 USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voice's last count of its seconds
+# How a provider says no to a text, when the brain's request fails: the status of a request it will not take, or, in a stream
+# that had begun, words that say it is too long. Any other failure is not the text's, which stays in the conversation.
+REFUSED_STATUS = (400, 413, 422)
+TOO_LONG = re.compile(r"context.?(window|length)|too (long|large)|maximum (context|length)", re.IGNORECASE)
+LEFT_OUT = "(Left out: the model's provider would not take this text.)"
 RESULT_READY_WAIT_S = 5.0          # how long a task's result waits for a session that is being set up
 
 
@@ -106,9 +127,11 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     """The GPT-Live service for one call, with its brain, and the context the call's aggregators share."""
     from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
     from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+    from pipecat.frames.frames import LLMContextFrame
     from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.services.openai.live import events as ev
     from pipecat.services.openai.live.llm import ClientDelegation, OpenAILiveLLMService, OpenAILiveLLMSettings
+    from pipecat.utils.errors import extract_http_status_code
     from pipecat.workers.llm.backend_llm_worker import BackendLLMWorker
     from websockets.asyncio.client import connect as websocket_connect
     from websockets.exceptions import ConnectionClosed
@@ -130,22 +153,69 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                               name=f"rth-brain-{secrets.token_hex(6)}", pairing_instruction=BRAIN_PAIRING,
                               transform_output=told)
 
-    def brain_knows(call_id: str, name: str, arguments: str, text: str) -> None:
+    # what was put into the brain's conversation and no answered request has held yet, by an id of its own: the tool ("" for
+    # the caller's typed words) and the text; and the ones the request being answered holds
+    given: dict[str, tuple[str, str]] = {}
+    held: list[str] = []
+
+    def brain_knows(call_id: str, name: str, arguments: str, text: str, told: bool) -> None:
         """Data the operator put into the call, in the brain's conversation as a tool's: a call of `name` and its output,
-        never a message of the caller's or an instruction. Nothing runs on it; the brain has it in its next request."""
+        never a message of the caller's or an instruction, with whether the caller is `told` it. Nothing runs on it; the
+        brain has it in its next request."""
+        given[call_id] = (name, text)
         worker.context.add_messages([
             {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "type": "function",
                                                                    "function": {"name": name, "arguments": arguments}}]},
-            {"role": "tool", "tool_call_id": call_id, "content": text}])
+            {"role": "tool", "tool_call_id": call_id, "content": (TOLD if told else NOT_TOLD) + text}])
+
+    @brain_llm.event_handler("on_before_process_frame")
+    async def brain_asked(_llm, frame):
+        if isinstance(frame, LLMContextFrame):
+            held[:] = given
+
+    @brain_llm.event_handler("on_after_process_frame")
+    async def brain_answered(_llm, frame):
+        if isinstance(frame, LLMContextFrame):      # without an error: the provider took what was new in it
+            for key in held:
+                given.pop(key, None)
+            held.clear()
+
+    push_error_frame = brain_llm.push_error_frame
+
+    async def brain_failed(error, **kw):
+        """A request of the brain's that failed. One the provider would not take would be refused again with every question
+        after it: the texts new in it are left out of the conversation, and whoever gave them is told why
+        (CallRecord.refused). After any other failure they stay."""
+        status = extract_http_status_code(error.exception) if error.exception is not None else None
+        body = getattr(error.exception, "body", None)
+        why = str((body.get("message") if isinstance(body, dict) else None) or error.error)[:300]
+        new = [k for k in held if k in given]
+        if new and (status in REFUSED_STATUS or (error.exception is None and TOO_LONG.search(error.error))):
+            for key in new:
+                name, text = given.pop(key)
+                for m in worker.context.messages:
+                    if not isinstance(m, dict):
+                        continue
+                    if m.get("tool_call_id") == key or (not name and m.get("role") == "user" and m.get("content") == text):
+                        m["content"] = LEFT_OUT
+                if llm._rth_on_refused is not None:
+                    llm._rth_on_refused(why, key if name else None, name)
+        held.clear()
+        await push_error_frame(error, **kw)
+    brain_llm.push_error_frame = brain_failed
 
     voice = "\n\n".join(p for p in ((harness.instructions or "").strip(), callers_speak(harness.languages), VOICE_NOTE) if p)
     start = said + ([{"role": "developer", "content": GREETING}] if greet else [])
+
+    # an item's pieces given to the voice, by event id: its call_id and tool, and the piece itself when it is data to know
+    pieces: dict[str, tuple[tuple[str, str], str | None]] = {}
 
     class Live(OpenAILiveLLMService):
         _rth_seed: list[dict] | None = start       # what the next session starts from (None: the shared context)
         _rth_dropped = None
         _rth_on_greet = None
         _rth_greet = greet
+        _rth_on_refused = None                     # (why, call_id, tool): a text the provider would not take (CallRecord.refused)
         _rth_on_brain_usage = None                 # (tokens, model): one response of the brain (CallRecord.brain_usage)
         _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
         _rth_seconds = 0.0                         # what this connection's session has reported so far
@@ -159,10 +229,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             if self._websocket:
                 return
             try:
-                conn = await connections()
-                self.base_url = conn.url
-                self._websocket = await websocket_connect(uri=conn.url, additional_headers=dict(conn.headers),
-                                                          max_size=None)
+                ready, self._rth_next = self._rth_next, None
+                self._websocket = ready or await self._rth_open()
             except Exception as e:  # noqa: BLE001  # no connection: the call ends, and says so without the cause's text
                 self._websocket = None
                 await self.push_error(error_msg=f"The provider could not be reached ({type(e).__name__}).",
@@ -175,6 +243,28 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 self._context = self._rth_context
             self._needs_session_config = True
             await self._send_session_config()
+
+        _rth_next = None                    # a connection that is open already, for the voice that takes this one's place
+
+        async def _rth_open(self):
+            """A connection to the provider, on a fresh credential."""
+            conn = await connections()
+            self.base_url = conn.url
+            return await websocket_connect(uri=conn.url, additional_headers=dict(conn.headers), max_size=None)
+
+        async def _rth_prepare(self) -> bool:
+            """The connection for a new voice, opened while the old one goes on: False when there is none to be had."""
+            try:
+                self._rth_next = await self._rth_open()
+            except Exception:  # noqa: BLE001  # the mint refused, or no socket: the voice there is goes on
+                return False
+            return True
+
+        async def _rth_unprepare(self) -> None:
+            """The call ended while that connection was being opened: nothing will be said on it."""
+            ready, self._rth_next = self._rth_next, None
+            if ready is not None:
+                await ready.close()
 
         async def _send_session_config(self):
             seed, self._rth_seed = self._rth_seed, None
@@ -198,6 +288,9 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         async def _handle_evt_session_started(self, evt):
             greeting = bool(self._opening_instruction)
             await super()._handle_evt_session_started(evt)
+            again, self._rth_again = self._rth_again, []
+            for result, chunk in again:
+                await self._rth_piece(ev.SessionThinkingAppendEvent(delegation_id=None, content=chunk), result, chunk)
             if greeting and self._rth_greet:
                 self._rth_greet = False                  # a replacement connection does not greet again
                 if self._rth_on_greet is not None:
@@ -217,19 +310,44 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 pass
             except Exception:  # noqa: BLE001  # the provider's connection failed: the same as it closing
                 pass
-            if not self._disconnecting and self._rth_dropped is not None:
+            if not self._disconnecting and not self._rth_leaving and self._rth_dropped is not None:
                 asyncio.get_running_loop().create_task(self._rth_dropped())
 
-        async def _send_context_append(self, delegation_id, text: str, *, spoken: bool):
+        async def _send_context_append(self, delegation_id, text: str, *, spoken: bool, result: tuple[str, str] | None = None):
+            if spoken:
+                self._rth_unanswered = None       # something is said: no line to bridge the wait
             if spoken and self._rth_quiet:
                 if not self._rth_resume:
                     return                        # the answer the caller stopped, come late: it is not said
+                if await self._rth_make_way():
+                    delegation_id = None                        # the hand-over it was for went with the voice before it
                 self._rth_quiet = self._rth_resume = False      # what the caller asked next: the voice is heard again
-            if delegation_id is not None or not spoken or text == GREETING:
+            if delegation_id is not None or text == GREETING or (not spoken and result is None):
                 await super()._send_context_append(delegation_id, text, spoken=spoken)
                 return
             for chunk in chunks(text):
-                await self.send_client_event(ev.SessionInstructionsAppendEvent(delegation_id=None, content=SAY_NOW + chunk))
+                piece = (ev.SessionInstructionsAppendEvent(delegation_id=None, content=SAY_NOW + chunk) if spoken else
+                         ev.SessionThinkingAppendEvent(delegation_id=None, content=chunk))
+                await self._rth_piece(piece, result, None if spoken else chunk)
+
+        _rth_again: list[tuple[tuple[str, str], str]] = []      # data the closing session had not taken in: the next one has it
+
+        async def _rth_piece(self, piece, result: tuple[str, str] | None, data: str | None) -> None:
+            if result is not None:
+                pieces[piece.event_id] = result, data
+            await self.send_client_event(piece)
+
+        async def _handle_evt_error(self, evt):
+            result, data = pieces.pop(evt.client_event_id or evt.error.client_event_id or "", (None, None))
+            if evt.error.code == NOT_ALL_IN:
+                # nobody refused it: the harness closed the session for a new voice. What was to be said was cut off by the
+                # caller, and data to know goes to the new voice
+                if data is not None:
+                    self._rth_again = [*self._rth_again, (result, data)]
+                return
+            if result is not None and self._rth_on_refused is not None:      # the voice does not have this piece of it
+                self._rth_on_refused(str(evt.error.message or evt.error.code)[:300], *result)
+            await super()._handle_evt_error(evt)
 
         async def _report_usage(self, usage):
             """The voice's seconds, as the wire counts them: each report is the session's total so far."""
@@ -240,6 +358,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         async def cancel(self, frame):
             """The call is over. The session is closed in the wire's own way first, because its answer is the voice's
             last count; Pipecat only drops the connection here, and the seconds since the last report were lost."""
+            self._rth_unanswered = None
+            await self._rth_unprepare()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._close_session(), USAGE_WAIT_S)
             await super().cancel(frame)
@@ -258,27 +378,70 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """The brain's own id for a function call."""
             return tool_call_id or None
 
-        async def _rth_replace(self, messages: list[dict]) -> bool:
-            """A new session, on a fresh credential, started from `messages` (what each side said)."""
+        async def _rth_replace(self, messages: list[dict], keep_brain: bool = False) -> bool:
+            """A new session, on a fresh credential, started from `messages` (what each side said). With `keep_brain` only
+            the voice is new (run_call's new_voice): the brain stays at its work, with what it has not been told yet of the
+            call, and the old session, still open, is closed in the wire's own way, for its last count of seconds."""
             await self._close_open_turns()
-            await self._disconnect()
-            self._rth_seed, self._rth_seconds = list(messages), 0.0
+            untold = list(self._transcript_fragments), self._delegated_before
+            self._rth_leaving = keep_brain
+            try:
+                if keep_brain:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._close_session(), USAGE_WAIT_S)
+                await self._disconnect()
+            finally:
+                self._rth_leaving = False
+            if keep_brain:
+                self._transcript_fragments[:], self._delegated_before = untold
+            self._rth_seed, self._rth_seconds, self._rth_word_at = list(messages), 0.0, None
             await self._connect()
             return self._websocket is not None
+
+        _rth_leaving = False                # the voice is being replaced, and the brain is not
+        _rth_word_at = None                 # when the voice's last word came, heard or not
+        _rth_new_voice = None               # run_call's: a new voice in place of one that talks on
+
+        async def _rth_make_way(self) -> bool:
+            """A new voice in place of one that talks on, unheard: whether there is one."""
+            before = self._websocket
+            if self._rth_new_voice is not None and await self._rth_talks_on():
+                await self._rth_new_voice()
+                await self._rth_ready()
+            return self._websocket is not before
+
+        def _rth_talking(self) -> bool:
+            return self._rth_word_at is not None and asyncio.get_running_loop().time() - self._rth_word_at < TALKING_S
+
+        async def _rth_talks_on(self) -> bool:
+            """Whether the voice is still at it: True at its next word, False once none has come for TALKING_S."""
+            last = self._rth_word_at
+            while self._rth_talking():
+                if self._rth_word_at != last:
+                    return True
+                await asyncio.sleep(0.05)
+            return False
+
+        async def _detach_backend(self):
+            if not self._rth_leaving:
+                await super()._detach_backend()
 
         # the caller pressed Stop (rth_cancel_response): the voice is silent until they speak, or until the answer to
         # what they typed next (or a new result) is said (_rth_resume)
         _rth_quiet = False
         _rth_resume = False
 
-        async def rth_cancel_response(self) -> None:
-            """The device's Stop. The GPT-Live wire has no cancel, so the harness stops the voice itself. Its audio goes on
+        async def rth_cancel_response(self, typed: bool = False) -> None:
+            """The voice is cut off, by the device's Stop or by words the caller typed. The GPT-Live wire has no cancel, so
+            the harness stops the voice itself. Its audio goes on
             as silence of the same length, so the stream keeps its pace. Its words are dropped, and its turn closes where
             the caller stopped it. This lasts until the caller speaks, or until the answer to what they type next is said,
             or a new result: the rest of the stopped answer, still coming from the voice in the meantime, is not heard
-            (measured on Azure: its last word came 4 s after Stop). An answer to the stopped request that comes later is
-            not said."""
-            self._rth_quiet, self._rth_resume = True, False
+            (measured on Azure: its last word came 4 s after Stop). The voice would say that next answer only once it is
+            through with the stopped one (over 35 s into a long result, measured on gpt-live-1.2): while it still talks, a new
+            voice takes its place, at once for typed words (rth_send_text), else when there is something to say
+            (_send_context_append). An answer to the stopped request that comes later is not said."""
+            self._rth_quiet, self._rth_resume, self._rth_unanswered = True, False, None
             await self._close_turn("assistant")
 
         async def _handle_evt_audio_delta(self, evt):
@@ -287,6 +450,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             await super()._handle_evt_audio_delta(evt)
 
         async def _handle_evt_transcript_delta(self, evt):
+            if evt.role != "user" and (evt.delta or "").strip():
+                self._rth_word_at = asyncio.get_running_loop().time()
             if evt.role == "user" and (evt.delta or "").strip():
                 self._rth_quiet = self._rth_resume = False    # the caller speaks: the conversation goes on
             elif self._rth_quiet:
@@ -303,7 +468,10 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         async def rth_send_text(self, text: str) -> None:
             """Words the caller typed. The wire takes no typed turn, so they go to the brain, as a request in the
             caller's words, and its answer is spoken (SAY_NOW). While the brain is busy with a hand-over, they join
-            that work. (Told to the voice instead, gpt-live-1.1 said it was checking and handed nothing over.)"""
+            that work. (Told to the voice instead, gpt-live-1.1 said it was checking and handed nothing over.)
+
+            When they cut the voice off, a new voice takes its place while the brain works, so that the answer is said as it
+            comes. When the brain is not through after ANSWER_WAIT_S, the voice says that it is on it."""
             self._rth_resume = self._rth_quiet
             if not await self._rth_ready():
                 return
@@ -313,7 +481,20 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 await asyncio.sleep(0.1)
             else:
                 return
-            await self._backend_session.send(f"The caller typed: {text}")
+            request = f"The caller typed: {text}"
+            given["typed_" + secrets.token_hex(8)] = ("", request)
+            await self._backend_session.send(request)
+            asked = self._rth_unanswered = object()
+            self.create_task(self._rth_bridge(asked), "rth-bridge")
+            if self._rth_quiet:
+                await self._rth_make_way()
+
+        _rth_unanswered = None              # the typed words nothing has been said to yet
+
+        async def _rth_bridge(self, asked: object) -> None:
+            await asyncio.sleep(ANSWER_WAIT_S)
+            if self._rth_unanswered is asked and worker.working:
+                await self._send_context_append(None, ON_IT, spoken=True)
 
         async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}", respond: bool = True) -> str:
             """A task's result the operator put into the call: the voice is told to say it, in its own words, as the
@@ -322,19 +503,15 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             RESULT_READY_WAIT_S.
 
             With `respond` false it is data the call is only to know, and nothing is said: the voice keeps it to itself
-            (its thinking), and the brain reads it with the caller's next request (the hand-over's transcript)."""
+            (its thinking), and the brain has it with the caller's next request, spoken or typed."""
             if respond:
                 self._rth_resume = self._rth_quiet
             if not await self._rth_ready():
                 raise NotReady
             call_id = "rth_res_" + secrets.token_hex(8)
-            if not respond:
-                note = f"For this call to know, not said by the caller, from {name}: {text}"
-                await self._send_context_append(None, note, spoken=False)
-                self._transcript_fragments.append({"role": "user", "content": note + "\n"})
-                return call_id
-            brain_knows(call_id, name, arguments, text)
-            await self._send_context_append(None, f"A result for the caller, from {name}: {text}", spoken=True)
+            brain_knows(call_id, name, arguments, text, told=respond)
+            about = "A result for the caller" if respond else "For this call to know, not said by the caller"
+            await self._send_context_append(None, f"{about}, from {name}: {text}", spoken=respond, result=(call_id, name))
             return call_id
 
     settings = OpenAILiveLLMSettings(model=first.model, voice=harness.voice or None, system_instruction=voice)

@@ -14,7 +14,7 @@ On the session's event stream the question is `realtime.input_request` {item}, a
 question is replaced by the model's next one (`realtime.input_request.closed`, reason `replaced`), and goes with the call.
 
 A call takes no `secret`: what the caller typed would reach the model as their words, so it would be in the
-conversation. A harness whose owner set `ask_user: false` is given no such tool.
+conversation. Only a harness whose owner set `ask_user: true` is given the tool.
 """
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ TEXTS = {"title": 300, "header": 40, "description": 1000, "placeholder": 200}
 PROMPT_MAX = 4000
 QUESTIONS_MAX = 8
 OPTIONS_MAX = 32
-ANSWER_MAX = 4000
 
 INSTRUCTION = ("When the caller has to choose or confirm something, or give a number or a short answer, call ask_user: it "
                "puts the question on the caller's screen. Ask it aloud as well, in a few words, then wait: they may tap "
@@ -74,7 +73,7 @@ def function() -> dict:
     return {"type": "function", "name": TOOL_NAME, "description": DESCRIPTION, "parameters": PARAMETERS}
 
 
-def _text(v, limit: int) -> str:
+def _text(v, limit: int | None = None) -> str:
     return v.strip()[:limit] if isinstance(v, str) else ""
 
 
@@ -176,7 +175,7 @@ def _one(q: dict, value, param: str) -> str | None:
             raise Refused(f"the answer is outside {q.get('min', '…')} to {q.get('max', '…')}", param)
         return str(int(n)) if float(n).is_integer() else str(n)
     if kind == "free_text":
-        text = _text(value, ANSWER_MAX)
+        text = _text(value)
         if not text:
             raise Refused("the answer is empty", param)
         return f'"{text}"'
@@ -188,7 +187,7 @@ def _one(q: dict, value, param: str) -> str | None:
         raise Refused("the answer is empty", param)
     shown, own = [], 0
     for v in values:
-        v = v.strip()[:ANSWER_MAX]
+        v = v.strip()
         if v in labels:
             shown.append(labels[v])
         elif q.get("allow_other"):
@@ -233,7 +232,7 @@ class CallQuestions:
 
     def _form(self, q: dict, event: dict) -> list[str]:
         if isinstance(event.get("answer"), str) and "answers" not in event:
-            text = _text(event["answer"], ANSWER_MAX)
+            text = _text(event["answer"])
             if not text:
                 raise Refused("the answer is empty", "answer")
             return [f'The caller answered your questions "{q["prompt"]}" in their own words, not one by one: "{text}"']

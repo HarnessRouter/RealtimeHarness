@@ -10,7 +10,7 @@ import pytest
 import uvicorn
 
 from conftest import free_port
-from fake_live import FakeBrain, FakeLive
+from fake_live import PIECE_TOO_LONG, TOO_LONG, FakeBrain, FakeLive
 from realtime_harness import live
 from realtime_harness.config import ConfigError, HarnessConfig, McpServer
 from realtime_harness.credentials import (AzureKey, Brain, ByModel, Connection, CredentialError, Credentials,
@@ -149,6 +149,12 @@ class OperatorPhone(Phone):
                 async for line in r.aiter_lines():
                     if line.startswith("data: "):
                         self.events.append(json.loads(line[6:]))
+
+    async def hang_up(self) -> dict:
+        await self.ws.close(code=1000)
+        await asyncio.wait_for(self._follow, 10)
+        async with httpx.AsyncClient() as c:
+            return (await c.get(f"{self.base}/v1/sessions/{self.id}", headers=OPH)).json()
 
 
 def test_a_greeting_call_on_gpt_live_opens_with_the_voice_and_adds_no_caller_line(mcp_url):
@@ -507,11 +513,11 @@ def _sent(fake: FakeLive, kind: str) -> list[str]:
 
 
 def test_a_long_typed_message_and_a_long_result_arrive_whole(mcp_url):
-    """Both may be 4,000 characters (TYPED_MAX, TOOL_RESULT_MAX), and nobody is told when less of one arrives."""
+    """Neither has a length limit of the harness's: the brain has each whole, and the voice the result, in pieces."""
     fake, brain = FakeLive([]), FakeBrain()
-    result = " ".join(f"line{i}" for i in range(440)) + " lastline"
-    typed = "What is the weather in Tokyo? " + " ".join(f"note{i}" for i in range(430)) + " lastnote"
-    assert 3000 < len(result) <= 4000 and 3000 < len(typed) <= 4000
+    result = " ".join(f"line{i}" for i in range(2000)) + " lastline"
+    typed = "What is the weather in Tokyo? " + " ".join(f"note{i}" for i in range(2000)) + " lastnote"
+    assert len(result) > 15000 and len(typed) > 15000
 
     async def go():
         async with serving(mcp_url, fake, brain) as (base, server, creds):
@@ -520,10 +526,106 @@ def test_a_long_typed_message_and_a_long_result_arrive_whole(mcp_url):
             await p.answers(1)
             await p.ws.send(json.dumps({"type": "realtime.input.text", "text": typed}))
             await p.answers(2)
+            await p.hang_up()
             return put
     put = asyncio.run(go())
     told = [c[len(live.SAY_NOW):] for c in _sent(fake, "instructions") if "line" in c]
     assert put["truncated"] is False and " ".join(told) == f"A result for the caller, from research: {result}"
     items = brain.requests[0]["input"]
-    assert next(i for i in items if i.get("type") == "function_call_output")["output"] == result
+    assert next(i for i in items if i.get("type") == "function_call_output")["output"] == live.TOLD + result     # and not to be said again
     assert f"The caller typed: {typed}" in json.dumps(items)
+
+
+def test_data_the_call_is_only_to_know_reaches_the_brain_with_a_typed_question_too(mcp_url):
+    """Typed words go to the brain by themselves, with no transcript of the call: the fact is in its conversation already,
+    as a tool's output and not as the caller's words."""
+    fake, brain = FakeLive([]), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            put = await _put(base, p, tool="screen", text="The caller opened the forecast page.", respond=False)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Tokyo?"}))
+            await p.answers(1)
+            await p.hang_up()
+            return put
+    put = asyncio.run(go())
+    items = brain.requests[0]["input"]
+    out = next(i for i in items if i.get("type") == "function_call_output")
+    assert (out["call_id"], out["output"]) == (put["call_id"], live.NOT_TOLD + "The caller opened the forecast page.")
+    assert "forecast page" not in json.dumps([i for i in items if i.get("role") == "user"])
+
+
+@pytest.mark.parametrize("in_stream", [False, True], ids=["at-once", "in-the-answer"])
+def test_a_text_the_brains_provider_will_not_take_is_told_in_its_words_and_the_brain_goes_on(mcp_url, in_stream):
+    """One such text would be refused again with every question after it: it is left out of the brain's conversation, whoever
+    gave it is told, and the next question is answered."""
+    fake, brain = FakeLive([]), FakeBrain(refuse_over=30000, refuse_in_stream=in_stream)
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            await _put(base, p, tool="screen", text="The caller opened the forecast page.", respond=False)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Paris?"}))
+            await p.answers(1)
+            put = await _put(base, p, tool="research", text="z" * 40000, respond=False)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "And now?"}))
+            await p.until("realtime.input_text.refused")
+            await p.until("realtime.tool_result.refused")
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Tokyo?"}))
+            await p.answers(2)
+            await p.hang_up()
+            return p, put
+    p, put = asyncio.run(go())
+    (result,) = [e for e in p.events if e["type"] == "realtime.tool_result.refused"]
+    (typed,) = [e for e in p.events if e["type"] == "realtime.input_text.refused"]
+    assert (result["call_id"], result["name"], result["code"]) == (put["call_id"], "research", "provider_refused")
+    assert TOO_LONG in result["message"] and TOO_LONG in typed["message"]
+    last = json.dumps(brain.requests[-1]["input"])
+    assert "zzzz" not in last and "And now?" not in last and "forecast page" in last     # what it had taken stays
+    answered = [e for e in p.events if e["type"] == "response.completed" and e["response"]["output"][-1]["type"] == "message"]
+    assert "Tokyo" in json.dumps(answered[-1]["response"]["output"])
+
+
+def test_a_request_of_the_brains_that_fails_for_another_reason_takes_nothing_out(mcp_url):
+    """The provider was down: the texts stay for the next question. They are new until a request that held them is answered,
+    so the next one, refused, tells of all of them."""
+    fake, brain = FakeLive([]), FakeBrain(refuse_over=30000, fail=1)
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            put = await _put(base, p, tool="screen", text="z" * 40000, respond=False)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello there"}))
+            async with asyncio.timeout(10):
+                while not brain.failed:
+                    await asyncio.sleep(0.02)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "And now?"}))
+            await p.until("realtime.input_text.refused", n=2)
+            await p.until("realtime.tool_result.refused")
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Tokyo?"}))
+            await p.answers(1)
+            await p.hang_up()
+            return p, put
+    p, put = asyncio.run(go())
+    second = json.dumps(brain.requests[1]["input"])
+    assert "zzzz" in second and "Hello there" in second                              # nothing was taken out for the 503
+    assert len([e for e in p.events if e["type"] == "realtime.input_text.refused"]) == 2
+    assert [e["call_id"] for e in p.events if e["type"] == "realtime.tool_result.refused"] == [put["call_id"]]
+
+
+@pytest.mark.parametrize("respond", [True, False])
+def test_a_piece_of_a_result_the_voice_will_not_take_is_told_by_the_results_call_id(mcp_url, respond):
+    fake, brain = FakeLive([], refuse="research"), FakeBrain()
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            put = await _put(base, p, tool="research", text="Lisbon: sunny.", respond=respond)
+            await p.until("realtime.tool_result.refused")
+            await p.hang_up()
+            return p, put
+    p, put = asyncio.run(go())
+    (e,) = [e for e in p.events if e["type"] == "realtime.tool_result.refused"]
+    assert (e["call_id"], e["name"], e["message"]) == (
+        put["call_id"], "research", f"The model's provider did not take this text: {PIECE_TOO_LONG}")

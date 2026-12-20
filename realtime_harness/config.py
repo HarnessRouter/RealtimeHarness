@@ -19,7 +19,7 @@ A harness file (YAML) holds one harness or a list of them:
         url: https://weather.example/mcp
         enabled: false             # never contacted
     disabled_tools: [delete_account]
-    ask_user: true                 # questions on the caller's screen during a call; false: none
+    ask_user: true                 # questions on the caller's screen during a call (default false: none)
 
 `${NAME}` in a header value reads the environment when the file is loaded, so a secret is never
 written in the file. Everything here holds for every call on the harness (design §2.1): the person on
@@ -105,9 +105,11 @@ class HarnessConfig:
     # caller asks, and the voice speaks its answer (realtime_harness/live.py). Any model an OpenAI-compatible endpoint
     # serves; a GPT-Live call needs one, other models do not use it
     brain_model: str = ""
-    # whether the model may put a question on the caller's screen during a call (realtime_harness/ask.py); false: no such
-    # tool, and the call is a conversation only
-    ask_user: bool = True
+    # whether the model may put a question on the caller's screen during a call (realtime_harness/ask.py). Off unless the
+    # harness turns it on: the question is an event the caller's app must show (realtime.input_request), and an app that
+    # does not know it would hear "pick one on your screen" with nothing there. False: no such tool, and the call is a
+    # conversation only
+    ask_user: bool = False
     # how the brain is asked: the OpenAI Responses API (`responses`, the default: a reasoning model takes tools and a
     # reasoning effort together only there), or chat completions (`chat`) for an endpoint that serves nothing else
     brain_api: str = "responses"
@@ -142,7 +144,7 @@ class HarnessConfig:
                    transcription_model=str(d.get("transcription_model") or ""),
                    languages=languages_of(d.get("languages"), hid), brain_model=brain, brain_api=api,
                    brain_reasoning_effort=effort,
-                   ask_user=str(d.get("ask_user", True)).strip().lower() not in ("false", "0", "no", "off"))
+                   ask_user=str(d.get("ask_user", False)).strip().lower() in ("true", "1", "yes", "on"))
 
 
 BRAIN_APIS = ("responses", "chat")

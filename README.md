@@ -267,15 +267,25 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
     sooner.
 - **Typed words** (`realtime.input.text`) go to the brain whole, since GPT-Live takes no typed turn, and the voice says
-  its answer.
+  its answer. When the brain is not through after 3 seconds, the voice says in a few words that it is on it.
+  Typed while the voice speaks, they cut it off as Stop does: the brain has them at once, and a new voice (below) takes the
+  old one's place while the brain works. After the answer the voice stops there: what it was saying when it was cut off is
+  not taken up again unless the caller asks, and the brain has all of it for that.
 - **A task's result** put into the call (`POST /v1/sessions/{id}/items`) is said by the voice, all of it, handed over in pieces
-  the wire takes (500 tokens each). The brain has it whole, as a tool's output, for what the caller asks about it next.
+  the wire takes (500 tokens each). The brain has it whole, as a tool's output, for what the caller asks about it next, with a
+  line before it that says whether the caller is being told it.
 - **A text turn** (`POST /v1/responses`) on a GPT-Live model is answered by the brain alone, with the harness's tools,
   and nothing is spoken. One harness serves a product's calls and its typed messages.
 - **Stop** (`realtime.response.cancel`). The GPT-Live wire has no cancel, so the harness stops the voice itself:
   - its audio goes on as silence of the same length, so the stream keeps its pace;
   - its words are dropped, and its turn ends where the caller stopped it;
-  - the voice is heard again once the caller speaks or types, or a new result comes into the call.
+  - the voice is heard again once the caller speaks, or once it says the answer to what they type next, or a new result;
+  - the voice itself talks on, unheard, and would say that next thing only after all of it (a question typed during a long
+    result had no answer after 35 s, measured on gpt-live-1.2). If it is still at it then, a new voice session, started from what was said so far, takes its
+    place and says it: the stream has `realtime.session.provider_reconnected`. It counts as no dropped connection, the brain
+    keeps its work and all it knows, and what the caller says aloud in the second or so it takes is not heard. The new
+    connection is opened, on a credential of its own, before the old one is closed: when there is none to be had (a server
+    that gives a call only so many), the old voice goes on and says the next thing when it is through.
 - **The brain's answer is always said.** Everything the brain writes, other than its reasoning, is for the
   caller; it is told to write nothing else.
 - **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.
@@ -360,7 +370,7 @@ max_call_minutes: 20            # default 30; the call ends with reason "budget"
 transcription_model: ""         # the provider's model that transcribes the caller; empty: the provider's default
 languages: [en-US]              # what callers speak (BCP-47), the most likely first; left out, detected per line
 brain_model: gpt-5.5            # GPT-Live only: the model it hands the reasoning to, with the tools
-ask_user: true                  # default true: the model may put a question on the caller's screen; false: none
+ask_user: true                  # default false; true: the model may put a question on the caller's screen
 disabled_tools: [delete_account]
 mcp_servers:
   - name: orders
@@ -464,12 +474,14 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   of it read from a tool's answer. A result can end a task an earlier call started.
 
 - `"respond": false` gives the model data it is only to know (what changed on the caller's screen, say): no answer is asked
-  for, and the model knows it from its next answer on. Such data has a count and a pace of its own (60 a call, one every half
-  second) and its event carries `"respond": false`. On GPT-Live the voice keeps it to itself, and the brain reads it with
-  the caller's next request. Not for a result that names a `task`, which is always answered, and not on Gemini Live, which
+  for, and the model knows it from its next answer on. Such data has a pace of its own (one every half second) and its event
+  carries `"respond": false`. On GPT-Live the voice keeps it to itself, and the brain has it with
+  the caller's next request, spoken or typed. Not for a result that names a `task`, which is always answered, and not on Gemini Live, which
   answers whatever it is given (422).
 - `tool` names the tool the result is from: a lowercase letter, then at most 31 lowercase letters, digits or
-  underscores. `text` is the result; past 4,000 characters it is cut to 4,000 and the answer says `"truncated": true`.
+  underscores. `text` is the result, as long as it is: the model is given all of it, and `truncated` in the answer is always
+  false. One the model's provider will not take is refused with its reason, 422 on `text`. GPT-Live and Gemini Live may say so
+  only later, after the `200`: then the stream has `realtime.tool_result.refused` {call_id, name, code, message}.
   `arguments` is optional: a JSON object as a string of at most 512 characters, `"{}"` when left out.
 - The result goes to the model as a tool's data, never as a system message and never as the caller's words. On the
   OpenAI realtime wire (OpenAI, Azure OpenAI) it is a `function_call` item named `tool`, with `arguments` and a fresh
@@ -483,6 +495,9 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
 - The record keeps it apart from what the caller said: the session's `tool_results` lists each one (`call_id`,
   `name`, `chars`, `created_at`, and `task_id` and `status` when named, never the text), the event stream has `realtime.tool_result.delivered`, and the turn
   that answers it has no input.
+- A call takes as many as you send. They go in one after another, in the order they came, a result every 2 seconds: one
+  that comes sooner waits for its turn and is never refused for it. Give the request a timeout that allows for the ones
+  before it: an item that waits still goes in after the client that sent it has stopped waiting.
 - The answer comes once the result is in the call, without waiting for the model's answer:
 
 | Status | Body or `error.code` | When |
@@ -491,19 +506,18 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
 | `401` | `missing_credential`, `invalid_credential` | No key, or not one of the server's (a device's connect token is no key). |
 | `403` | `operator_only` | An API key, even on a call it made. |
 | `404` | `session_not_found` | No such session, or another key's, as for an id the server never had. |
-| `409` | `call_ended` | The session has no live call: it ended, its device never connected, or it was never a call. |
-| `422` | `invalid_input`, with `param` | `tool`, `text` or `arguments` cannot be used. |
-| `429` | `rate_limited` | Past 6 results in one call, or within 2 seconds of the last one. |
+| `409` | `call_ended` | The session has no live call: it ended (also while the item waited for its turn), its device never connected, or it was never a call. |
+| `422` | `invalid_input`, with `param` | `tool`, `text` or `arguments` cannot be used, or the model's provider did not take the text (the message has its reason). |
 | `503` | `not_ready` | Nothing was delivered: the device was away, or the provider connection was being replaced, and it was not back within 10 seconds (each). Try again. |
 
 ## The API
 
 Everything a UHP Core server serves: `/v1/uhp`, `/v1/harnesses`, `/v1/models`, `/v1/responses` in blocking,
 streaming and background modes, sessions by `previous_response_id`, and cancellation. A text turn runs on the
-same realtime model, with the same tools. Its `input` is the new message (at most 4,000 characters, what a caller
-may type on a call), and in a list of input items the user and assistant messages up to the last assistant one
-are the conversation so far, so a client can continue a conversation the server no longer holds (at most 200
-items and 64,000 characters in all). A call adds these endpoints (design §6.2):
+same realtime model, with the same tools. Its `input` is the new message, and in a list of input items the user and
+assistant messages up to the last assistant one are the conversation so far, so a client can continue a conversation the
+server no longer holds. Neither has a limit of the harness's: a turn whose input the model's provider will not take ends
+`failed`, with its reason. A call adds these endpoints (design §6.2):
 
 | Endpoint | What it does |
 |---|---|
@@ -522,7 +536,8 @@ words as the provider transcribes them, on the message `.done` then names) and `
 `.done`, `response.completed` (or `response.failed` with status `cancelled` after a barge-in),
 `realtime.task.started` {task_id, name, call_id} (a tool started a task that goes on beside the call),
 `realtime.tool_result.delivered` {call_id, name, chars, and task_id and status when the operator named the task} (a task's
-result the operator put into the call), and
+result the operator put into the call), `realtime.tool_result.refused` {call_id, name, code, message} (the model's provider
+did not take it after all), `realtime.input_text.refused` {code, message} (nor words the caller typed), and
 `realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed` or `error`. The
 device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
@@ -530,8 +545,13 @@ played.
 **From the device**, six events are honoured:
 - `realtime.input.mute` and `realtime.input.unmute`;
 - `realtime.response.cancel` and `realtime.session.end`;
-- `realtime.input.text` {text}: words the caller typed during the call. They are answered aloud, as speech is, and
-  kept as the caller's message (`realtime.input_transcript.done` with `typed: true`).
+- `realtime.input.text` {text}: words the caller typed during the call. They are answered aloud, as speech is, and, as
+  speech does, they cut in: typed while the model speaks, they stop it first, as `realtime.response.cancel` does (the device
+  gets `realtime.output_audio.cleared`, and the turn ends `cancelled`), and are answered at once. An answer to a question on
+  the screen does the same. What was put into the call stays known to the model. They are kept as the caller's message
+  (`realtime.input_transcript.done` with `typed: true`). They may be as long as the model's provider takes; words it does
+  not take get no answer, and the stream has `realtime.input_text.refused` {code, message}, with its reason. The call goes
+  on.
 - `realtime.input_response`: the caller's answer to a question on their screen (below).
 
 Any other event is ignored and counted in the record.
@@ -554,7 +574,8 @@ The caller taps the answer or says it.
   - One that does not is `realtime.input_response.refused` {input_request_id, code, param, message}, and the
     question still stands.
 - The model's next question replaces the standing one (`realtime.input_request.closed`, reason `replaced`).
-- The harness's `ask_user: false` takes the tool away, and the call is a conversation only.
+- It is off unless the harness sets `ask_user: true`, because the caller's app has to show the event. Without it there is no
+  such tool, and the call is a conversation only.
 
 A mute takes effect at once. If the caller was heard since the last one, the model then hears one second of silence, so
 that words said right up to the mute end their turn and are answered (hold-to-talk, let go right after the last word).

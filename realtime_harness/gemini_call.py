@@ -85,7 +85,12 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
 
     async_calls = gemini.thinks_in_background(model)
 
+    REFUSED = (1007, 1009)          # a connection closed over what was sent on it: not valid, or too big
+
     class GeminiCall(GeminiLiveLLMService):
+        _rth_on_refused = None      # (why, call_id, tool): a text the provider would not take (CallRecord.refused)
+        _rth_text = None            # the last text put in that no turn has ended since: its call_id and tool, ("", "") for typed words
+
         _rth_dropped = None
         _rth_images = None          # the image tokens of the usageMetadata being handled (Pipecat drops them)
 
@@ -158,6 +163,10 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
 
         async def _handle_connection_error(self, error: Exception) -> bool:
             logger.warning(f"{self}: the Gemini Live connection ended ({type(error).__name__}: {str(error)[:300]})")
+            # this wire has no word for a refused text: it closes the connection, and says why as it does
+            text, self._rth_text = self._rth_text, None
+            if text is not None and getattr(error, "code", None) in REFUSED and self._rth_on_refused is not None:
+                self._rth_on_refused(str(getattr(error, "details", None) or error)[:300], *text)
             self._rth_lost()
             return False                             # the call decides: resume, replace, or end
 
@@ -170,6 +179,7 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
                 asyncio.get_running_loop().create_task(self._rth_dropped())
 
         async def _handle_session_ready(self, session):
+            self._rth_cut = False                    # the answer that was cut off went with its connection
             if self._context is None:
                 # The session's first connection: the context is the call's from the start, so the earlier
                 # messages are sent now (without asking for an answer) and the caller's audio is taken at once.
@@ -213,7 +223,16 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             await super().start_llm_usage_metrics(with_images(tokens, images))
 
         async def _handle_server_message(self, message):
+            sc = message.server_content
+            if self._rth_cut and sc is not None:
+                if sc.interrupted or sc.turn_complete:
+                    self._rth_cut = False
+                else:
+                    message = message.model_copy(update={"server_content": sc.model_copy(
+                        update={"model_turn": None, "output_transcription": None})})
             await super()._handle_server_message(message)
+            if message.server_content is not None and message.server_content.turn_complete:
+                self._rth_text = None
             if message.go_away is not None and not self._rth_leaving and not self._rth_switching:
                 self._rth_leaving = True
                 self.create_task(self._rth_go_away(_seconds(message.go_away.time_left)), "rth_go_away")
@@ -282,10 +301,15 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             finally:
                 self._rth_switching = False
 
-        async def rth_cancel_response(self) -> None:
-            """The device asked to cut the model off: a client turn marked complete interrupts the generation."""
-            if self._session is None or self._disconnecting:
+        _rth_cut = False            # the answer under way was cut off: what still comes of it is not heard
+
+        async def rth_cancel_response(self, typed: bool = False) -> None:
+            """The model is cut off, by the device's Stop or by words the caller typed: a client turn marked complete
+            interrupts the generation. Before typed words it is sent only over an answer still under way: after one that is
+            all here it would ask for another, beside the words' own."""
+            if self._session is None or self._disconnecting or (typed and not self._bot_is_responding):
                 return
+            self._rth_cut = self._bot_is_responding         # its end is still to come, as an interruption or as a turn
             try:
                 await self._session.send_client_content(turn_complete=True)
             except Exception as e:  # noqa: BLE001  # a send that fails is a dropped connection, reported as one
@@ -300,6 +324,7 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
                 await asyncio.sleep(0.1)
             if self._session is None or self._disconnecting:
                 return
+            self._rth_text = ("", "")
             try:
                 await self._session.send_realtime_input(text=text)
             except Exception as e:  # noqa: BLE001  # a send that fails is a dropped connection, reported as one
@@ -321,12 +346,14 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
                                                       and not self._rth_switching and not self._disconnecting),
                                              call_mod.RESULT_READY_WAIT_S):
                 raise call_mod.NotReady
+            call_id = "rth_res_" + secrets.token_hex(8)
+            self._rth_text = (call_id, name)
             try:
                 await self._session.send_realtime_input(text=TOOL_RESULT_WRAPPER + text)
             except Exception as e:  # noqa: BLE001  # a send that fails is a dropped connection, reported as one
                 await self._handle_send_error(e)
                 raise call_mod.NotReady from None
-            return "rth_res_" + secrets.token_hex(8)
+            return call_id
 
         async def _handle_msg_input_transcription(self, message):
             """The caller's words, gathered into one transcript per thing said: it is pushed once the transcript
