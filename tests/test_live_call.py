@@ -242,9 +242,14 @@ def test_a_harness_names_its_brain_model_in_one_string():
 
 
 def test_what_the_voice_is_told_to_say_goes_in_pieces_under_the_wires_limit():
+    from pipecat.services.openai.live.llm import _estimated_tokens
     pieces = live.chunks("word " * 700)
-    assert len(pieces) == 3 and all(len(p) <= live.CHUNK_CHARS for p in pieces)
+    assert len(pieces) == 2 and all(_estimated_tokens(live.SAY_NOW + p) <= 450 for p in pieces)
     assert " ".join(pieces).split() == ["word"] * 700
+    # a language with a token for each character: 4,000 of them are ten pieces, and none is lost
+    text = "订单已经发货了。" * 500
+    pieces = live.chunks(text)
+    assert all(_estimated_tokens(live.SAY_NOW + p) <= 450 for p in pieces) and "".join(pieces) == text
     assert live.chunks("Order 1042 has shipped.") == ["Order 1042 has shipped."] and live.chunks("  ") == []
 
 
@@ -478,3 +483,47 @@ def test_the_brains_tokens_for_typed_words_are_the_next_turns_and_a_new_connecti
     answered = [t for t in rec["responses"] if t["status"] == "completed"]
     assert [t["usage"]["input_tokens"] for t in answered] == [80, 80]          # two requests each: none on the turn before
     assert rec["usage"]["input_tokens"] == 160 and rec["usage"]["voice_seconds"] == 7.5        # 4.5, then 3 on the new one
+
+
+async def _placed(base: str) -> "OperatorPhone":
+    """A call the operator placed, with its device on it: one a task's result can be put into."""
+    p = OperatorPhone(base)
+    async with httpx.AsyncClient() as c:
+        s = (await c.post(f"{base}/v1/realtime/sessions", headers=OPH, json={"model": MODEL})).json()
+    p.id, p.url = s["id"], s["connect"]["url"]
+    p._follow = asyncio.create_task(p._stream())
+    return await p.connect(s["connect"]["token"])
+
+
+async def _put(base: str, p: Phone, **item) -> dict:
+    async with httpx.AsyncClient() as c:
+        r = await c.post(f"{base}/v1/sessions/{p.id}/items", headers=OPH, json=item)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _sent(fake: FakeLive, kind: str) -> list[str]:
+    return [e["content"] for e in fake.sessions[-1]["sent"] if e["type"] == f"session.{kind}.append"]
+
+
+def test_a_long_typed_message_and_a_long_result_arrive_whole(mcp_url):
+    """Both may be 4,000 characters (TYPED_MAX, TOOL_RESULT_MAX), and nobody is told when less of one arrives."""
+    fake, brain = FakeLive([]), FakeBrain()
+    result = " ".join(f"line{i}" for i in range(440)) + " lastline"
+    typed = "What is the weather in Tokyo? " + " ".join(f"note{i}" for i in range(430)) + " lastnote"
+    assert 3000 < len(result) <= 4000 and 3000 < len(typed) <= 4000
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            put = await _put(base, p, tool="research", text=result)
+            await p.answers(1)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": typed}))
+            await p.answers(2)
+            return put
+    put = asyncio.run(go())
+    told = [c[len(live.SAY_NOW):] for c in _sent(fake, "instructions") if "line" in c]
+    assert put["truncated"] is False and " ".join(told) == f"A result for the caller, from research: {result}"
+    items = brain.requests[0]["input"]
+    assert next(i for i in items if i.get("type") == "function_call_output")["output"] == result
+    assert f"The caller typed: {typed}" in json.dumps(items)

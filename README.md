@@ -266,8 +266,10 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - Its first words of the answer come 0.55 to 0.85 s after the brain's answer reaches it.
   - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
     sooner.
-- **Typed words** (`realtime.input.text`) go to the brain, since GPT-Live takes no typed turn, and the voice says
-  its answer. So does a task's result put into the call (`POST /v1/sessions/{id}/items`).
+- **Typed words** (`realtime.input.text`) go to the brain whole, since GPT-Live takes no typed turn, and the voice says
+  its answer.
+- **A task's result** put into the call (`POST /v1/sessions/{id}/items`) is said by the voice, all of it, handed over in pieces
+  the wire takes (500 tokens each). The brain has it whole, as a tool's output, for what the caller asks about it next.
 - **A text turn** (`POST /v1/responses`) on a GPT-Live model is answered by the brain alone, with the harness's tools,
   and nothing is spoken. One harness serves a product's calls and its typed messages.
 - **Stop** (`realtime.response.cancel`). The GPT-Live wire has no cancel, so the harness stops the voice itself:

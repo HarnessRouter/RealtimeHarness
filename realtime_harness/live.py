@@ -53,24 +53,18 @@ BRAIN_PAIRING = ("You are the backend of a voice assistant on a call. The assist
 SAY_NOW = "Tell the caller now, in your own words: "
 USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voice's last count of its seconds
 RESULT_READY_WAIT_S = 5.0          # how long a task's result waits for a session that is being set up
-APPEND_MAX = 1800                  # the most of one typed message or result handed on (a few hundred tokens)
-CHUNK_CHARS = 1400                 # one append's text, with room for SAY_NOW, under the wire's 500 tokens
 
 
 def is_live(model: str) -> bool:
     return str(model or "").lower().startswith(LIVE_PREFIX)
 
 
-def chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:
-    """`text` in pieces of at most `size` characters, split at a space where there is one: an append takes at most
-    500 tokens."""
-    out, rest = [], text.strip()
-    while len(rest) > size:
-        cut = rest.rfind(" ", 0, size)
-        cut = cut if cut > size // 2 else size
-        out.append(rest[:cut].strip())
-        rest = rest[cut:].strip()
-    return out + ([rest] if rest else [])
+def chunks(text: str) -> list[str]:
+    """What the voice is told to say, whole, in pieces that each fit one append with SAY_NOW before it (the wire takes 500
+    tokens), cut where Pipecat cuts its own: at the end of a sentence, else at a space. Counted in tokens, not characters: a
+    language written without Latin letters takes about a token for each character, and a piece over the limit is refused."""
+    from pipecat.services.openai.live.llm import MAX_CONTEXT_APPEND_TOKENS, _chunk_text, _estimated_tokens
+    return _chunk_text(text, MAX_CONTEXT_APPEND_TOKENS - _estimated_tokens(SAY_NOW))
 
 
 def callers_speak(languages: list[str]) -> str:
@@ -135,6 +129,15 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     worker = BackendLLMWorker(llm=brain_llm, context=LLMContext(list(said), tools) if tools else LLMContext(list(said)),
                               name=f"rth-brain-{secrets.token_hex(6)}", pairing_instruction=BRAIN_PAIRING,
                               transform_output=told)
+
+    def brain_knows(call_id: str, name: str, arguments: str, text: str) -> None:
+        """Data the operator put into the call, in the brain's conversation as a tool's: a call of `name` and its output,
+        never a message of the caller's or an instruction. Nothing runs on it; the brain has it in its next request."""
+        worker.context.add_messages([
+            {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "type": "function",
+                                                                   "function": {"name": name, "arguments": arguments}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": text}])
+
     voice = "\n\n".join(p for p in ((harness.instructions or "").strip(), callers_speak(harness.languages), VOICE_NOTE) if p)
     start = said + ([{"role": "developer", "content": GREETING}] if greet else [])
 
@@ -310,12 +313,13 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 await asyncio.sleep(0.1)
             else:
                 return
-            await self._backend_session.send(f"The caller typed: {text[:APPEND_MAX]}")
+            await self._backend_session.send(f"The caller typed: {text}")
 
         async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}", respond: bool = True) -> str:
             """A task's result the operator put into the call: the voice is told to say it, in its own words, as the
-            result of `name` (SAY_NOW). Returns a fresh call_id (`rth_res_…`) for the record. Raises NotReady, having sent
-            nothing, when no session is ready within RESULT_READY_WAIT_S.
+            result of `name` (SAY_NOW), and the brain has it whole for what the caller asks next. Returns a fresh call_id
+            (`rth_res_…`) for the record. Raises NotReady, having sent nothing, when no session is ready within
+            RESULT_READY_WAIT_S.
 
             With `respond` false it is data the call is only to know, and nothing is said: the voice keeps it to itself
             (its thinking), and the brain reads it with the caller's next request (the hand-over's transcript)."""
@@ -325,12 +329,12 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 raise NotReady
             call_id = "rth_res_" + secrets.token_hex(8)
             if not respond:
-                note = f"For this call to know, not said by the caller, from {name}: {text[:APPEND_MAX]}"
+                note = f"For this call to know, not said by the caller, from {name}: {text}"
                 await self._send_context_append(None, note, spoken=False)
                 self._transcript_fragments.append({"role": "user", "content": note + "\n"})
                 return call_id
-            await self._send_context_append(None, f"A result for the caller, from {name}: {text[:APPEND_MAX]}",
-                                            spoken=True)
+            brain_knows(call_id, name, arguments, text)
+            await self._send_context_append(None, f"A result for the caller, from {name}: {text}", spoken=True)
             return call_id
 
     settings = OpenAILiveLLMSettings(model=first.model, voice=harness.voice or None, system_instruction=voice)
