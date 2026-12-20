@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import re
 import secrets
 import time
 import urllib.parse
@@ -160,6 +161,11 @@ class CallRecord:
         self.tool_results: list[dict] = []
         self.tasks: list[str] = []  # the tasks this call's tools started (task_started), by id
         self.greeted = False        # the model was asked to speak first (the operator placed the call with greet)
+        # what the call does when the model's context fills (the harness's when_context_is_full): `drop_oldest` says the
+        # provider was allowed to drop the oldest of the conversation; and, when the call ended for it, what the provider
+        # said (context_full_record)
+        self.when_context_is_full = "end_call"
+        self.context_full: dict | None = None
         # the provider's service is still working on the turn though it said its part (GPT-Live while its brain works
         # on a hand-over, live.py): the turn does not end until it is not
         self.held: Callable[[], bool] | None = None
@@ -501,6 +507,29 @@ class _ResponseUsageTap:
 ROOM_WAITS_S = (2.0, 4.0, 8.0, 15.0, 15.0, 15.0)
 
 
+# What a provider says when the conversation is longer than the model can read: OpenAI's code, and the words OpenAI and
+# Gemini Live use for it.
+_CONTEXT_FULL = re.compile(r"context.?(window|length)|maximum context|input token count exceeds|maximum number of tokens", re.I)
+# the provider's own limit, where its words name one ("maximum context length is 32000 tokens")
+_LIMIT = re.compile(r"(?:maximum|limit)\D{0,40}?(\d[\d,]*)", re.I)
+
+
+def context_full(error: dict) -> bool:
+    """Whether the provider's error says the conversation is longer than the model can read."""
+    return (str(error.get("code") or "") == "context_length_exceeded"
+            or bool(_CONTEXT_FULL.search(str(error.get("message") or ""))))
+
+
+def context_full_record(error: dict) -> dict:
+    """What the call record keeps of it: the provider's code and words, whole, and its limit when the words name one."""
+    message = str(error.get("message") or "")
+    out = {"code": str(error.get("code") or error.get("type") or ""), "message": message}
+    m = _LIMIT.search(message)
+    if m:
+        out["limit_tokens"] = int(m.group(1).replace(",", ""))
+    return out
+
+
 def no_room(error: dict) -> bool:
     """Whether the provider had no room for an answer just now. One too large for a whole minute never gets any."""
     return "rate_limit" in str(error.get("code") or error.get("type") or "") and "too large" not in str(error.get("message") or "")
@@ -563,6 +592,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_on_greet = None        # told when the greeting is asked for (the record's `greeted`)
         _rth_on_failed = None       # told the provider's error when it gave no answer (CallRecord.answer_failed)
         _rth_refused = None         # told (the provider's message, its param) when it refuses the session's own set-up
+        # told the provider's error when it says the conversation is longer than the model can read, on a call that lets it
+        # drop nothing (when_context_is_full: end_call); None on one that lets it
+        _rth_context_full = None
         # the event ids of the session updates sent on this connection, and of the messages the call starts with
         _rth_setups: frozenset = frozenset()
         _rth_sid = "-"              # the call's session id, for the log (logs.py: sizes and codes only)
@@ -619,10 +651,18 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             # On the OpenAI realtime wire the session goes on after an error event; only the socket closing
             # ends it, and that is handled as a drop. Report it, and keep reading.
             err = getattr(evt, "error", None)
+            said = {"code": getattr(err, "code", None), "message": getattr(err, "message", None)}
+            full = context_full(said) and self._rth_context_full is not None
             if answered(getattr(err, "event_id", None), getattr(err, "message", None) or getattr(err, "code", None) or "refused"):
                 logs.line("WARNING", f"call.item_refused sid={self._rth_sid} code={logs.code(getattr(err, 'code', None))} "
                                      f"param={logs.code(getattr(err, 'param', None))}")
+                if full:
+                    self._rth_context_full(said)
                 return True                   # an item of the harness's: whoever put it in is told (_rth_put)
+            if full:
+                logs.line("WARNING", f"call.context_full sid={self._rth_sid} code={logs.code(said['code'])}")
+                self._rth_context_full(said)
+                return True
             if getattr(err, "code", None) == "response_cancel_not_active":
                 return True                   # the response ended as it was cancelled (rth_cancel_response)
             code = getattr(err, "code", None) or getattr(err, "type", None)
@@ -863,6 +903,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             await super()._handle_evt_response_done(evt)
             if failed and wait is None and self._rth_on_failed is not None:
                 self._rth_on_failed(failed, bool(evt.response.output))
+            if failed and context_full(failed) and self._rth_context_full is not None:
+                logs.line("WARNING", f"call.context_full sid={self._rth_sid} code={logs.code(failed.get('code'))}")
+                self._rth_context_full(failed)
             if wait is not None and not getattr(self, "_response_active", False):
                 self._rth_typed_owed = self._rth_answer_owed = False        # that answer is the one to these too
                 self._rth_stop_waiting()
@@ -894,7 +937,11 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
                     model=harness.transcription_model, language=transcription_language(harness.languages)))
                 if harness.transcription_model else None,
                 output=ev.AudioOutput(voice=harness.voice)),
-            tools=functions or None, tool_choice="auto" if functions else None))
+            tools=functions or None, tool_choice="auto" if functions else None,
+            # the provider's own default ("auto") drops the oldest of the conversation once it outgrows the model, and
+            # nobody is told. Only a harness that allows that gets it (when_context_is_full: drop_oldest); otherwise the
+            # provider says so, and the call ends (context_full)
+            truncation="auto" if harness.when_context_is_full == "drop_oldest" else "disabled"))
     base = first.url.split("?", 1)[0]
     settings.model = first.model
     timeout = harness.tool_timeout_seconds + 5      # the executor's own limit answers first; this is only a backstop
@@ -1198,9 +1245,11 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
                                               earlier=context_messages(history or []), greet=greet)
         llm._rth_sid = record.session_id
+        record.when_context_is_full = harness.when_context_is_full
         logs.line("INFO", f"call.setup sid={record.session_id} harness={logs.code(record.harness_id)} model={logs.code(model)} "
                           f"{logs.size(instructions, 'instructions')} tools={len(functions)} earlier_messages={len(history or [])} "
-                          f"greet={str(bool(greet)).lower()} max_minutes={harness.max_call_minutes}")
+                          f"greet={str(bool(greet)).lower()} max_minutes={harness.max_call_minutes} "
+                          f"when_context_is_full={logs.code(harness.when_context_is_full)}")
         llm._rth_on_greet, llm._rth_on_refused = record.note_greeted, record.refused
         record.held = getattr(llm, "rth_busy", None)
         llm._rth_on_failed = record.answer_failed
@@ -1307,6 +1356,21 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             finish("session_refused")
         if hasattr(llm, "_rth_refused"):
             llm._rth_refused = session_refused
+
+        def context_is_full(error: dict) -> None:
+            """The provider says the conversation is longer than the model can read, on a call that lets it drop none of it
+            (when_context_is_full: end_call): the call ends with `context_full`, the caller is told, and the record has the
+            provider's words and its limit when they name one."""
+            if end_reason:
+                return
+            record.context_full = context_full_record(error)
+            record.event({"type": "error", "error": {
+                "type": "provider_error", "code": "context_full", "param": None,
+                "message": "The conversation is longer than the model can read, and this call drops none of it: "
+                           f"{record.context_full['message'] or record.context_full['code']}"}})
+            finish("context_full")
+        if harness.when_context_is_full == "end_call":
+            llm._rth_context_full = context_is_full
 
         transport = device.transport(on_device_event, finish)
         user_agg, assistant_agg = LLMContextAggregatorPair(context)

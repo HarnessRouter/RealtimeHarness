@@ -89,6 +89,7 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
 
     class GeminiCall(GeminiLiveLLMService):
         _rth_on_refused = None      # (why, call_id, tool): a text the provider would not take (CallRecord.refused)
+        _rth_context_full = None    # told when the provider closes over a full context, on a call that drops none of it
         _rth_text = None            # the last text put in that no turn has ended since: its call_id and tool, ("", "") for typed words
 
         _rth_dropped = None
@@ -166,8 +167,12 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             logger.warning(f"{self}: the Gemini Live connection ended ({type(error).__name__}, {len(str(error))} chars)")
             # this wire has no word for a refused text: it closes the connection, and says why as it does
             text, self._rth_text = self._rth_text, None
+            why = str(getattr(error, "details", None) or error)
             if text is not None and getattr(error, "code", None) in REFUSED and self._rth_on_refused is not None:
-                self._rth_on_refused(str(getattr(error, "details", None) or error), *text)
+                self._rth_on_refused(why, *text)
+            elif text is None and self._rth_context_full is not None and call_mod.context_full({"message": why}):
+                # nothing was just put in: the conversation itself is longer than the model reads, and the call ends
+                self._rth_context_full({"code": str(getattr(error, "code", None) or ""), "message": why})
             self._rth_lost()
             return False                             # the call decides: resume, replace, or end
 
@@ -400,8 +405,10 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
     context = LLMContext([{"role": m["role"], "content": m["content"]} for m in earlier])
     settings = GeminiLiveLLMService.Settings(
         model=gemini.model_name(model), voice=gemini.voice_of(harness.voice), language=None,
-        # the Live API holds an audio-only session for 15 minutes; a sliding window over the context lifts that
-        context_window_compression=ContextWindowCompressionParams(enabled=True))
+        # A sliding window over the context lets a session go on past the Live API's own limits (it holds an audio-only
+        # session for 15 minutes) by dropping the oldest of it. Only a harness that allows dropping gets it
+        # (when_context_is_full: drop_oldest); without it the provider ends the session at its limits
+        context_window_compression=ContextWindowCompressionParams(enabled=harness.when_context_is_full == "drop_oldest"))
     # the key passed here is never sent: every connection authenticates with its own credential (_connect)
     llm = GeminiCall(context, api_key="per-connection", settings=settings, system_instruction=instructions,
                      tools=tools, inference_on_context_initialization=False)

@@ -878,6 +878,10 @@ class Server:
             # the tasks' results the operator put into the call: tool data, kept apart from what the caller said
             d["tool_results"] = [dict(r) for r in call.record.tool_results]
             d["greeted"] = call.record.greeted          # the model was asked to speak first
+            # what the call did when the model's context filled: drop_oldest says the provider was allowed to drop the oldest
+            # of the conversation; context_full is the provider's words when the call ended for it, else null
+            d["when_context_is_full"] = call.record.when_context_is_full
+            d["context_full"] = call.record.context_full
             if call.reason:
                 d["ended_reason"] = call.reason
             d["last_response_id"] = call.record.turns[-1].id if call.record.turns else None
