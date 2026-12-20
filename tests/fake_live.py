@@ -54,7 +54,8 @@ SETUP_TOO_LONG = "Invalid 'session.instructions': string too long."
 class FakeLive:
     def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
                  seconds: list[float] | None = None, refuse: str = "", silent_close: bool = False,
-                 unfinished: str = "", refuse_setup: bool = False):
+                 unfinished: str = "", refuse_setup: bool = False, start_delay: float = 0.0):
+        self.start_delay = start_delay       # how long the first session takes to start
         self.refuse_setup = refuse_setup     # every session.start is refused, as instructions too long for it are
         self.unfinished = unfinished         # a piece with these words is still going in when the session closes
         self.silent_close = silent_close     # a session it is asked to close, it closes with no word and no last count
@@ -97,6 +98,8 @@ class FakeLive:
 
         async def send(ev: dict) -> None:
             await ws.send(json.dumps({"event_id": _id("event"), **ev}))
+        if self.start_delay and len(self.sessions) == 1:
+            await asyncio.sleep(self.start_delay)
         await send({"type": "session.started", "session": {**first["session"], "id": s["id"], "status": "active"}})
         speaking, quiet = False, 0.0
         mouth, saying = asyncio.Lock(), set()

@@ -61,16 +61,16 @@ FINISHED_MAX = 100_000
 # as a function is; its text goes in whole, however long (the provider may refuse it); its arguments are a JSON object of
 # at most ITEM_ARGUMENTS_MAX characters, the one bound, so that one request cannot hold the server's memory: past it the
 # request is refused, saying so. A call takes as many as come, in the order they come, one every ITEM_INTERVAL_S seconds: one that comes sooner
-# waits for its turn, and is never refused for it (Server.put_tool_result). One that comes while
-# the device is away (the call is paused) or the call is still starting waits for it up to ITEM_WAIT_S, and one that
-# comes while the provider's connection is being replaced waits for that too (call.RESULT_READY_WAIT_S).
+# waits for its turn, and is never refused for it (Server.put_tool_result). One that comes while the device is away (the
+# call is paused), the call is still starting, or the provider's connection is being replaced waits for it for as long as
+# the call lasts, never on a timer; one still waiting when the call ends gets 409 call_ended, and the call's record counts
+# it (undelivered.results).
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 ITEM_ARGUMENTS_MAX = 1_000_000
 ITEM_INTERVAL_S = 2.0
 # Data the model is only to know (`respond` false: what changed on the caller's screen, say) is not a result: it asks for no
 # answer, so it has a pace of its own: one straight after a result, or before it, waits for nothing but its place.
 NOTE_INTERVAL_S = 0.5
-ITEM_WAIT_S = 10.0
 STATUS_HTTP = {"invalid_request_error": 400, "authentication_error": 401, "permission_error": 403,
                "rate_limit_error": 429, "harness_error": 500, "server_error": 500}
 
@@ -183,6 +183,7 @@ class Call:
     # when the last one went in (Server.clock), by `respond`: a result, and data that asks for no answer
     went_in: dict[bool, float] = field(default_factory=dict)
     greet: bool = False                           # the model speaks first (an operator's `greet`)
+    waiting_items: int = 0                        # tasks' results in put_tool_result that have not gone in yet
     started: float = 0.0                          # when the call began to run (time.monotonic), for the log's minutes
 
     def publish(self, ev: dict) -> None:
@@ -851,14 +852,20 @@ class Server:
             call.credentials.forget()
         if call.session.handed:
             _drop_secrets(call.session.harness)
+        # what never reached the model because the call ended first: typed words and held audio (counted by the call),
+        # and the tasks' results still waiting here, each of which is answered 409 call_ended
+        undelivered = call.record.undelivered
+        undelivered["results"] += call.waiting_items
         call.record.event({"type": "realtime.session.ended", "reason": reason,
-                           "ignored_device_events": call.record.ignored_device_events})
+                           "ignored_device_events": call.record.ignored_device_events, "undelivered": dict(undelivered)})
         u = call.record.call_usage or {}
         numbers = " ".join(f"{k}={u[k]}" for k in ("voice_seconds", "input_tokens", "output_tokens", "cache_read_tokens")
                            if isinstance(u.get(k), (int, float)))
         minutes = (time.monotonic() - call.started) / 60 if call.started else 0.0
         logs.line("INFO", f"call.ended sid={call.session.id} reason={logs.code(reason)} minutes={minutes:.3f} "
-                          f"turns={len(call.record.turns)} transport={logs.code(call.transport)}" + (f" {numbers}" if numbers else ""))
+                          f"turns={len(call.record.turns)} transport={logs.code(call.transport)}" + (f" {numbers}" if numbers else "")
+                  + f" undelivered_typed={undelivered['typed']} undelivered_results={undelivered['results']}"
+                    f" dropped_audio_ms={undelivered['audio_ms']}")
         call.closed.set()
         for q in list(call.subscribers):
             q.put_nowait(None)
@@ -881,6 +888,8 @@ class Server:
             # what the call did when the model's context filled: drop_oldest says the provider was allowed to drop the oldest
             # of the conversation; context_full is the provider's words when the call ended for it, else null
             d["when_context_is_full"] = call.record.when_context_is_full
+            # what never reached the model because the call ended first (typed words, tasks' results, ms of held audio)
+            d["undelivered"] = dict(call.record.undelivered)
             d["context_full"] = call.record.context_full
             if call.reason:
                 d["ended_reason"] = call.reason
@@ -951,14 +960,21 @@ class Server:
         one that comes sooner waits here, however many wait before it, and is answered when it is in.
 
         409 call_ended for a session with no live call (ended, still connecting, or never a call), and for every item still
-        waiting when its call ends; 503 not_ready, with nothing delivered, when the device or the provider connection is not
-        back within its wait, which starts with the item's turn."""
+        waiting when its call ends: an item waits for the device and the provider's connection for as long as the call lasts,
+        and the call's record counts the ones that never went in (undelivered.results)."""
         self.session(sid, kid)
         tool, text, arguments, task, respond = _tool_result_item(body)
         call = self.calls.get(sid)
         ended = UhpError(409, "call_ended", "This session has no live call.")
         if call is None or call.status not in ("live", "paused") or call.end_reason:
             raise ended
+        call.waiting_items += 1
+        try:
+            return await self._put_in(call, ended, tool, text, arguments, task, respond)
+        finally:
+            call.waiting_items -= 1
+
+    async def _put_in(self, call: Call, ended: UhpError, tool, text, arguments, task, respond) -> dict:
         async with call.items:
             if respond in call.went_in:
                 gap = ITEM_INTERVAL_S if respond else NOTE_INTERVAL_S
@@ -970,6 +986,10 @@ class Server:
                 call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments, task, respond)))
             except NotReady:
                 if call.status == "ended" or call.end_reason:
+                    if call.status != "ended":
+                        # the call is ending and its record is not closed yet: counted here (after that, _close_call
+                        # counts every item still waiting)
+                        call.record.undelivered["results"] += 1
                     raise ended from None
                 raise UhpError(503, "not_ready", "The call is not ready to take it; nothing was delivered.",
                                etype="server_error") from None
@@ -984,16 +1004,13 @@ class Server:
 
     async def _deliverable(self, call: Call):
         """The running call's way in, once its device is on it: a call whose device is away (paused) or whose pipeline
-        is still starting is waited for, up to ITEM_WAIT_S. NotReady if it is not, or the call ends meanwhile."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + ITEM_WAIT_S
+        is still starting is waited for, for as long as the call lasts (a device away ends the call after RESUME_GRACE_S).
+        NotReady if the call ends first."""
         while True:
             if call.status == "ended" or call.end_reason:
                 raise NotReady
             if call.status == "live" and call.deliver is not None:
                 return call.deliver
-            if loop.time() >= deadline:
-                raise NotReady
             await asyncio.sleep(0.05)
 
     async def call_events(self, call: Call) -> AsyncIterator[bytes]:

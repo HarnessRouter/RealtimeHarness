@@ -188,6 +188,13 @@ harness resumes the session on the same credential, with nothing replayed. On th
 releases the dropped connection at once, opens a new one from what was said so far, and records the seam as
 `realtime.session.provider_reconnected`. After two replacements the call ends with `provider_closed`.
 
+**Nothing waits on a timer.** Words the caller types, a task's result and the caller's audio that come while the
+provider's session is not ready (the call is starting, or its connection is being resumed or replaced) wait for it
+for as long as the call lasts, and go in when it is ready. Audio is held whole and sent in order. An item whose
+connection goes before the provider says it has it goes in again on the next one. If the call ends first, the
+session's `undelivered` counts what never reached the model: `typed` (messages), `results` and `audio_ms`. The
+`realtime.session.ended` event carries the same counts, and so does the `call.ended` log line.
+
 ## In HarnessRouter
 
 [HarnessRouter](https://github.com/HarnessRouter/harnessrouter) runs the Realtime Harness as its `realtime`
@@ -286,7 +293,8 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - the voice itself talks on, unheard, and would say that next thing only after all of it (a question typed during a long
     result had no answer after 35 s, measured on gpt-live-1.2). If it is still at it then, a new voice session, started from what was said so far, takes its
     place and says it: the stream has `realtime.session.provider_reconnected`. It counts as no dropped connection, the brain
-    keeps its work and all it knows, and what the caller says aloud in the second or so it takes is not heard. The new
+    keeps its work and all it knows, and what the caller says aloud in the second or so it takes is held and heard by the
+    new voice. The new
     connection is opened, on a credential of its own, before the old one is closed: when there is none to be had (a server
     that gives a call only so many), the old voice stays: it is told that what it was saying ends there, and then the next
     thing to say.
@@ -453,7 +461,7 @@ counts, codes and reasons:
 | `call.refused` | The provider refused the set-up, with its `code` and the field it named (`param`). The call ends with `session_refused`. |
 | `call.item_refused`, `call.provider_error` | A request later in the call that the provider would not take, with its `code` and `param`. |
 | `call.context_full` | The provider said the conversation is longer than the model can read, with its `code`. On `end_call` the call ends with `context_full`. |
-| `call.ended` | The reason, the minutes, the turns, the transport and the usage numbers. |
+| `call.ended` | The reason, the minutes, the turns, the transport, the usage numbers, and what never reached the model because the call ended first: `undelivered_typed`, `undelivered_results`, `dropped_audio_ms`. |
 
 `tokens_est` is an estimate that runs high on most text and at most 12% low against `o200k_base`. No line holds what
 anyone said, the instructions, a tool's result or a provider's message. Other libraries' lines (Pipecat, the HTTP
@@ -563,7 +571,8 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   `name`, `chars`, `created_at`, and `task_id` and `status` when named, never the text), the event stream has `realtime.tool_result.delivered`, and the turn
   that answers it has no input.
 - A call takes as many as you send. They go in one after another, in the order they came, a result every 2 seconds: one
-  that comes sooner waits for its turn and is never refused for it. Give the request a timeout that allows for the ones
+  that comes sooner waits for its turn and is never refused for it. One that comes while the device is away or the
+  provider's connection is being replaced waits for it, for as long as the call lasts. Give the request a timeout that allows for the ones
   before it: an item that waits still goes in after the client that sent it has stopped waiting.
 - The answer comes once the result is in the call, without waiting for the model's answer:
 
@@ -573,9 +582,8 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
 | `401` | `missing_credential`, `invalid_credential` | No key, or not one of the server's (a device's connect token is no key). |
 | `403` | `operator_only` | An API key, even on a call it made. |
 | `404` | `session_not_found` | No such session, or another key's, as for an id the server never had. |
-| `409` | `call_ended` | The session has no live call: it ended (also while the item waited for its turn), its device never connected, or it was never a call. |
+| `409` | `call_ended` | The session has no live call: it ended (also while the item waited for its turn, for the device or for the provider's connection; the session's `undelivered.results` counts it), its device never connected, or it was never a call. |
 | `422` | `invalid_input`, with `param` | `tool`, `text` or `arguments` cannot be used, or the model's provider did not take the text (the message has its reason). |
-| `503` | `not_ready` | Nothing was delivered: the device was away, or the provider connection was being replaced, and it was not back within 10 seconds (each). Try again. |
 
 ## The API
 
@@ -592,7 +600,7 @@ server no longer holds. Neither has a limit of the harness's: a turn whose input
 | `WS /v1/realtime/connect?token=…` | A WebSocket call's device. Binary messages are PCM16 mono audio at 24 kHz, both ways. Text messages are JSON events; the first is `realtime.session.resume_token`. |
 | `POST /v1/realtime/connect?token=…` | A WebRTC call's device, the WHIP pattern: the SDP offer in (`application/sdp`), the answer out (`201`, with the device's resume token in `UHP-Resume-Token`). Audio is Opus; the device opens a data channel named `uhp`, which carries the same events both ways. The token may also come as `Authorization: Bearer`. |
 | `GET /v1/sessions/{id}/events` | The call's events (SSE), with one `sequence_number` from 0 across the whole call, ending with `realtime.session.ended`. |
-| `GET /v1/sessions/{id}` | The session: its status, its turns as UHP responses, the call's whole `usage` and `ended_reason`, `when_context_is_full` and `context_full`. |
+| `GET /v1/sessions/{id}` | The session: its status, its turns as UHP responses, the call's whole `usage` and `ended_reason`, `when_context_is_full`, `context_full` and `undelivered`. |
 | `POST /v1/sessions/{id}/cancel` | Hangs up. The session and its turns stay readable. |
 | `POST /v1/sessions/{id}/items` | An operator key only: puts a task's result into the live call, as a tool's data, and the model answers it ([above](#a-tasks-result-into-a-live-call)). |
 
@@ -608,8 +616,8 @@ did not take it after all), `realtime.input_text.refused` {code, message} (nor w
 `realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed`, `session_refused`
 (the model's provider refused the call's set-up, its instructions, tools or settings; an `error` event before it has the
 provider's reason), `context_full` (the model's context is full and the harness lets nothing be dropped; an `error`
-event before it has the provider's words) or `error`. The
-device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
+event before it has the provider's words) or `error`, and `undelivered` {typed, results, audio_ms}: what never reached
+the model because the call ended first. The device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
 
 **From the device**, six events are honoured:

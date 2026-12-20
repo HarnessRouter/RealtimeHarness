@@ -177,6 +177,7 @@ class FakeGemini:
         rate = int((re.search(r"rate=(\d+)", mime) or [0, 16000])[1])
         peak = max((abs(int.from_bytes(pcm[i:i + 2], "little", signed=True)) for i in range(0, len(pcm) - 1, 2)), default=0)
         ms = len(pcm) / 2 / rate * 1000
+        conn["heard_ms"] = conn.get("heard_ms", 0.0) + ms
         if peak > 1000:
             conn["loud"] += ms
             conn["quiet"] = 0

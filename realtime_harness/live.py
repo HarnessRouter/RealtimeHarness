@@ -88,7 +88,6 @@ USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voi
 REFUSED_STATUS = (400, 413, 422)
 TOO_LONG = re.compile(r"context.?(window|length)|too (long|large)|maximum (context|length)", re.IGNORECASE)
 LEFT_OUT = "(Left out: the model's provider would not take this text.)"
-RESULT_READY_WAIT_S = 5.0          # how long a task's result waits for a session that is being set up
 
 
 def is_live(model: str) -> bool:
@@ -197,7 +196,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     from websockets.asyncio.client import connect as websocket_connect
     from websockets.exceptions import ConnectionClosed
 
-    from .call import NotReady
+    from .call import HeldAudio, NotReady, hold_until
 
     tools = ToolsSchema(standard_tools=[FunctionSchema(
         name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
@@ -282,6 +281,24 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
         _rth_seconds = 0.0                         # what this connection's session has reported so far
         _rth_sid = "-"                             # the call's session id, for the log (logs.py: sizes and codes only)
+        _rth_over = None                           # run_call's: set once the call is over; a wait for the session ends with it
+        _rth_audio = None                          # the caller's audio held while no session can hear it (call.HeldAudio)
+
+        async def _send_user_audio(self, frame):
+            # Pipecat drops what the caller says until the session has started, at the call's start and while a new voice
+            # takes the old one's place: it is held instead, and the session has it as soon as it has started
+            if self._rth_audio is None:
+                self._rth_audio = HeldAudio()
+            over = self._rth_over is not None and self._rth_over.is_set()
+            closing = self._disconnecting and not self._rth_replacing          # the call's end: nothing to hold it for
+            if not over and not closing and (not self._session_started or self._websocket is None or self._rth_replacing
+                                             or self._rth_audio.busy()):
+                self._rth_audio.hold(frame)
+                return
+            await super()._send_user_audio(frame)
+
+        def rth_held_audio_ms(self) -> float:
+            return self._rth_audio.ms if self._rth_audio is not None else 0.0
 
         async def send_client_event(self, event):
             if isinstance(event, ev.SessionStartEvent):
@@ -363,6 +380,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             greeting = bool(self._opening_instruction)
             logs.line("INFO", f"call.accepted sid={self._rth_sid} event=session.started")
             await super()._handle_evt_session_started(evt)
+            if self._rth_audio is not None and self._rth_audio.frames:
+                await self._rth_audio.flush(super()._send_user_audio)       # what the caller said while it was starting
             again, self._rth_again = self._rth_again, []
             for result, chunk in again:
                 await self._rth_piece(ev.SessionThinkingAppendEvent(delegation_id=None, content=chunk), result, chunk)
@@ -560,12 +579,10 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             await super()._handle_evt_transcript_delta(evt)
 
         async def _rth_ready(self) -> bool:
-            for _ in range(int(RESULT_READY_WAIT_S / 0.1)):
-                if (self._session_started and self._websocket is not None and not self._disconnecting
-                        and not self._rth_replacing):
-                    return True
-                await asyncio.sleep(0.1)
-            return False
+            """Whether a session is ready for what is to be said, waiting for one for as long as the call lasts (no timer):
+            False once the call is over."""
+            return await hold_until(lambda: (self._session_started and self._websocket is not None and not self._disconnecting
+                                             and not self._rth_replacing), self._rth_over)
 
         async def rth_send_text(self, text: str) -> None:
             """Words the caller typed. The wire takes no typed turn, so they go to the brain, as a request in the
@@ -575,14 +592,10 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             When they cut the voice off, a new voice takes its place while the brain works, so that the answer is said as it
             comes. When the brain is not through after ANSWER_WAIT_S, the voice says that it is on it."""
             self._rth_resume = self._rth_quiet
-            if not await self._rth_ready():
-                return
-            for _ in range(50):                   # the brain attaches as the call starts
-                if self._backend_session is not None:
-                    break
-                await asyncio.sleep(0.1)
-            else:
-                return
+            # typed before the session or the brain is ready (both come as the call starts): they wait for them for as
+            # long as the call lasts, and NotReady says they did not reach the brain when it ends first
+            if not await self._rth_ready() or not await hold_until(lambda: self._backend_session is not None, self._rth_over):
+                raise NotReady
             request = f"The caller typed: {text}"
             given["typed_" + secrets.token_hex(8)] = ("", request)
             await self._backend_session.send(request)
@@ -601,8 +614,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         async def rth_send_tool_result(self, name: str, text: str, arguments: str = "{}", respond: bool = True) -> str:
             """A task's result the operator put into the call: the voice is told to say it, in its own words, as the
             result of `name` (SAY_NOW), and the brain has it whole for what the caller asks next. Returns a fresh call_id
-            (`rth_res_…`) for the record. Raises NotReady, having sent nothing, when no session is ready within
-            RESULT_READY_WAIT_S.
+            (`rth_res_…`) for the record. It waits for a session for as long as the call lasts; raises NotReady, having
+            sent nothing, when the call ends first.
 
             With `respond` false it is data the call is only to know, and nothing is said: the voice keeps it to itself
             (its thinking), and the brain has it with the caller's next request, spoken or typed."""
