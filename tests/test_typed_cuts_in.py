@@ -317,6 +317,8 @@ def test_the_voice_there_is_goes_on_when_no_other_can_be_had(mcp_url):
     assert len(fake.sessions) == 1 and p.events[-1]["reason"] == "hangup"
     assert not [e for e in p.events if e["type"] == "realtime.session.provider_reconnected"]
     assert creds.released == [1]
+    told = [e["content"] for e in fake.sessions[0]["sent"] if e["type"] == "session.instructions.append"]
+    assert [c == live_mod.CUT_OFF for c in told].index(True) == len(told) - 2 and "Tokyo" in told[-1]     # then the answer, and no more
 
 
 def test_data_the_old_voice_had_not_taken_in_goes_to_the_new_one_and_is_not_called_refused(mcp_url):

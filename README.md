@@ -285,7 +285,8 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
     place and says it: the stream has `realtime.session.provider_reconnected`. It counts as no dropped connection, the brain
     keeps its work and all it knows, and what the caller says aloud in the second or so it takes is not heard. The new
     connection is opened, on a credential of its own, before the old one is closed: when there is none to be had (a server
-    that gives a call only so many), the old voice goes on and says the next thing when it is through.
+    that gives a call only so many), the old voice stays: it is told that what it was saying ends there, and then the next
+    thing to say.
 - **The brain's answer is always said.** Everything the brain writes, other than its reasoning, is for the
   caller; it is told to write nothing else.
 - **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.

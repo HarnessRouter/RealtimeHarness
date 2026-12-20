@@ -110,6 +110,7 @@ class FakeRealtime:
                     s["instructions"] = sess.get("instructions") or s["instructions"]
                     if sess.get("tools") is not None:
                         s["tools"] = [x.get("name") for x in sess["tools"]]
+                        s["described"] = {x.get("name"): x.get("description") for x in sess["tools"]}
                     if sess.get("audio") is not None:
                         s["audio"] = sess["audio"]
                     if sess.get("output_modalities") is not None:
@@ -242,6 +243,9 @@ class FakeRealtime:
         if "weather" in heard.lower() and "weather" in s["tools"]:
             city = next((c for c in CITIES if c in heard), "Paris")
             await self._call(s, send, "weather", {"city": city})
+            return
+        if "manual" in heard.lower() and "manual" in s["tools"]:
+            await self._call(s, send, "manual", {})
             return
         if "ask me" in heard.lower() and "ask_user" in s["tools"]:
             sets = "two things" in heard.lower()

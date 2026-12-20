@@ -64,6 +64,9 @@ SAY_NOW = "Tell the caller now, in your own words: "
 # spoken request, so that they are not met with silence
 ANSWER_WAIT_S = 3.0
 ON_IT = "that you have what they typed and are on it. Say only that, in a few words: the answer is still to come."
+# told to a voice the caller cut off that no new one could replace, before what it is to say next: by itself it went back to
+# what it had been reading after the answer (measured on Azure, 2026-12-20)
+CUT_OFF = "The caller has cut off what you were saying. It ends there: do not take it up again unless they ask."
 # the session's word for a text that was still going in as the session closed: the harness closed it for a new voice
 NOT_ALL_IN = "context_injection_incomplete"
 TALKING_S = 1.0                    # a voice whose last word is longer ago than this has stopped talking
@@ -321,6 +324,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                     return                        # the answer the caller stopped, come late: it is not said
                 if await self._rth_make_way():
                     delegation_id = None                        # the hand-over it was for went with the voice before it
+                elif self._rth_talking():
+                    await self.send_client_event(ev.SessionInstructionsAppendEvent(delegation_id=None, content=CUT_OFF))
                 self._rth_quiet = self._rth_resume = False      # what the caller asked next: the voice is heard again
             if delegation_id is not None or text == GREETING or (not spoken and result is None):
                 await super()._send_context_append(delegation_id, text, spoken=spoken)

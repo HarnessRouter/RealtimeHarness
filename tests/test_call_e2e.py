@@ -12,7 +12,7 @@ import uvicorn
 import websockets
 
 from conftest import free_port
-from fake_provider import FakeRealtime
+from fake_provider import TOO_LONG, FakeRealtime
 from realtime_harness.config import HarnessConfig, McpServer
 from realtime_harness.credentials import Connection, Credentials
 from realtime_harness.uhp import Server, create_app
@@ -145,6 +145,38 @@ def test_a_call_records_the_question_the_tool_and_the_answer_and_the_device_cann
         assert p.events[-1]["reason"] == "hangup" and p.events[-1]["ignored_device_events"] == 1
         assert sorted(creds.released) == list(range(1, creds.minted + 1))                                # every credential released
     asyncio.run(go())
+
+
+def _manual_call(mcp_url, **provider):
+    async def go():
+        fake = FakeRealtime(["What does the manual say?"], **provider)
+        async with serving(mcp_url, fake) as (base, server, creds):
+            p = await Phone(base).call()
+            await p.say()
+            await p.answers(1)
+            rec = await p.hang_up()
+        return fake.sessions[0], p, rec
+    return asyncio.run(go())
+
+
+def test_a_tools_description_and_its_result_reach_the_model_whole(mcp_url):
+    s, p, rec = _manual_call(mcp_url)
+    assert s["described"]["manual"] == "The product's manual. " + "When to read it, and how. " * 100
+    (out,) = [i for i in s["items"] if i["type"] == "function_call_output"]
+    assert json.loads(json.loads(out["output"])["output"]) == {"result": "Section. " * 2500}
+
+
+def test_a_tools_result_the_provider_will_not_take_is_answered_under_the_same_call_with_why(mcp_url):
+    """The model is told before it is asked to answer: never left to answer without a result."""
+    s, p, rec = _manual_call(mcp_url, refuse_over=5000)
+    (call,) = [i for i in s["items"] if i["type"] == "function_call"]
+    (out,) = [i for i in s["items"] if i["type"] == "function_call_output"]
+    told = json.loads(out["output"])
+    assert out["call_id"] == call["call_id"] and told["error"] == "refused" and TOO_LONG in told["detail"]
+    sent = [m["type"] if m["type"] == "response.create" else "output" for m in s["sent"]
+            if m["type"] == "response.create" or (m.get("item") or {}).get("type") == "function_call_output"]
+    assert sent == ["output", "output", "response.create"]
+    assert not [e for e in p.events if e["type"] == "error"] and len(rec["responses"]) == 1
 
 
 def test_a_calls_usage_carries_the_image_tokens_the_provider_reported(mcp_url):
