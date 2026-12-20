@@ -267,9 +267,13 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
     sooner.
 - **Typed words** (`realtime.input.text`) go to the brain whole, since GPT-Live takes no typed turn, and the voice says
-  its answer. Typed while the voice speaks, they cut it off as Stop does, and the brain has them at once.
+  its answer. When the brain is not through after 3 seconds, the voice says in a few words that it is on it.
+  Typed while the voice speaks, they cut it off as Stop does: the brain has them at once, and a new voice (below) takes the
+  old one's place while the brain works. After the answer the voice stops there: what it was saying when it was cut off is
+  not taken up again unless the caller asks, and the brain has all of it for that.
 - **A task's result** put into the call (`POST /v1/sessions/{id}/items`) is said by the voice, all of it, handed over in pieces
-  the wire takes (500 tokens each). The brain has it whole, as a tool's output, for what the caller asks about it next.
+  the wire takes (500 tokens each). The brain has it whole, as a tool's output, for what the caller asks about it next, with a
+  line before it that says whether the caller is being told it.
 - **A text turn** (`POST /v1/responses`) on a GPT-Live model is answered by the brain alone, with the harness's tools,
   and nothing is spoken. One harness serves a product's calls and its typed messages.
 - **Stop** (`realtime.response.cancel`). The GPT-Live wire has no cancel, so the harness stops the voice itself:
@@ -279,7 +283,9 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - the voice itself talks on, unheard, and would say that next thing only after all of it (a question typed during a long
     result had no answer after 35 s, measured on gpt-live-1.2). If it is still at it then, a new voice session, started from what was said so far, takes its
     place and says it: the stream has `realtime.session.provider_reconnected`. It counts as no dropped connection, the brain
-    keeps its work and all it knows, and what the caller says aloud in the second or so it takes is not heard.
+    keeps its work and all it knows, and what the caller says aloud in the second or so it takes is not heard. The new
+    connection is opened, on a credential of its own, before the old one is closed: when there is none to be had (a server
+    that gives a call only so many), the old voice goes on and says the next thing when it is through.
 - **The brain's answer is always said.** Everything the brain writes, other than its reasoning, is for the
   caller; it is told to write nothing else.
 - **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.

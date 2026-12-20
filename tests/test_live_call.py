@@ -532,7 +532,7 @@ def test_a_long_typed_message_and_a_long_result_arrive_whole(mcp_url):
     told = [c[len(live.SAY_NOW):] for c in _sent(fake, "instructions") if "line" in c]
     assert put["truncated"] is False and " ".join(told) == f"A result for the caller, from research: {result}"
     items = brain.requests[0]["input"]
-    assert next(i for i in items if i.get("type") == "function_call_output")["output"] == result
+    assert next(i for i in items if i.get("type") == "function_call_output")["output"] == live.TOLD + result     # and not to be said again
     assert f"The caller typed: {typed}" in json.dumps(items)
 
 
@@ -552,7 +552,7 @@ def test_data_the_call_is_only_to_know_reaches_the_brain_with_a_typed_question_t
     put = asyncio.run(go())
     items = brain.requests[0]["input"]
     out = next(i for i in items if i.get("type") == "function_call_output")
-    assert (out["call_id"], out["output"]) == (put["call_id"], "The caller opened the forecast page.")
+    assert (out["call_id"], out["output"]) == (put["call_id"], live.NOT_TOLD + "The caller opened the forecast page.")
     assert "forecast page" not in json.dumps([i for i in items if i.get("role") == "user"])
 
 

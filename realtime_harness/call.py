@@ -1135,11 +1135,20 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
 
         async def new_voice() -> None:
             """GPT-Live: the voice still talks, unheard, after the caller cut it off, and would say what comes next only after
-            all of that. A new one takes its place. It is the harness's own doing, so no drop is counted."""
+            all of that. A new one takes its place. It is the harness's own doing, so no drop is counted. Its connection is
+            opened first: when there is none to be had (the mint refused one more), the voice there is goes on."""
             async with switching:
                 if end_reason or not llm._rth_talking():
                     return
-                old = opened[-1]
+                old, had = opened[-1], len(opened)
+                if not await llm._rth_prepare():
+                    for c in opened[had:]:
+                        await release(c)
+                    del opened[had:]
+                    return
+                if end_reason:
+                    await llm._rth_unprepare()
+                    return
                 await replace_connection(keep_brain=True)
                 await release(old)
         llm._rth_dropped, llm._rth_new_voice = provider_dropped, new_voice

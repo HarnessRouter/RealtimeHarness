@@ -13,7 +13,9 @@ import test_operator_items_gemini as gemini_call
 from fake_gemini import FakeGemini
 from fake_live import FakeBrain, FakeLive
 from fake_provider import FakeRealtime
+from realtime_harness import live as live_mod
 from realtime_harness import uhp as uhp_mod
+from realtime_harness.credentials import CredentialError
 from test_call_e2e import Phone
 from test_gemini_call import loopback  # noqa: F401  (the autouse fixture)
 
@@ -238,7 +240,7 @@ def test_typed_words_cut_in_on_a_long_result_the_voice_reads(mcp_url):
                 await p.answers(n + 1)
             return p, asked, took, await p.hang_up()
     p, asked, took, rec = asyncio.run(go())
-    assert max(asked) < 1.0 and max(took) < READING_S / 2 and _cleared(p) == 3
+    assert max(asked) < 1.0 and max(took) < READING_S / 2 and _cleared(p) == 3 and "on it" not in _said(p)
     assert not [n for n in range(3) if f"r{n}line150" in _said(p)]                       # the rest of it is never heard
     assert len(fake.sessions) == 4 and rec["usage"]["voice_seconds"] == 12.0               # each closed with its last count
     assert "r0line399" in json.dumps(brain.requests[0]["input"])                           # what was cut off is known, whole
@@ -248,19 +250,94 @@ def test_typed_words_cut_in_on_a_long_result_the_voice_reads(mcp_url):
 
 def test_a_voice_that_is_through_before_the_answer_comes_says_it_itself(mcp_url):
     """Its last word is under a second old when the answer is there: it is looked at for another, and none comes."""
-    fake, brain = FakeLive([], word_s=0.05), FakeBrain(think_s=1.2)
+    fake, brain = FakeLive([], word_s=0.05), FakeBrain(think_s=0.3)
 
     async def go():
         async with live_call.serving(mcp_url, fake, brain) as (base, server, creds):
             p = await live_call._placed(base)
             await live_call._put(base, p, tool="research", text=" ".join(f"line{i}" for i in range(20)))                  # 1 s
-            await _heard(p, "line3")
-            await _type(p, "Hello there")
+            await _heard(p, "line19")
+            await _type(p, "Hello there")                                    # its last words are still playing
             await _heard(p, "Hello.")
             await p.hang_up()
             return p
     p = asyncio.run(go())
-    assert len(fake.sessions) == 1 and _cleared(p) == 1 and "line19" not in _said(p)
+    assert len(fake.sessions) == 1 and _cleared(p) == 1
+
+
+def test_a_new_voice_is_there_while_the_brain_still_works_and_says_so_when_it_takes_long(mcp_url, monkeypatch):
+    """The caller is not met with silence: the voice that was cut off is replaced at once, not when there is an answer to say,
+    and it tells them it is on it. Then the answer, once."""
+    monkeypatch.setattr(live_mod, "ANSWER_WAIT_S", 1.5)
+    fake, brain = FakeLive([], word_s=0.05), FakeBrain(think_s=3.0)
+
+    async def go():
+        async with live_call.serving(mcp_url, fake, brain) as (base, server, creds):
+            p, loop = await live_call._placed(base), asyncio.get_running_loop()
+            await live_call._put(base, p, tool="research", text=" ".join(f"line{i}" for i in range(400)))
+            await _heard(p, "line3")
+            at = loop.time()
+            await _type(p, "Hello there")
+            await p.until("realtime.session.provider_reconnected")
+            swapped = loop.time() - at
+            await _heard(p, "are on it")
+            told = loop.time() - at
+            await _heard(p, "Hello.")
+            await p.answers(1)
+            await asyncio.sleep(0.5)
+            return p, swapped, told, await p.hang_up()
+    p, swapped, told, rec = asyncio.run(go())
+    assert swapped < 1.5 <= told < 3.0 and len(fake.sessions) == 2 and len(brain.requests) == 1
+    said = _said(p)
+    assert said.index("are on it") < said.index("Hello.") and (said.count("are on it"), said.count("Hello.")) == (1, 1)
+    assert [t["status"] for t in rec["responses"]] == ["cancelled", "completed"]
+
+
+def test_the_voice_there_is_goes_on_when_no_other_can_be_had(mcp_url):
+    """A server caps how many credentials a call gets. The new voice's is asked for before the old one is let go: refused, the
+    call goes on, and the old voice says the answer when it is through."""
+    fake, brain = FakeLive([], word_s=0.05), FakeBrain()
+
+    async def go():
+        async with live_call.serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await live_call._placed(base)
+            connect = creds.connect
+
+            async def capped(model):
+                raise CredentialError("429: this call has had all its credentials")
+            creds.connect = capped
+            await live_call._put(base, p, tool="research", text=" ".join(f"line{i}" for i in range(60)))                  # 3 s
+            await _heard(p, "line3")
+            await _type(p, "What is the weather in Tokyo?")
+            await _heard(p, "in Tokyo")
+            await p.answers(1)
+            creds.connect = connect
+            return p, creds, await p.hang_up()
+    p, creds, rec = asyncio.run(go())
+    assert len(fake.sessions) == 1 and p.events[-1]["reason"] == "hangup"
+    assert not [e for e in p.events if e["type"] == "realtime.session.provider_reconnected"]
+    assert creds.released == [1]
+
+
+def test_data_the_old_voice_had_not_taken_in_goes_to_the_new_one_and_is_not_called_refused(mcp_url):
+    fake, brain = FakeLive([], word_s=0.05, unfinished="forecast page"), FakeBrain()
+
+    async def go():
+        async with live_call.serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await live_call._placed(base)
+            await live_call._put(base, p, tool="research", text=" ".join(f"line{i}" for i in range(400)))
+            await _heard(p, "line3")
+            await live_call._put(base, p, tool="screen", text="The caller opened the forecast page.", respond=False)
+            await _type(p, "What is the weather in Tokyo?")
+            await _heard(p, "in Tokyo")
+            await p.answers(1)
+            await p.hang_up()
+            return p
+    p = asyncio.run(go())
+    assert len(fake.sessions) == 2
+    (kept,) = [e for e in fake.sessions[1]["sent"] if e["type"] == "session.thinking.append"]
+    assert kept["content"].endswith("The caller opened the forecast page.") and "forecast page" not in _said(p)
+    assert not [e for e in p.events if e["type"].endswith(".refused") or e["type"] == "error"]
 
 
 def test_a_voice_that_goes_without_a_word_as_it_is_replaced_is_replaced_once(mcp_url):

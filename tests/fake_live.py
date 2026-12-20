@@ -52,7 +52,9 @@ PIECE_TOO_LONG = "Content is over the limit of 500 tokens."
 
 class FakeLive:
     def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
-                 seconds: list[float] | None = None, refuse: str = "", silent_close: bool = False):
+                 seconds: list[float] | None = None, refuse: str = "", silent_close: bool = False,
+                 unfinished: str = ""):
+        self.unfinished = unfinished         # a piece with these words is still going in when the session closes
         self.silent_close = silent_close     # a session it is asked to close, it closes with no word and no last count
         self.refuse = refuse                 # a piece with these words is refused, as one over the limit is
         self.utterances = list(utterances)
@@ -137,6 +139,11 @@ class FakeLive:
                     if self.silent_close:
                         await ws.close()
                         return
+                    for e in s["sent"]:
+                        if self.unfinished and self.unfinished in str(e.get("content") or ""):
+                            await send({"type": "error", "client_event_id": e.get("event_id"), "error": {
+                                "type": "server_error", "code": "context_injection_incomplete",
+                                "message": "The session closed before the estimated context injection completed."}})
                     await send({"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 3}})
                     await ws.close()
                     return
