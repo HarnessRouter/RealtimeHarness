@@ -472,7 +472,7 @@ mcp_servers:
 | `name`, `instructions` | the id, empty | The harness's display name, and the model's instructions. |
 | `voice` | `marin` | An OpenAI voice; on Gemini Live, a Gemini voice name, or the model's own. |
 | `default_model` | empty | The model a call that names none runs. |
-| `tool_timeout_seconds` | `10` | How long a tool may take. |
+| `tool_timeout_seconds` | `10` | How long a tool may take ([How long a tool may take](#how-long-a-tool-may-take)). |
 | `max_call_minutes` | `30` | The call ends with reason `budget` after this long. |
 | `when_context_is_full` | `end_call` | What a call does when the model's context fills. `end_call` or `drop_oldest`; anything else is refused. |
 | `context_window_tokens` | `0` (not given) | The model's context window in tokens, as you state it: the harness has no number of its own for any model. Read by `drop_oldest` only. A whole number; `0` or left out is not given; anything else (negative, a fraction, a string, `true`) is refused. On a GPT-Live call it is the brain model's window. |
@@ -482,6 +482,23 @@ mcp_servers:
 | `brain_model`, `brain_api`, `brain_reasoning_effort` | empty, `responses`, `low` | GPT-Live's brain. |
 | `ask_user` | `false` | The model may put a question on the caller's screen. |
 | `disabled_tools`, `mcp_servers` | none | The tools, and the ones left out. |
+
+#### How long a tool may take
+
+`tool_timeout_seconds` is the only limit on a tool call. Since 0.4.13 the harness's connection to a tool server waits as
+long as that and 30 seconds more for a tool's answer, on Streamable HTTP and on SSE alike, so the harness's own limit
+always answers first: the call's output is `{"error": "timeout", "detail": "the tool did not answer within N seconds"}`,
+and the model reads it. (Until 0.4.12 a call that sent nothing for 30 seconds over Streamable HTTP, or 300 seconds over
+SSE, failed with a closed connection whatever this said.) A typed turn on Gemini Live no longer counts a tool's time as
+the provider's silence.
+
+A tool server whose connection closes or breaks is connected to again once, before the next call to it runs; a call
+that was under way when it broke is answered with its error and never run again, since the server may have run it. A
+tool the server no longer offers after that, or whose inputs changed, is refused in words, and its other tools go on
+(`call.tool_server_reconnect` in the log).
+
+A proxy in front of a tool server may have its own limit on one request; keep `tool_timeout_seconds` under it, or have a
+long tool start a task and answer at once.
 
 #### When the model's context is full
 
@@ -566,6 +583,7 @@ counts, codes and reasons:
 | `call.answer_retry` | The provider failed an answer on its own side before it began, with its `type` and `code`: the answer is asked for once more. |
 | `call.response` | Each response, as it begins (`event=created`) and as it ends (`event=done`): its `id`, `status` and `output_items`. |
 | `call.tool_result` | Each result of the model's own tool calls, once the response that took it in has ended having said something, or completed: `ms` (how long the tool ran), `answered_by` (`response`, or `rth` when the harness asked for that response itself) and `wait_ms` (from the provider having the result to that response beginning). |
+| `call.tool_server_reconnect` | A tool server's connection closed or broke and was opened again before the next call to it: `server_index` (its place in the harness's `mcp_servers`), `result` (`ok` or `failed`) and `ms`. |
 | `call.tool_result_requeued` | A response that took results in ended with no output at all (`reason=cancelled_no_output`, or `incomplete_no_output`, `failed_no_output`): `count` results are owed an answer again. |
 | `call.answer_asked` | The harness asked for an answer itself, with how many items were `owed` one ([Every tool result gets an answer](#every-tool-result-gets-an-answer)). `call.answer_ask_refused` (with the provider's `code`) and `call.answer_unasked` (after three asks with no response) are its rare ends. |
 | `call.tool_result_unanswered` | At the call's end, how many results were still owed an answer (`count`), when any were. |

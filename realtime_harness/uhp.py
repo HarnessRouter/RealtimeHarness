@@ -619,7 +619,7 @@ class Server:
         connection, on the second upstream when the operator handed two. The response says so (`attempts`,
         `first_attempt_error`)."""
         session = task.session
-        executor = ToolExecutor(session.harness)
+        executor = ToolExecutor(session.harness, sid=session.id)
         brain_turn = live.is_live(task.model)
         history = list(session.items) + earlier
         listener = StreamListener(task)

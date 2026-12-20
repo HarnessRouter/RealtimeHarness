@@ -423,6 +423,10 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                         responses.append({"id": c["call_id"], "name": c["name"], "response": response_of(out)})
                     await send({"toolResponse": {"functionResponses": responses}})
                     awaiting_answer, answered_at = True, None
+                    # the provider's silence counts from when it has the results: the tools' own time is bounded by the
+                    # harness's tool_timeout_seconds alone, and a call longer than EVENT_TIMEOUT_S failed the turn here
+                    # as soon as it answered
+                    last = loop.time()
             if sc.get("turnComplete"):
                 result.usage = add_usage(result.usage, usage_of(m.get("usageMetadata")))
                 if cancel_sent is not None:
