@@ -32,6 +32,17 @@ usage says it exactly (`input_tokens`), with what the response wrote (`output_to
 "auto" drops its oldest items until it fits, and tells nobody.
 `server_fail` fails that many responses, from the `server_fail_from`th asked for (counted from 0 across connections), on
 the provider's own side (`server_error`) before any output, with no usage (or with some, `server_fail_usage`).
+`tool_delay`: "order" with order_status offered calls it with that many seconds to take (a slow tool), and the answer to
+its result says the order has shipped. An utterance that is None is a sound taken at first for speech that comes to
+nothing: speech_started, then speech_stopped, and no turn and no answer. `ack_delay` holds each item the harness puts
+that long before the conversation has it and says so (conversation.item.added): a response begun meanwhile does not
+read it. "both" with weather offered calls it for Paris and Lisbon in one response (parallel calls). "the weather and my
+order", with both tools offered, is one response that calls weather (fast) and order_status (`tool_delay`), thinks
+`think_s`, then says a line whose audio is `tone_s` long: the next answers (one the harness asks for the first result) are
+under way while the second result comes. "the weather while you talk" is one response that calls weather, thinks, then
+speaks the same way. `drop_on_output`: the
+connection goes, once, soon after the provider has a tool's result (function_call_output). Each session's `began` holds,
+per response asked for or begun on its own, the ids of the items the conversation held as it began.
 `conversation.item.delete` deletes an item by id and says so (conversation.item.deleted); an id the conversation does not
 hold is refused, as a provider refuses it. Each session's `deleted` holds the ids it deleted (`gone` the items), `orphans` the
 function call outputs a delete left without their call, at most, at any moment.
@@ -79,7 +90,10 @@ class FakeRealtime:
                  drop_on_item: bool = False, quiet_items: bool = False, slow: list[float] | None = None, tone_s: float = 0.4,
                  refuse_setup: bool = False, window: int | None = None, no_room: int = 0, no_room_says: str = NO_ROOM,
                  count=None, audio_tokens: int = 0, says_limit: bool = False, lose: str = "",
-                 server_fail: int = 0, server_fail_from: int = 0, server_fail_usage: bool = False):
+                 server_fail: int = 0, server_fail_from: int = 0, server_fail_usage: bool = False,
+                 tool_delay: float = 0.0, ack_delay: float = 0.0, drop_on_output: bool = False, think_s: float = 0.3):
+        self.think_s = think_s
+        self.tool_delay, self.ack_delay, self.drop_on_output = tool_delay, ack_delay, drop_on_output
         self.server_fail, self.server_fail_from, self.server_fail_usage = server_fail, server_fail_from, server_fail_usage
         self.asked = 0                          # responses asked for, across connections
         self.lose = lose                        # an item whose words hold this is lost at once, and nobody is told
@@ -123,7 +137,8 @@ class FakeRealtime:
     async def _serve(self, ws) -> None:
         self.connections += 1
         s = {"items": [], "tools": [], "instructions": "", "answers": 0, "loud": 0, "quiet": 0, "speaking": False,
-             "modalities": ["audio"], "asked": [], "responses": [], "sent": [], "deleted": [], "gone": [], "orphans": 0, "reads": []}
+             "modalities": ["audio"], "asked": [], "responses": [], "sent": [], "deleted": [], "gone": [], "orphans": 0, "reads": [],
+             "began": []}
         delay = self.session_delays[self.connections - 1] if self.connections <= len(self.session_delays) else 0.0
         self.sessions.append(s)
 
@@ -196,6 +211,14 @@ class FakeRealtime:
                     s["orphans"] = max(s["orphans"], sum(1 for i in s["items"] if i.get("type") == "function_call_output"
                                                          and i.get("call_id") not in calls))
                     await send({"type": "conversation.item.deleted", "item_id": m["item_id"]})
+                elif t == "conversation.item.create" and self.ack_delay:
+                    async def later(item: dict) -> None:
+                        await asyncio.sleep(self.ack_delay)
+                        s["items"].append(item)
+                        with contextlib.suppress(websockets.ConnectionClosed):
+                            await send({"type": "conversation.item.added", "item": item})
+                            await send({"type": "conversation.item.done", "item": item})
+                    asyncio.get_running_loop().create_task(later({**m["item"], "id": m["item"].get("id") or _id("item")}))
                 elif t == "conversation.item.create":
                     item = {**m["item"], "id": m["item"].get("id") or _id("item")}
                     s["items"].append(item)
@@ -204,6 +227,11 @@ class FakeRealtime:
                         await send({"type": "conversation.item.done", "item": item})
                     if self.lose and self.lose in self._text(item):
                         s["items"].remove(item)
+                    if self.drop_on_output and item.get("type") == "function_call_output" and not self.dropped:
+                        self.dropped += 1
+                        await asyncio.sleep(0.3)        # the harness has it first
+                        ws.transport.abort()
+                        return
                 elif t == "input_audio_buffer.append":
                     await self._hear(s, send, base64.b64decode(m.get("audio") or ""))
                 elif t == "response.create":
@@ -242,6 +270,9 @@ class FakeRealtime:
                 words = self.utterances.pop(0) if self.utterances else ""
                 iid = s["speech_item"]
                 await send({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 0, "item_id": iid})
+                if words is None:                       # it came to nothing: no turn, no answer
+                    s["false_starts"] = s.get("false_starts", 0) + 1
+                    return
                 await send({"type": "input_audio_buffer.committed", "item_id": iid})
                 item = {"id": iid, "type": "message", "role": "user", "content": [{"type": "input_audio", "transcript": words}]}
                 s["items"].append(item)
@@ -274,6 +305,7 @@ class FakeRealtime:
         """One response. A slow one (say_delay) is given while the provider goes on reading, as a real one does. Over the
         window it is refused (truncation "disabled"), or the oldest items go first ("auto")."""
         self.asked += 1
+        s["began"].append([i["id"] for i in s["items"]])
         if self.server_fail and self.asked > self.server_fail_from:
             self.server_fail -= 1
             rid = _id("resp")
@@ -322,11 +354,28 @@ class FakeRealtime:
                 await self._call(s, send, "weather", {"city": left[0]})         # the next round of the chain
                 return
             out = str(last.get("output") or "")
+            if "has shipped" in out:
+                await self._say(s, send, "Your order has shipped.", modalities)
+                return
             city = next((c for c in CITIES if c in out), "the city")
             celsius = re.search(r'celsius\\?"?:\s*(\d+)', out)
             await self._say(s, send, f"{city} is clear and {celsius.group(1) if celsius else 'mild'} degrees.", modalities)
             return
         heard = self._text(last) if last.get("role") == "user" else ""
+        if "weather and my order" in heard.lower() and {"weather", "order_status"} <= set(s["tools"]):
+            await self._calls_then_say(s, send, [("weather", {"city": "Paris"}),
+                                                 ("order_status", {"order": "A1", "delay_s": self.tool_delay})],
+                                       "Checking both now.", modalities)
+            return
+        if "weather while you talk" in heard.lower() and "weather" in s["tools"]:
+            await self._calls_then_say(s, send, [("weather", {"city": "Paris"})], "Let me look.", modalities)
+            return
+        if "order" in heard.lower() and "order_status" in s["tools"]:
+            await self._call(s, send, "order_status", {"order": "A1", "delay_s": self.tool_delay})
+            return
+        if "both" in heard.lower() and "weather" in s["tools"]:
+            await self._calls(s, send, [("weather", {"city": "Paris"}), ("weather", {"city": "Lisbon"})])
+            return
         if "weather" in heard.lower() and "weather" in s["tools"]:
             city = next((c for c in CITIES if c in heard), "Paris")
             await self._call(s, send, "weather", {"city": city})
@@ -399,6 +448,59 @@ class FakeRealtime:
         await send({"type": "response.done", "response": {"id": rid, "status": "completed", "output": [done], "usage": {
             **usage, "input_token_details": self.input_details or details_in, "output_token_details": details_out}}})
         s["answers"] += 1
+
+    async def _calls_then_say(self, s: dict, send, calls: list[tuple[str, dict]], text: str, modalities: list[str]) -> None:
+        """One response that calls tools, thinks `think_s`, then says `text` with `tone_s` of audio, all of it at once."""
+        rid = _id("resp")
+        await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
+        out = []
+        for n, (name, args) in enumerate(calls):
+            iid, cid, arguments = _id("item"), _id("call"), json.dumps(args)
+            item = {"id": iid, "type": "function_call", "status": "in_progress", "call_id": cid, "name": name, "arguments": ""}
+            await send({"type": "response.output_item.added", "response_id": rid, "output_index": n, "item": item})
+            await send({"type": "conversation.item.added", "item": item})
+            await send({"type": "response.function_call_arguments.done", "response_id": rid, "item_id": iid,
+                        "output_index": n, "call_id": cid, "arguments": arguments})
+            done = {**item, "status": "completed", "arguments": arguments}
+            s["items"].append(done)
+            out.append(done)
+            await send({"type": "response.output_item.done", "response_id": rid, "output_index": n, "item": done})
+        await asyncio.sleep(self.think_s)
+        iid = _id("item")
+        item = {"id": iid, "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+        await send({"type": "response.output_item.added", "response_id": rid, "output_index": len(out), "item": item})
+        await send({"type": "conversation.item.added", "item": item})
+        where = {"response_id": rid, "item_id": iid, "output_index": len(out), "content_index": 0}
+        pcm = _tone(self.tone_s)
+        for i in range(0, len(pcm), 4800):
+            await send({"type": "response.output_audio.delta", **where, "delta": base64.b64encode(pcm[i:i + 4800]).decode()})
+        await send({"type": "response.output_audio_transcript.delta", **where, "delta": text})
+        await send({"type": "response.output_audio.done", **where})
+        await send({"type": "response.output_audio_transcript.done", **where, "transcript": text})
+        done = {**item, "status": "completed", "content": [{"type": "output_audio", "transcript": text}]}
+        s["items"].append(done)
+        await send({"type": "response.output_item.done", "response_id": rid, "output_index": len(out), "item": done})
+        await send({"type": "response.done", "response": {"id": rid, "status": "completed", "output": out + [done],
+                                                          "usage": {"total_tokens": 130, "input_tokens": 100, "output_tokens": 30}}})
+
+    async def _calls(self, s: dict, send, calls: list[tuple[str, dict]]) -> None:
+        """One response with several function calls in it, one after the other, as a model calls tools in parallel."""
+        rid = _id("resp")
+        await send({"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}})
+        out = []
+        for n, (name, args) in enumerate(calls):
+            iid, cid, arguments = _id("item"), _id("call"), json.dumps(args)
+            item = {"id": iid, "type": "function_call", "status": "in_progress", "call_id": cid, "name": name, "arguments": ""}
+            await send({"type": "response.output_item.added", "response_id": rid, "output_index": n, "item": item})
+            await send({"type": "conversation.item.added", "item": item})
+            await send({"type": "response.function_call_arguments.done", "response_id": rid, "item_id": iid,
+                        "output_index": n, "call_id": cid, "arguments": arguments})
+            done = {**item, "status": "completed", "arguments": arguments}
+            s["items"].append(done)
+            out.append(done)
+            await send({"type": "response.output_item.done", "response_id": rid, "output_index": n, "item": done})
+        await send({"type": "response.done", "response": {"id": rid, "status": "completed", "output": out,
+                                                          "usage": {"total_tokens": 110, "input_tokens": 100, "output_tokens": 10}}})
 
     async def _call(self, s: dict, send, name: str, args: dict) -> None:
         rid, iid, cid = _id("resp"), _id("item"), _id("call")

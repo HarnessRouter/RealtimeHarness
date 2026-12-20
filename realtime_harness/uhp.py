@@ -969,6 +969,9 @@ class Server:
             d["context_full"] = call.record.context_full
             # what the harness dropped of the model's conversation to go on (drop_oldest): one entry per drop, numbers only
             d["context_dropped"] = [dict(x) for x in call.record.context_dropped]
+            # results of the model's own tool calls the harness asked the answer to itself, because no response that began
+            # after the provider had them came of its own (every tool result gets an answer)
+            d["answered_by_harness"] = call.record.answered_by_harness
             if call.reason:
                 d["ended_reason"] = call.reason
             d["last_response_id"] = call.record.turns[-1].id if call.record.turns else None

@@ -195,6 +195,35 @@ connection goes before the provider says it has it goes in again on the next one
 session's `undelivered` counts what never reached the model: `typed` (messages), `results` and `audio_ms`. The
 `realtime.session.ended` event carries the same counts, and so does the `call.ended` log line.
 
+## Every tool result gets an answer
+
+Since 0.4.11, on the OpenAI wire (gpt-realtime-2.1, on OpenAI or Azure OpenAI), every tool result is answered: a result of
+the model's own tool call, a task's result an operator puts in with `respond` (the default), and words the caller
+types. Each is answered by a response that began after the provider said it had it (`conversation.item.added`); a
+response that began before never read it, even when it ends after.
+
+- **Asked for as soon as it may be.** A result that comes while a response begun before it is under way is asked for at
+  that response's end, if no response has taken it in by then. Otherwise the model's answer is asked for as it always
+  was, at once.
+- **The caller's turn comes first.** When the caller has started to speak, their own turn may bring the response that
+  answers it: the harness waits while they speak (at most 20 seconds), and for 2 seconds after their speech stops or after
+  a response is cut off. The provider's turn detection says the speech stopped only after waiting out the silence, and
+  its own response begins within a few hundred milliseconds of that.
+- **And then it is asked for anyway.** Whenever anything is still owed an answer and the call is idle (no response under
+  way or being cut off, the model's audio played, the caller's turn had its chance) for a second, the harness asks for
+  the answer itself, at most three times for one that never begins. Only one response is ever asked for at a time.
+- **Calls in parallel:** each result is answered as it comes. A call that is still running, or never settles, holds
+  none of the others.
+- **A replaced connection:** what was owed an answer on the dropped connection is answered on the new one, which starts
+  from what was said so far.
+
+This closes the ways an answer was lost before: the model's tool result came after a response had begun and while the
+model's audio still played, and that response's start cleared the deferred ask for it; the first ask came before the
+caller's turn had given the service a context, and was dropped; a start of speech that came to nothing (no turn, no
+response) held or cleared the ask; and a replaced connection forgot an answer it owed. The session's
+`answered_by_harness` counts the model's results whose answer the harness had to ask for itself, and the log has a
+`call.tool_result` line for each of them ([The log](#the-log)).
+
 ## Nothing is cut
 
 Since 0.4.8 nothing is cut or dropped without a word. Text goes whole to the model, the caller, the API answer and the
@@ -530,6 +559,10 @@ counts, codes and reasons:
 | `call.context_dropped` | `drop_oldest` dropped the oldest of the model's conversation: `context` (`realtime` or `brain`), `trigger` (`proactive` or `refused`), `items`, `freed_tokens_est`, `window_tokens`, `window_from`, `read_tokens`, `estimate_tokens`, `placed_items`. |
 | `call.drop_refused` | The provider would not delete an item the harness dropped, with its `code` and `param`. The call goes on. |
 | `call.answer_retry` | The provider failed an answer on its own side before it began, with its `type` and `code`: the answer is asked for once more. |
+| `call.response` | Each response, as it begins (`event=created`) and as it ends (`event=done`): its `id`, `status` and `output_items`. |
+| `call.tool_result` | Each result of the model's own tool calls, as a response takes it in: `ms` (how long the tool ran), `answered_by` (`response`, or `rth` when the harness asked for that response itself) and `wait_ms` (from the provider having the result to that response beginning). |
+| `call.answer_asked` | The harness asked for an answer itself, with how many items were `owed` one ([Every tool result gets an answer](#every-tool-result-gets-an-answer)). `call.answer_ask_refused` (with the provider's `code`) and `call.answer_unasked` (after three asks with no response) are its rare ends. |
+| `call.tool_result_unanswered` | At the call's end, how many results were still owed an answer (`count`), when any were. |
 | `call.ended` | The reason, the minutes, the turns, the transport, the usage numbers, and what never reached the model because the call ended first: `undelivered_typed`, `undelivered_results`, `dropped_audio_ms`. |
 | `turn.start` | A text turn (`sid`, `response`): `kind` (`text`, or `brain` on a GPT-Live harness), the `model`, `upstream=yes` when an operator handed it, and `earlier_items`, the conversation it carries. |
 | `turn.connect` | Per `attempt`: `result=ok`, or `result=failed` with its `code` (`provider_unavailable`, or the brain's `http_<status>`). |
@@ -704,7 +737,7 @@ A call adds these endpoints (design §6.2):
 | `WS /v1/realtime/connect?token=…` | A WebSocket call's device. Binary messages are PCM16 mono audio at 24 kHz, both ways. Text messages are JSON events; the first is `realtime.session.resume_token`. |
 | `POST /v1/realtime/connect?token=…` | A WebRTC call's device, the WHIP pattern: the SDP offer in (`application/sdp`), the answer out (`201`, with the device's resume token in `UHP-Resume-Token`). Audio is Opus; the device opens a data channel named `uhp`, which carries the same events both ways. The token may also come as `Authorization: Bearer`. |
 | `GET /v1/sessions/{id}/events` | The call's events (SSE), with one `sequence_number` from 0 across the whole call, ending with `realtime.session.ended`. |
-| `GET /v1/sessions/{id}` | The session: its status, its turns as UHP responses, the call's whole `usage` and `ended_reason`, `when_context_is_full`, `context_full`, `context_dropped` (each drop of `drop_oldest`) and `undelivered`. |
+| `GET /v1/sessions/{id}` | The session: its status, its turns as UHP responses, the call's whole `usage` and `ended_reason`, `when_context_is_full`, `context_full`, `context_dropped` (each drop of `drop_oldest`), `undelivered` and `answered_by_harness` (the model's tool results whose answer the harness asked for itself). |
 | `POST /v1/sessions/{id}/cancel` | Hangs up. The session and its turns stay readable. |
 | `POST /v1/sessions/{id}/items` | An operator key only: puts a task's result into the live call, as a tool's data, and the model answers it ([above](#a-tasks-result-into-a-live-call)). |
 

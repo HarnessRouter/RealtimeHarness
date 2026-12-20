@@ -81,6 +81,20 @@ DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.respo
 # whole, and one it will not take comes back in its own words (TextRefused, CallRecord.refused). How long an item waits for
 # the provider to say it has it; one that says nothing has it, as far as the call knows.
 ITEM_ACK_S = 5.0
+# Every tool result gets an answer (the OpenAI realtime wire, _seeded): a result of the model's own call, one an operator puts
+# with respond, and words the caller types are answered by a response that began after the provider had them; when none
+# has, the harness asks for one itself, once the call is idle. ANSWER_GRACE_S: how long the call is idle first, so that
+# Pipecat's own ask, made in this process within milliseconds, always comes first when it comes at all. TURN_CHANCE_S: after
+# the caller's speech stops (speech_stopped) or a response is cut off, how long the caller's own turn has to bring its
+# response. The provider's turn detection says speech_stopped once it has waited out the silence, commits the audio with it,
+# and its own response.created follows within a few hundred milliseconds: two seconds without one means it made no turn of
+# it. SPEECH_MAX_S: a start of speech that never stops (a sound that goes on) holds the answer no longer than that.
+# ANSWER_ASKS: how often the harness asks for one answer that never begins before it gives up (the call's end counts it).
+ANSWER_GRACE_S = 1.0
+TURN_CHANCE_S = 2.0
+SPEECH_MAX_S = 20.0
+ANSWER_ASKS = 3
+ANSWER_TICK_S = 0.1
 # Words the caller types and a task's result that come while the provider's connection is not ready (the call is starting,
 # or the connection is being replaced) wait for it for as long as the call lasts, never on a timer (hold_until). If the call
 # ends first they were not delivered, and the record counts them (CallRecord.undelivered).
@@ -209,6 +223,9 @@ class CallRecord:
         # what did not reach the model because the call ended first: words the caller typed, tasks' results the operator
         # put in (counted by the server, uhp.py), and milliseconds of the caller's audio held for a session that was not ready
         self.undelivered = {"typed": 0, "results": 0, "audio_ms": 0}
+        # results of the model's own tool calls whose answer the harness asked for itself, because no response that began
+        # after the provider had them came of its own (every tool result gets an answer, _seeded)
+        self.answered_by_harness = 0
         # the provider's service is still working on the turn though it said its part (GPT-Live while its brain works
         # on a hand-over, live.py): the turn does not end until it is not
         self.held: Callable[[], bool] | None = None
@@ -244,6 +261,9 @@ class CallRecord:
         self.pending_input.append(item)
         self.event({"type": "realtime.input_transcript.done", "item_id": item["id"], "transcript": text, "typed": True})
         return item
+
+    def harness_answered(self, n: int) -> None:
+        self.answered_by_harness += n
 
     def note_greeted(self) -> None:
         self.greeted = True
@@ -645,6 +665,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
       the provider adds is known by its id, and the ones the call starts from (`earlier`, and the same first messages of a
       replacement connection's seed) are marked placed: window.py says what may go, and when. The provider's own
       truncation stays "disabled"."""
+    from pipecat.frames.frames import BotStartedSpeakingFrame, BotStoppedSpeakingFrame
+    from pipecat.processors.frame_processor import FrameDirection
     from pipecat.services.openai.realtime import events as ev
     placed_count = len(earlier)         # a seed's first messages are the call's own: every seed starts with them
 
@@ -652,6 +674,14 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
     # its event's: "" once the provider has it, its words when it will not take it, None when the connection went first
     waits: dict[str, asyncio.Future] = {}
     unanswered: set[str] = set()            # and the ones no response begun since they went in has taken in
+    # what is owed an answer, by item id: a result of the model's own call ("model"), an operator's put with respond
+    # ("operator"), words the caller typed ("typed"). `acked` is when the provider said it had it: the first response that
+    # begins after that takes it in (_rth_took_in), and none before does. `ms` is how long the tool took.
+    owed: dict[str, dict] = {}
+    tool_ms: dict[str, int] = {}            # how long each of the model's calls took to run, by its call id (run_call)
+
+    def now() -> float:
+        return asyncio.get_running_loop().time()
 
     def answered(key, said: str | None) -> bool:
         w = waits.get(key or "")
@@ -683,6 +713,135 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_on_dropped = None      # told each drop (CallRecord.dropped)
         _rth_usage = None           # the usage of the response.done being handled, as the provider sent it
         _rth_ask_id = None          # the event id of the latest response.create, to know a refusal of it
+        # every tool result gets an answer (`owed`): what says whether the call is idle, and the watch that asks
+        _rth_on_answered = None     # told how many of the model's results the harness's own ask answered (CallRecord)
+        _rth_speech_at = None       # the caller's speech began (speech_started) and has not stopped: when
+        _rth_turn_until = 0.0       # the caller's own turn has until then to bring its response (speech_stopped, a cut)
+        _rth_bot_speaking = None    # the model's audio is being played to the caller since then (Bot*SpeakingFrame)
+        _rth_guard = None           # the watch over what is owed an answer (_rth_guard_run), while anything is
+        _rth_own_ask = False        # the harness's own response.create went out, and its response has not begun
+        _rth_results_owed = False   # a result came while a response begun before it was under way: asked for at its end
+        _rth_began = 0              # how many responses have begun on the call
+        _rth_late = None            # the call id of a result Pipecat sends as a message (_send_message_item), while it does
+
+        def _rth_owe(self, item_id: str, kind: str, ms: int | None = None) -> None:
+            owed[item_id] = {"kind": kind, "ms": ms, "acked": None}
+
+        def rth_tool_ms(self, tool_call_id, ms: int) -> None:
+            """How long the model's call ran (run_call's run_tool), for its result's log line."""
+            tool_ms[str(tool_call_id)] = ms
+
+        def rth_unanswered(self) -> int:
+            """The results (the model's own, an operator's) still owed an answer: at the call's end, never answered."""
+            return sum(1 for o in owed.values() if o["kind"] != "typed")
+
+        def rth_stop_guard(self) -> None:
+            guard, self._rth_guard = self._rth_guard, None
+            if guard is not None and not guard.done():
+                guard.cancel()
+
+        def _rth_acked(self, item_id: str) -> None:
+            o = owed.get(item_id)
+            if o is not None and o["acked"] is None:
+                o["acked"] = now()
+                self._rth_watch()
+
+        def _rth_took_in(self, evt) -> None:
+            """A response begins: it takes in everything owed an answer that the provider had before (`acked`), and is that
+            answer. Whose response it is: the harness's own ask (`rth`), or any other (`response`: Pipecat's ask, the
+            provider's own on the caller's turn)."""
+            by = "rth" if self._rth_own_ask else "response"
+            self._rth_own_ask, self._rth_turn_until = False, 0.0
+            self._rth_began += 1
+            t = now()
+            took = [(k, o) for k, o in owed.items() if o["acked"] is not None]
+            for k, o in took:
+                del owed[k]
+                if o["kind"] == "model":
+                    logs.line("INFO", f"call.tool_result sid={self._rth_sid} ms={o['ms'] if o['ms'] is not None else '-'} "
+                                      f"answered_by={by} wait_ms={round((t - o['acked']) * 1000)}")
+            mine = sum(1 for _, o in took if o["kind"] == "model")
+            if by == "rth" and mine and self._rth_on_answered is not None:
+                self._rth_on_answered(mine)
+
+        def _rth_hold(self, t: float) -> bool:
+            """Whether the caller's own turn may still bring the response: they are speaking (for at most SPEECH_MAX_S), or
+            their speech stopped or a response was cut off less than TURN_CHANCE_S ago. Whether the caller is speaking is
+            the provider's word only (speech_started, speech_stopped), never Pipecat's aggregators': after a barge-in the
+            assistant aggregator can go on taking the caller for speaking, and an extra interruption frame drops its ask
+            (Pipecat 1.19.0, llm_response_universal.py, LLMAssistantAggregator._handle_interruptions and the
+            UserStarted/UserStoppedSpeakingFrame branches of process_frame), so neither may hold the answer here."""
+            if self._rth_speech_at is not None and t - self._rth_speech_at < SPEECH_MAX_S:
+                return True
+            return t < self._rth_turn_until
+
+        def _rth_idle(self, t: float) -> bool:
+            """No response is under way or being cut off, the model's audio has played, the connection can take a request,
+            and the caller's own turn has had its chance."""
+            bot = self._rth_bot_speaking is not None and t - self._rth_bot_speaking < SPEECH_MAX_S
+            return not (getattr(self, "_response_active", False) or self._rth_cut or bot
+                        or not self._rth_can_send() or self._rth_hold(t))
+
+        def _rth_watch(self) -> None:
+            if (self._rth_guard is None or self._rth_guard.done()) and any(o["acked"] is not None for o in owed.values()):
+                self._rth_guard = asyncio.get_running_loop().create_task(self._rth_guard_run())
+
+        async def _rth_guard_run(self) -> None:
+            """The guarantee that every tool result gets an answer. Pipecat asks for the answer to a result of the model's
+            own call through its assistant aggregator, which can lose the ask (each way is named where it is handled):
+
+            - the aggregator holds its ask while the caller speaks, until its next result: a start of speech that comes to
+              nothing (no turn, no response) leaves the result unanswered;
+            - Pipecat clears an ask it holds behind a response when the caller starts to speak (speech_started), betting that
+              their turn brings the next response;
+            - in realtime mode, the aggregator's ask deferred while the model's audio plays is cleared by the next response's
+              start (LLMFullResponseStartFrame), also when that response began before the result was in and never read it
+              (Pipecat 1.19.0, llm_response_universal.py, the LLMFullResponseStartFrame branch of process_frame: re-check
+              this on an upgrade).
+
+            So while anything the provider has is still owed an answer, and the call has been idle (_rth_idle) for
+            ANSWER_GRACE_S, the harness asks for the answer itself; at most ANSWER_ASKS times for answers that never begin.
+            Another call of the model's still running holds nothing: on this wire Pipecat runs each call on its own and
+            answers each result as it comes, and so does this."""
+            idle_since, asks, began = None, 0, self._rth_began
+            while any(o["acked"] is not None for o in owed.values()):
+                if self._rth_over is not None and self._rth_over.is_set():
+                    return
+                t = now()
+                if self._rth_began != began:
+                    asks, began = 0, self._rth_began
+                if not self._rth_idle(t):
+                    idle_since = None
+                else:
+                    idle_since = t if idle_since is None else idle_since
+                    oldest = min(o["acked"] for o in owed.values() if o["acked"] is not None)
+                    if t - idle_since >= ANSWER_GRACE_S and t - oldest >= ANSWER_GRACE_S:
+                        if asks >= ANSWER_ASKS:
+                            logs.line("WARNING", f"call.answer_unasked sid={self._rth_sid} asks={asks}")
+                            return
+                        asks += 1
+                        logs.line("INFO", f"call.answer_asked sid={self._rth_sid} owed={sum(1 for o in owed.values() if o['acked'] is not None)}")
+                        await self._rth_ask_answer()
+                        idle_since = None
+                await asyncio.sleep(ANSWER_TICK_S)
+
+        async def process_frame(self, frame, direction):
+            # The model's audio still playing holds the harness's own ask (Pipecat's assistant aggregator asks when it
+            # ends), for at most SPEECH_MAX_S: a stop that never comes holds nothing for ever, and an ask while the audio
+            # plays only puts the answer after it
+            if isinstance(frame, BotStartedSpeakingFrame):
+                self._rth_bot_speaking = now()
+            elif isinstance(frame, BotStoppedSpeakingFrame):
+                self._rth_bot_speaking = None
+            await super().process_frame(frame, direction)
+
+        async def _handle_evt_speech_started(self, evt):
+            self._rth_speech_at = now()
+            await super()._handle_evt_speech_started(evt)
+
+        async def _handle_evt_speech_stopped(self, evt):
+            self._rth_speech_at, self._rth_turn_until = None, now() + TURN_CHANCE_S
+            await super()._handle_evt_speech_stopped(evt)
 
         async def _send_user_audio(self, frame):
             # Pipecat sends it on whatever connection there is, and drops it while there is none (a replacement): it is
@@ -740,6 +899,11 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                     self._rth_setups = self._rth_setups | {create.event_id}      # refused, the model would not know what came before
                     await self.send_client_event(create)
             await super()._handle_evt_session_updated(evt)
+            carried = [o for o in owed.values() if o.pop("carried", False) and o["acked"] is None]
+            for o in carried:
+                o["acked"] = now()              # what was owed an answer on the old connection is in this one's seed
+            if carried:
+                self._rth_watch()
             if self._rth_audio is not None and self._rth_audio.frames:
                 await self._rth_audio.flush(super()._send_user_audio)       # what the caller said while it was not set up
             if self._rth_greet:
@@ -760,6 +924,10 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 self._context = context
                 self._llm_needs_conversation_setup = False
                 await self._process_completed_function_calls(send_new_results=False)
+                # Unless it is the assistant aggregator asking for the answer to a tool's result (upstream): a fast tool's
+                # result can come before the caller's turn has given the service any context, and that ask was lost here
+                if direction == FrameDirection.UPSTREAM and getattr(self, "_results_awaiting_response", False):
+                    await self._create_response()
                 return
             await super()._handle_context(context, direction)
 
@@ -797,6 +965,14 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 return True
             if getattr(err, "code", None) == "response_cancel_not_active":
                 return True                   # the response ended as it was cancelled (rth_cancel_response)
+            if self._rth_own_ask and getattr(err, "event_id", None) and err.event_id == self._rth_ask_id:
+                # the harness's own ask for an answer was refused: one already under way (the caller's turn came at the
+                # same moment) is the answer; otherwise no response.done follows, and the watch asks again
+                self._rth_own_ask = False
+                if getattr(err, "code", None) != "conversation_already_has_active_response":
+                    self._response_active = False
+                logs.line("WARNING", f"call.answer_ask_refused sid={self._rth_sid} code={logs.code(getattr(err, 'code', None))}")
+                return True
             code = getattr(err, "code", None) or getattr(err, "type", None)
             message, param = str(getattr(err, "message", None) or ""), getattr(err, "param", None)
             if getattr(err, "event_id", None) in self._rth_setups or str(param or "").startswith("session."):
@@ -849,6 +1025,10 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             if self._rth_window is not None:
                 self._rth_window.restart()      # a new provider session: none of the old one's items, the window kept
             self._rth_placed, self._rth_drops, self._rth_refit, self._rth_once = frozenset(), frozenset(), False, False
+            # what is owed an answer goes to the new connection in its seed, and is owed an answer there (session.updated)
+            for o in owed.values():
+                o["acked"], o["carried"] = None, True
+            self._rth_results_owed, self._rth_own_ask, self._rth_speech_at, self._rth_turn_until = False, False, None, 0.0
             await self._disconnect()
             self._llm_needs_conversation_setup = False          # seeded as items, not Pipecat's packed message
             await self._connect()
@@ -905,6 +1085,9 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 again.cancel()
 
         async def _handle_evt_response_created(self, evt):
+            self._rth_took_in(evt)
+            logs.line("INFO", f"call.response sid={self._rth_sid} id={logs.code(evt.response.id)} event=created "
+                              f"status={logs.code(evt.response.status)} output_items={len(evt.response.output or [])}")
             unanswered.clear()                  # it takes in everything put in before it
             self._rth_stop_waiting()            # and what an answer is still owed to
             if self._rth_window is not None:
@@ -949,17 +1132,65 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             result the provider would not take left the model to answer without one. Here the provider has it first, and one
             it will not take is replaced, under the same call, by a short one that says so."""
             self._open_function_calls.discard(tool_call_id)
+            ms = tool_ms.pop(str(tool_call_id), None)
 
             def output(text) -> ev.ConversationItem:
-                return ev.ConversationItem(type="function_call_output", call_id=tool_call_id, output=text)
+                item = ev.ConversationItem(type="function_call_output", call_id=tool_call_id, output=text)
+                self._rth_owe(item.id, "model", ms)
+                return item
+            item = output(result)
             try:
                 try:
-                    await self._rth_put(output(result))
+                    waiting = await self._rth_put(item)
                 except TextRefused as r:
-                    await self._rth_put(output(json.dumps({"error": "refused", "detail": f"The result did not reach you. {r}"},
-                                                          ensure_ascii=False)))
-            except (NotReady, TextRefused):
-                return              # the connection went: the new one is told the conversation as text
+                    owed.pop(item.id, None)
+                    item = output(json.dumps({"error": "refused", "detail": f"The result did not reach you. {r}"},
+                                             ensure_ascii=False))
+                    waiting = await self._rth_put(item)
+            except NotReady:
+                if item.id in owed:
+                    owed[item.id]["carried"] = True     # the connection went: the new one is told it in its seed
+                return
+            except TextRefused:
+                owed.pop(item.id, None)                 # nothing of it reached the model
+                return
+            # A response begun before the provider had it is under way: that one never reads it. Pipecat's assistant
+            # aggregator asks for the answer, but defers its ask while the model's audio plays, and in realtime mode the
+            # next response's start (LLMFullResponseStartFrame) clears that deferred ask, also when that response began
+            # before the result was in (Pipecat 1.19.0, llm_response_universal.py, the LLMFullResponseStartFrame branch of
+            # process_frame: re-check on an upgrade). So the answer is asked for at that response's end, here, if the
+            # result is still unanswered then (_handle_evt_response_done)
+            if waiting and getattr(self, "_response_active", False):
+                self._rth_results_owed = True
+
+        async def _handle_function_call_result(self, frame):
+            # A final result for a call the provider no longer waits on (its connection was replaced while the call ran)
+            # goes in as a message, which Pipecat sends without waiting to hear the provider has it: it is put here
+            # instead (_send_message_item), and owed an answer as any result
+            final = frame.properties.is_final if frame.properties else True
+            late = final and frame.tool_call_id not in self._open_function_calls
+            self._rth_late = str(frame.tool_call_id) if late else None
+            try:
+                await super()._handle_function_call_result(frame)
+            finally:
+                self._rth_late = None
+
+        async def _send_message_item(self, text: str, role: str = "system"):
+            late, self._rth_late = self._rth_late, None
+            if late is None:
+                await super()._send_message_item(text, role)
+                return
+            item = ev.ConversationItem(type="message", role=role,  # type: ignore[arg-type]
+                                       content=[ev.ItemContent(type="output_text" if role == "assistant" else "input_text",
+                                                               text=text)])
+            self._rth_owe(item.id, "model", tool_ms.pop(late, None))
+            try:
+                if await self._rth_put(item) and getattr(self, "_response_active", False):
+                    self._rth_results_owed = True
+            except NotReady:
+                owed[item.id]["carried"] = True
+            except TextRefused:
+                owed.pop(item.id, None)
 
         async def rth_send_text(self, text: str) -> None:
             """Words the caller typed: a user message in the conversation, then the model's answer to it. Pipecat's own
@@ -969,13 +1200,18 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             the connection goes before the provider says it has them."""
             if not await hold_until(self._rth_can_send, self._rth_over):
                 raise NotReady
-            owed, self._rth_taken_over = self._rth_taken_over, False
+            taken, self._rth_taken_over = self._rth_taken_over, False
+            item = ev.ConversationItem(type="message", role="user", content=[ev.ItemContent(type="input_text", text=text)])
+            self._rth_owe(item.id, "typed")
             try:
-                waiting = await self._rth_put(ev.ConversationItem(type="message", role="user",
-                                                                  content=[ev.ItemContent(type="input_text", text=text)]))
+                waiting = await self._rth_put(item)
             except TextRefused:
-                if owed:
+                owed.pop(item.id, None)
+                if taken:
                     await self._rth_ask_answer()
+                raise
+            except NotReady:
+                owed.pop(item.id, None)             # not delivered: the record counts it
                 raise
             if not waiting:
                 return
@@ -1004,8 +1240,15 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             if not await hold_until(self._rth_can_send, self._rth_over):
                 raise NotReady
             call_id = "rth_res_" + secrets.token_hex(8)
-            waiting = await self._rth_put(ev.ConversationItem(type="function_call", call_id=call_id, name=name, arguments=arguments),
-                                          ev.ConversationItem(type="function_call_output", call_id=call_id, output=text))
+            out = ev.ConversationItem(type="function_call_output", call_id=call_id, output=text)
+            if respond:
+                self._rth_owe(out.id, "operator")
+            try:
+                waiting = await self._rth_put(ev.ConversationItem(type="function_call", call_id=call_id, name=name,
+                                                                  arguments=arguments), out)
+            except (NotReady, TextRefused):
+                owed.pop(out.id, None)
+                raise
             if respond and waiting:
                 await self._rth_ask_answer()
             return call_id
@@ -1017,7 +1260,10 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             and made at that end unless a response begun meanwhile took in what it was for (_handle_evt_response_done)."""
             if self._context is None and getattr(self, "_rth_context", None) is not None:
                 self._context = self._rth_context
+            under_way = getattr(self, "_response_active", False)
             await self._create_response()
+            if not under_way and getattr(self, "_response_active", False):
+                self._rth_own_ask = True        # its response, when it begins, is the harness's own (_rth_took_in)
             if getattr(self, "_response_create_owed", False):
                 self._rth_answer_owed = True
 
@@ -1046,12 +1292,21 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             # it, so Pipecat, which tracks every function call item it is told of, is not told of it.
             if answered(evt.item.id, ""):
                 unanswered.add(evt.item.id)         # a response begun while it was on its way did not have it
+                self._rth_acked(evt.item.id)
             if evt.item.type == "function_call" and self._messages_added_manually.pop(evt.item.id, None):
                 return
             await super()._handle_evt_conversation_item_added(evt)
 
         async def _handle_evt_response_done(self, evt):
-            owed = getattr(self, "_rth_typed_owed", False) or self._rth_answer_owed
+            answer_owed = getattr(self, "_rth_typed_owed", False) or self._rth_answer_owed
+            logs.line("INFO", f"call.response sid={self._rth_sid} id={logs.code(evt.response.id)} event=done "
+                              f"status={logs.code(evt.response.status)} output_items={len(evt.response.output or [])}")
+            if self._rth_cut:
+                self._rth_turn_until = now() + TURN_CHANCE_S       # cut off: the caller's own turn comes first
+            # a result that came while this response was under way, having begun before it, and that no response since
+            # has taken in (_send_tool_result)
+            results = self._rth_results_owed and any(o["acked"] is not None and o["kind"] == "model" for o in owed.values())
+            self._rth_results_owed = False
             self._rth_cut = False
             wait = self._rth_room_in(evt.response)
             failed = (evt.response.status_details or {}).get("error") if evt.response.status == "failed" else None
@@ -1100,10 +1355,12 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 self._rth_stop_waiting()
                 self._rth_again = asyncio.get_running_loop().create_task(self._rth_when_there_is_room(wait))
                 return
-            if owed:
+            if answer_owed or results:
                 self._rth_typed_owed = self._rth_answer_owed = False
-                if not getattr(self, "_response_active", False):     # Pipecat made none for a tool's result
-                    await self._create_response()
+                # Pipecat made none for a tool's result. A result's answer waits for the caller's own turn when they are
+                # speaking or have just stopped, or this response was cut off: the watch asks once it has had its chance
+                if not getattr(self, "_response_active", False) and (answer_owed or not self._rth_hold(now())):
+                    await self._rth_ask_answer()
     return Seeded
 
 
@@ -1472,13 +1729,18 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         record.held = getattr(llm, "rth_busy", None)
         llm._rth_on_failed = record.answer_failed
         llm._rth_on_dropped = record.dropped            # drop_oldest: each drop of the oldest of the conversation
+        llm._rth_on_answered = record.harness_answered  # every tool result gets an answer: the ones the harness asked for
         llm._rth_on_brain_usage, llm._rth_on_voice_seconds = record.brain_usage, record.voice_seconds     # GPT-Live's two
 
         async def run_tool(params) -> None:
+            started = time.monotonic()
             if questions is not None and params.function_name == ask.TOOL_NAME:
-                await params.result_callback(show_question(dict(params.arguments or {})))
-                return
-            out = await executor.call(params.function_name, dict(params.arguments or {}), llm.rth_call_id(params.tool_call_id))
+                out = show_question(dict(params.arguments or {}))
+            else:
+                out = await executor.call(params.function_name, dict(params.arguments or {}),
+                                          llm.rth_call_id(params.tool_call_id))
+            if hasattr(llm, "rth_tool_ms"):
+                llm.rth_tool_ms(params.tool_call_id, round((time.monotonic() - started) * 1000))
             await params.result_callback(out)
 
         def show_question(args: dict) -> dict:
@@ -1663,6 +1925,11 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             await asyncio.gather(*pending, return_exceptions=True)
         if llm is not None and hasattr(llm, "rth_held_audio_ms"):
             record.undelivered["audio_ms"] += round(llm.rth_held_audio_ms())
+        if llm is not None and hasattr(llm, "rth_unanswered"):
+            llm.rth_stop_guard()
+            left = llm.rth_unanswered()
+            if left:
+                logs.line("WARNING", f"call.tool_result_unanswered sid={record.session_id} count={left}")
         if record.current is not None:
             record.end_turn("cancelled")
         for c in list(opened):
