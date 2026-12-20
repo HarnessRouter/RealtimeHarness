@@ -136,8 +136,8 @@ follows one call from the realtime checks: the caller asks about the weather in 
    backend and to the device with one gapless `sequence_number`.
 
 **The call ends** when the device hangs up, the backend cancels, the call reaches `max_call_minutes`, the device
-does not come back within 20 seconds, the provider cannot be reconnected, or the model's context is full and the
-harness lets nothing be dropped (`when_context_is_full`, below). The terminal event, `realtime.session.ended`, says
+does not come back within 20 seconds, the provider cannot be reconnected, or the model's context is full and nothing
+more of it may be dropped (`when_context_is_full`, below). The terminal event, `realtime.session.ended`, says
 which. The session stays readable, and a text turn can continue from it.
 
 <details>
@@ -207,7 +207,7 @@ Where a limit is real, it is refused loudly, with its number:
 | A question's arguments (`ask_user`) | 1,000,000 characters | The tool is refused, and the model is told the number. |
 | A task result's `arguments` (`POST /v1/sessions/{id}/items`) | 1,000,000 characters | `422` on `arguments`, with the limit and the request's own length. |
 | A GPT-Live voice's start | 128 messages, 8,192 tokens | The voice starts with the latest that fit; the brain has all of it. The log says how many. |
-| The model's context | the provider's | By default the call ends with `context_full` ([when_context_is_full](#when-the-models-context-is-full)). |
+| The model's context | the provider's, or `context_window_tokens` | By default the call ends with `context_full`. On `drop_oldest` the harness drops the oldest of the conversation, never what the call was placed with, and each drop is a `realtime.context.dropped` event ([when_context_is_full](#when-the-models-context-is-full)). |
 | A finished session an operator's text turn placed | 86,400 seconds, 100,000 sessions | Settable (`RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX`). A request for a dropped one gets `410 session_expired`. |
 | A call | `max_call_minutes` | The call ends with `budget`. |
 | A provider connection that drops | 2 replacements (8 resumes on Gemini) | The call ends with `provider_closed`. |
@@ -297,7 +297,8 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   - Its first words of the answer come 0.55 to 0.85 s after the brain's answer reaches it.
   - From the caller stopping to the answer, about 3.5 to 4.4 s, most of it the brain: a faster brain answers
     sooner.
-- **A long conversation**, or a long `input` on the call, is the brain's whole. A GPT-Live session starts with at most
+- **A long conversation**, or a long `input` on the call, is the brain's whole (on `drop_oldest` with a window, the brain's
+  oldest go first, never the `input`: [when the model's context is full](#when-the-models-context-is-full)). A GPT-Live session starts with at most
   128 messages and 8,192 tokens (`o200k_base`), so the voice gets the latest of the conversation, filled to both. A
   message the start holds only in part is split where a token begins, and its latest part goes in as it was written.
   The voice hands over what it does not have. With the `tokens` extra (`pip install "realtime-harness[tokens]"`, which
@@ -412,6 +413,9 @@ default_model: gpt-realtime-2.1 # a call that names no model runs this one; the 
 tool_timeout_seconds: 10        # default 10
 max_call_minutes: 20            # default 30; the call ends with reason "budget"
 when_context_is_full: end_call  # default end_call; or drop_oldest (below)
+context_window_tokens: 0        # drop_oldest: the model's context window, as you state it; 0 or left out: not given
+context_reserve_percent: 20     # drop_oldest: dropping starts once a read passes the window less this share
+context_target_percent: 60      # drop_oldest: and goes on until the conversation is about this share of the window
 transcription_model: ""         # the provider's model that transcribes the caller; empty: the provider's default
 languages: [en-US]              # what callers speak (BCP-47), the most likely first; left out, detected per line
 brain_model: gpt-5.5            # GPT-Live only: the model it hands the reasoning to, with the tools
@@ -437,6 +441,9 @@ mcp_servers:
 | `tool_timeout_seconds` | `10` | How long a tool may take. |
 | `max_call_minutes` | `30` | The call ends with reason `budget` after this long. |
 | `when_context_is_full` | `end_call` | What a call does when the model's context fills. `end_call` or `drop_oldest`; anything else is refused. |
+| `context_window_tokens` | `0` (not given) | The model's context window in tokens, as you state it: the harness has no number of its own for any model. Read by `drop_oldest` only. A whole number; `0` or left out is not given; anything else (negative, a fraction, a string, `true`) is refused. On a GPT-Live call it is the brain model's window. |
+| `context_reserve_percent` | `20` | `drop_oldest` with a window: dropping starts once what the model read for an answer passes the window less this share. A whole number from 1 to 99; `0` or left out is the default. |
+| `context_target_percent` | `60` | `drop_oldest`: dropping goes on until the conversation is about this share of the window. A whole number from 1 to 99, at most 100 less `context_reserve_percent`; `0` or left out is the default. |
 | `transcription_model`, `languages` | empty | Who transcribes the caller, and in which languages. |
 | `brain_model`, `brain_api`, `brain_reasoning_effort` | empty, `responses`, `low` | GPT-Live's brain. |
 | `ask_user` | `false` | The model may put a question on the caller's screen. |
@@ -444,21 +451,50 @@ mcp_servers:
 
 #### When the model's context is full
 
-A long call can fill the model's context. `when_context_is_full` says what happens then.
+A long call can fill the model's context. `when_context_is_full` says what happens then. Either way the provider is
+never asked to drop anything: on the OpenAI wire the session's `truncation` is always `disabled`. A provider's own
+truncation drops the oldest items first, and the oldest are what the call was placed with (its `input`), so it would
+drop those first and tell nobody.
 
-- `end_call` (the default): the provider is asked to drop nothing. On the OpenAI wire the session's `truncation` is
-  `disabled`; on Gemini Live there is no context window compression. When the provider says the conversation is
-  longer than the model can read, the call ends with reason `context_full`. The caller gets an `error` event with
-  code `context_full` and the provider's words. The session's record has `context_full`: the provider's code, its
-  words, and `limit_tokens` when its words name its limit.
-- `drop_oldest`: the provider may drop the oldest of the conversation to go on, as before 0.4.8. On the OpenAI wire
-  `truncation` is `auto`; on Gemini Live a sliding window compresses the context. The session's record says
-  `when_context_is_full: drop_oldest`, so it is clear the model may not have seen all of it.
+- `end_call` (the default): nothing is dropped. On Gemini Live there is no context window compression. When the provider
+  says the conversation is longer than the model can read, the call ends with reason `context_full`. The caller gets an
+  `error` event with code `context_full` and the provider's words. The session's record has `context_full`: the
+  provider's code, its words, and `limit_tokens` when its words name its limit.
+- `drop_oldest`: the harness drops the oldest of the conversation to go on, and never what the call was placed with.
+  On the OpenAI wire it knows every item of the provider's conversation by its id:
+  - **Kept, always, in place:** the messages the call was placed with (its `input`, and the earlier conversation of a
+    session it continues). They are never deleted and never sent again, so they stay where the call was set up with them.
+    A replacement connection starts from them too.
+  - **What may go, oldest first:** what the caller said or typed, the model's answers, function calls with their outputs
+    (always together), and the tasks' results put into the call. Never the latest exchange (from the caller's last words,
+    or the last result put in, to the end), and never an item of the answer under way.
+  - **When:** each answer's `usage.input_tokens` is what the model read for it. With `context_window_tokens` given, once
+    that passes the window less `context_reserve_percent` (20%: room for the next answer's own reading and writing), the
+    oldest are deleted (`conversation.item.delete`) before the next answer, until the estimate is at most
+    `context_target_percent` of the window (60%: well below where dropping starts, so drops are few, each larger, as each
+    one makes the provider read the rest of the conversation again, uncached). A text is counted in `o200k_base` tokens
+    (exact with the `tokens` extra); audio is counted only by the provider, from its usage.
+  - **When the provider refuses an answer for a full context** (with or without a window given), the harness drops the
+    oldest to the target and asks for that answer again, once. A refusal that names the model's limit gives the window
+    for the rest of the call. With nothing it may drop (what the call was placed with fills the model alone), or when the
+    answer asked for again is refused too, the call ends with `context_full`, as on `end_call`, with the provider's words.
+  - **Nothing is silent:** each drop is a `realtime.context.dropped` event {context, trigger (`proactive` or `refused`),
+    items, freed_tokens_est, window_tokens, window_from (`harness`, `provider` or `none`), read_tokens, estimate_tokens,
+    placed_items}, kept in the session's `context_dropped`, and a `call.context_dropped` log line with the same numbers.
+    The record's turns keep everything that was said: only the model no longer has it.
 
+**Gemini Live** has no way to delete an item: on `drop_oldest` the provider's sliding window compresses the context, as in
+0.4.8. It keeps the latest of the conversation, cut at the start of a caller's turn, and the system instruction; the
+messages the call was placed with go to Gemini as the conversation's first turns, so the sliding window drops them first.
 Without compression, Gemini Live ends a session at its own context and length limits: an audio-only session lasts
-15 minutes, by the Live API's own account (not measured here). So a Gemini call longer than that needs `drop_oldest`. GPT-Live has no such setting: its voice manages its
-own context, and its brain is never asked to drop anything (a text it has no room for is refused and told, as
-before). A typed turn (`POST /v1/responses`) is always read whole or fails with the provider's reason.
+15 minutes, by the Live API's own account (not measured here). So a Gemini call longer than that needs `drop_oldest`.
+
+**GPT-Live**: the voice manages its own context (the provider compacts it), and its wire has no way to delete or
+truncate anything. The brain's input is built by the harness, whole for every request, so `drop_oldest` applies there:
+with `context_window_tokens` (the brain model's window) the oldest of the brain's conversation are taken out before a
+request that would pass the window less the reserve, never the messages the call was placed with, and a request refused
+for a full context drops and is asked again, once. When nothing more may go, a text the brain has no room for is refused
+and told, as before. A typed turn (`POST /v1/responses`) is always read whole or fails with the provider's reason.
 
 ### The server
 
@@ -485,12 +521,14 @@ counts, codes and reasons:
 
 | Line | What it says |
 |---|---|
-| `call.setup` | The harness, the model, the size of the instructions (`instructions_chars`, `instructions_tokens_est`), the number of tools, the earlier messages the call starts from, `greet` and `when_context_is_full`. |
+| `call.setup` | The harness, the model, the size of the instructions (`instructions_chars`, `instructions_tokens_est`), the number of tools, the earlier messages the call starts from, `greet`, `when_context_is_full` and `context_window_tokens`. |
 | `call.sent` | What went to the provider to set the session up: `event=session.update` (OpenAI wire) with the instructions' size and the tools, or `event=session.start` (GPT-Live) with the instructions' size, the input items and their size, and the delegation. |
 | `call.accepted` | The provider took it: `event=session.updated` or `event=session.started`. |
 | `call.refused` | The provider refused the set-up, with its `code` and the field it named (`param`). The call ends with `session_refused`. |
 | `call.item_refused`, `call.provider_error` | A request later in the call that the provider would not take, with its `code` and `param`. |
-| `call.context_full` | The provider said the conversation is longer than the model can read, with its `code`. On `end_call` the call ends with `context_full`. |
+| `call.context_full` | The provider said the conversation is longer than the model can read, with its `code` (and `context=brain` for a GPT-Live call's brain). On `end_call` the call ends with `context_full`. |
+| `call.context_dropped` | `drop_oldest` dropped the oldest of the model's conversation: `context` (`realtime` or `brain`), `trigger` (`proactive` or `refused`), `items`, `freed_tokens_est`, `window_tokens`, `window_from`, `read_tokens`, `estimate_tokens`, `placed_items`. |
+| `call.drop_refused` | The provider would not delete an item the harness dropped, with its `code` and `param`. The call goes on. |
 | `call.ended` | The reason, the minutes, the turns, the transport, the usage numbers, and what never reached the model because the call ended first: `undelivered_typed`, `undelivered_results`, `dropped_audio_ms`. |
 
 `tokens_est` is the exact `o200k_base` count when the `tokens` extra is installed (the `serve token_count=exact` line
@@ -631,7 +669,7 @@ server no longer holds. Neither has a limit of the harness's: a turn whose input
 | `WS /v1/realtime/connect?token=…` | A WebSocket call's device. Binary messages are PCM16 mono audio at 24 kHz, both ways. Text messages are JSON events; the first is `realtime.session.resume_token`. |
 | `POST /v1/realtime/connect?token=…` | A WebRTC call's device, the WHIP pattern: the SDP offer in (`application/sdp`), the answer out (`201`, with the device's resume token in `UHP-Resume-Token`). Audio is Opus; the device opens a data channel named `uhp`, which carries the same events both ways. The token may also come as `Authorization: Bearer`. |
 | `GET /v1/sessions/{id}/events` | The call's events (SSE), with one `sequence_number` from 0 across the whole call, ending with `realtime.session.ended`. |
-| `GET /v1/sessions/{id}` | The session: its status, its turns as UHP responses, the call's whole `usage` and `ended_reason`, `when_context_is_full`, `context_full` and `undelivered`. |
+| `GET /v1/sessions/{id}` | The session: its status, its turns as UHP responses, the call's whole `usage` and `ended_reason`, `when_context_is_full`, `context_full`, `context_dropped` (each drop of `drop_oldest`) and `undelivered`. |
 | `POST /v1/sessions/{id}/cancel` | Hangs up. The session and its turns stay readable. |
 | `POST /v1/sessions/{id}/items` | An operator key only: puts a task's result into the live call, as a tool's data, and the model answers it ([above](#a-tasks-result-into-a-live-call)). |
 
@@ -643,10 +681,12 @@ words as the provider transcribes them, on the message `.done` then names) and `
 `realtime.task.started` {task_id, name, call_id} (a tool started a task that goes on beside the call),
 `realtime.tool_result.delivered` {call_id, name, chars, and task_id and status when the operator named the task} (a task's
 result the operator put into the call), `realtime.tool_result.refused` {call_id, name, code, message} (the model's provider
-did not take it after all), `realtime.input_text.refused` {code, message} (nor words the caller typed), and
+did not take it after all), `realtime.input_text.refused` {code, message} (nor words the caller typed),
+`realtime.context.dropped` {context, trigger, items, freed_tokens_est, window_tokens, window_from, read_tokens,
+estimate_tokens, placed_items} (`drop_oldest` dropped the oldest of the model's conversation), and
 `realtime.session.ended` with its `reason`: `hangup`, `budget`, `device_lost`, `provider_closed`, `session_refused`
 (the model's provider refused the call's set-up, its instructions, tools or settings; an `error` event before it has the
-provider's reason), `context_full` (the model's context is full and the harness lets nothing be dropped; an `error`
+provider's reason), `context_full` (the model's context is full and nothing more of it may be dropped; an `error`
 event before it has the provider's words) or `error`, and `undelivered` {typed, results, audio_ms}: what never reached
 the model because the call ended first. The device also gets `realtime.output_audio.cleared` when the model is cut off, so it drops the audio it has not
 played.
