@@ -85,6 +85,7 @@ def test_a_barge_in_cancels_the_turn_and_the_next_words_open_another():
 def test_the_device_narrows_a_call_and_never_widens_it():
     async def go():
         from realtime_harness.call import _gate_class
+        from realtime_harness.device import in_stream_mute
         seen = []
         s = DeviceSerializer(seen.append)
         frames = await s.deserialize(b"\x01\x00" * 2400)
@@ -92,10 +93,12 @@ def test_the_device_narrows_a_call_and_never_widens_it():
         frame = frames[0]
         assert frame.sample_rate == 24000 and frame.num_channels == 1
         assert await s.deserialize(b"") == []
-        assert await s.deserialize(json.dumps({"type": "realtime.input.mute"})) == []   # an event is no frame
-        await s.deserialize(json.dumps({"type": "session.update", "session": {"instructions": "x"}}))
+        # the mute goes with the audio, to the gate (device.in_stream_mute); the rest is an event, and no frame
+        mark = await s.deserialize(json.dumps({"type": "realtime.input.mute"}))
+        assert [type(m) for m in mark] == [in_stream_mute()] and mark[0].muted
+        assert await s.deserialize(json.dumps({"type": "session.update", "session": {"instructions": "x"}})) == []
         await s.deserialize("not json")
-        assert [e.get("type") for e in seen] == ["realtime.input.mute", "session.update", None]
+        assert [e.get("type") for e in seen] == ["session.update", None]
         gate = _gate_class()()
         assert gate.passes(frame)
         gate.muted = True

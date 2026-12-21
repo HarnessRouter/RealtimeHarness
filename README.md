@@ -190,10 +190,20 @@ releases the dropped connection at once, opens a new one from what was said so f
 
 **Nothing waits on a timer.** Words the caller types, a task's result and the caller's audio that come while the
 provider's session is not ready (the call is starting, or its connection is being resumed or replaced) wait for it
-for as long as the call lasts, and go in when it is ready. Audio is held whole and sent in order. An item whose
-connection goes before the provider says it has it goes in again on the next one. If the call ends first, the
-session's `undelivered` counts what never reached the model: `typed` (messages), `results` and `audio_ms`. The
-`realtime.session.ended` event carries the same counts, and so does the `call.ended` log line.
+for as long as the call lasts, and go in when it is ready. Audio is held in order and sent before anything the caller
+says after. Since 0.4.16 at most two minutes of it are held, the latest: past that the oldest goes, to the sample, and
+is counted. An item whose connection goes before the provider says it has it goes in again on the next one. If the call
+ends first, the session's `undelivered` counts what never reached the model: `typed` (messages), `results` and
+`audio_ms`. The `realtime.session.ended` event carries the same counts, and so does the `call.ended` log line.
+
+**A call placed to wake a conversation hears what woke it** (0.4.16). A device that is on a new call speaks at once, while
+the call is still opening its tool servers and its provider session. All it sends waits for the call, and its mute and
+unmute take effect where they came among its audio; the latest of them is the one in force. Until 0.4.15 a device that
+muted as it joined (its microphone off) and unmuted right after, before the call ran, left the whole call muted: the
+model heard none of what the caller said. And a hold-to-talk sentence that was let go of before the call was ready was
+lost to the mute that ended it, as was the end of what a device sent all at once just before a mute (a page that holds
+the person's words until the call is live). All of it now reaches the model whole and in order, before what is said
+after it.
 
 ## Every tool result gets an answer
 
@@ -252,11 +262,13 @@ Where a limit is real, it is refused loudly, with its number:
 | A finished session an operator's text turn placed | 86,400 seconds, 100,000 sessions | Settable (`RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX`). A request for a dropped one gets `410 session_expired`. |
 | A call | `max_call_minutes` | The call ends with `budget`. |
 | A provider connection that drops | 2 replacements (8 resumes on Gemini) | The call ends with `provider_closed`. |
+| The caller's audio held for a provider session that is not ready | 120 seconds, the latest | The oldest goes, and is counted in `undelivered.audio_ms` (0.4.16). |
+| The caller's audio in one message to the provider | 1 second | A longer device message goes as consecutive pieces, in order (0.4.16). |
 | A device that drops | 20 seconds | The call ends with `device_lost`. |
 | A harness's `languages` | 32 codes, 512 characters, 35 per code | The harness is refused. |
 
-What is held while the provider is not ready, and is still held when the call ends, is counted in the session's
-`undelivered`. A message over 20,000 characters goes to the OpenAI wire as consecutive parts, never shortened. The log
+What is held while the provider is not ready, and is still held when the call ends or went to make room, is counted in the
+session's `undelivered`. A message over 20,000 characters goes to the OpenAI wire as consecutive parts, never shortened. The log
 is the one place that holds no text: sizes and codes only ([the log](#the-log)).
 
 ## In HarnessRouter
@@ -720,16 +732,23 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   that comes sooner waits for its turn and is never refused for it. One that comes while the device is away or the
   provider's connection is being replaced waits for it, for as long as the call lasts. Give the request a timeout that allows for the ones
   before it: an item that waits still goes in after the client that sent it has stopped waiting.
+- A result sent again goes in once (0.4.16). Send it with an `Idempotency-Key` header (at most 256 printable characters),
+  the same on every try. A try whose key went in is answered with the first one's `call_id` and `"duplicate": true`, and
+  nothing is put in again, also after the call has ended. A try that comes while the first is still going in waits for
+  it. A `409`, `422` or `503` keeps no key, so the next try is tried again. Keys are kept while the server runs.
+  A repeat of a key is a duplicate whatever its body: the body is not compared. Only an operator key reaches this route,
+  so give each result a key of its own (the task's id), and a changed result a new key.
+  Discovery's `idempotency` stays false: text turns (`POST /v1/responses`) do not read the key yet.
 - The answer comes once the result is in the call, without waiting for the model's answer:
 
 | Status | Body or `error.code` | When |
 |---|---|---|
-| `200` | `{"delivered": true, "call_id": "rth_res_…", "truncated": false}` | In the call. |
+| `200` | `{"delivered": true, "call_id": "rth_res_…", "truncated": false}` | In the call. With `"duplicate": true`: in it already, under that `call_id` (`Idempotency-Key`). |
 | `401` | `missing_credential`, `invalid_credential` | No key, or not one of the server's (a device's connect token is no key). |
 | `403` | `operator_only` | An API key, even on a call it made. |
 | `404` | `session_not_found` | No such session, or another key's, as for an id the server never had. |
 | `409` | `call_ended` | The session has no live call: it ended (also while the item waited for its turn, for the device or for the provider's connection; the session's `undelivered.results` counts it), its device never connected, or it was never a call. |
-| `422` | `invalid_input`, with `param` | `tool`, `text` or `arguments` cannot be used, or the model's provider did not take the text (the message has its reason). |
+| `422` | `invalid_input`, with `param` | `tool`, `text`, `arguments` or `Idempotency-Key` cannot be used, or the model's provider did not take the text (the message has its reason). |
 
 ## The API
 
@@ -829,8 +848,12 @@ The caller taps the answer or says it.
 - It is off unless the harness sets `ask_user: true`, because the caller's app has to show the event. Without it there is no
   such tool, and the call is a conversation only.
 
-A mute takes effect at once. If the caller was heard since the last one, the model then hears one second of silence, so
-that words said right up to the mute end their turn and are answered (hold-to-talk, let go right after the last word).
+A mute takes effect where it comes. On the WebSocket protocol that is among the device's audio: what the device sent
+before the mute is heard, and what it sent after is not. This holds even when all of it waited for the call to start
+(0.4.16). Over WebRTC the mute comes on the data channel, apart from the audio, and takes effect as it arrives; an
+unmute right after it leaves the call unmuted (0.4.16). If the
+caller was heard since the last mute, the model then hears one second of silence, so that words said right up to the
+mute end their turn and are answered (hold-to-talk, let go right after the last word).
 
 **A dropped connection** pauses the call, and the device comes back with its resume token. A provider
 connection that drops is resumed or replaced. Both are in [When a connection drops](#when-a-connection-drops).

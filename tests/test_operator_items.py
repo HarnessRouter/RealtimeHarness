@@ -170,9 +170,9 @@ def test_items_go_in_one_after_another_in_the_order_they_came_and_none_is_refuse
         async with serving(mcp_url, fake) as (base, server, c):
             came, done, put = [], [], server.put_tool_result
 
-            async def counted(sid, kid, body):
+            async def counted(sid, kid, body, key=None):
                 came.append(body["text"])
-                r = await put(sid, kid, body)
+                r = await put(sid, kid, body, key)
                 done.append((body["tool"], asyncio.get_running_loop().time()))
                 return r
             server.put_tool_result = counted
@@ -528,3 +528,122 @@ def test_arguments_past_the_one_bound_are_refused_naming_it_and_their_own_length
     assert r.status_code == 422 and r.json()["error"]["param"] == "arguments"
     assert "at most 1,000,000 characters; this one is 1,000,001." in r.json()["error"]["message"]
     assert r.json()["error"]["detail"] == {"max_chars": 1_000_000, "chars": 1_000_001}
+
+
+# ── a result sent again goes in once (Idempotency-Key) ─────────────────────────────────────────────
+def _keyed(key: str) -> dict:
+    return {**OP, "Idempotency-Key": key}
+
+
+def _calls_put_in(fake: FakeRealtime) -> list[str]:
+    return [m["item"]["call_id"] for m in _creates(fake)
+            if m["type"] == "conversation.item.create" and m["item"]["type"] == "function_call"]
+
+
+def test_a_result_sent_again_with_its_key_goes_in_once_and_the_repeat_is_answered_with_the_first(mcp_url):
+    """The gateway sends each task's result with `Idempotency-Key: task-result.<task id>`, and its word that a task ended
+    without one with `task-unheard.<task id>`: a repeat, also once the call has ended, is answered with the first, and
+    nothing goes in twice; another key goes in on its own."""
+    done = {"id": "resp_fx1", "status": "completed"}
+
+    async def go():
+        fake = FakeRealtime([])
+        async with serving(mcp_url, fake) as (base, server, c):
+            p = await Phone(base).call()
+            first = await _put(c, p.id, headers=_keyed("task-result.resp_fx1"), tool="research", text=RESULT, task=done)
+            again = await _put(c, p.id, headers=_keyed("task-result.resp_fx1"), tool="research", text=RESULT, task=done)
+            other = await _put(c, p.id, headers=_keyed("task-unheard.resp_fx2"), tool="research",
+                               text="The task ended without a result.", task={"id": "resp_fx2", "status": "failed"})
+            await p.answers(2)
+            rec = await p.hang_up()
+            after = await _put(c, p.id, headers=_keyed("task-result.resp_fx1"), tool="research", text=RESULT, task=done)
+            new_after = await _put(c, p.id, headers=_keyed("task-result.resp_fx3"), tool="research", text=RESULT)
+        return fake, p, first, again, other, after, new_after, rec
+    fake, p, first, again, other, after, new_after, rec = asyncio.run(go())
+    assert first.status_code == 200 and other.status_code == 200, (first.text, other.text)
+    cid, other_cid = first.json()["call_id"], other.json()["call_id"]
+    assert first.json() == {"delivered": True, "call_id": cid, "truncated": False} and cid != other_cid
+    assert "duplicate" not in other.json()
+    assert again.status_code == 200 and again.json() == {"delivered": True, "call_id": cid, "truncated": False, "duplicate": True}
+    assert after.status_code == 200 and after.json()["duplicate"] is True and after.json()["call_id"] == cid
+    assert new_after.status_code == 409 and new_after.json()["error"]["code"] == "call_ended"
+    assert _calls_put_in(fake) == [cid, other_cid]                          # each went in once
+    assert [r["call_id"] for r in rec["tool_results"]] == [cid, other_cid]
+    assert [e["call_id"] for e in p.events if e["type"] == "realtime.tool_result.delivered"] == [cid, other_cid]
+
+
+def test_a_try_answered_409_or_422_keeps_no_key():
+    server, c = _app()
+    assert c.get("/v1/uhp", headers=OP).json()["capabilities"]["idempotency"] is False      # text turns do not dedupe yet
+    sid = _connecting_call(c)
+    r = _put(c, sid, headers=_keyed("task-result.resp_a"), tool="research", text=RESULT)     # no call runs yet
+    assert r.status_code == 409 and r.json()["error"]["code"] == "call_ended"
+    r = _put(c, sid, headers=_keyed("task-result.resp_a"), tool="research")                  # no text
+    assert r.status_code == 422 and r.json()["error"]["param"] == "text"
+    assert server.sessions[sid].results_in == {} and server.sessions[sid].results_going == {}
+    r = _put(c, sid, headers=_keyed("k" * 257), tool="research", text=RESULT)
+    assert r.status_code == 422 and r.json()["error"]["param"] == "Idempotency-Key", r.text
+    assert _put(c, sid, headers=_keyed("k" * 256), tool="research", text=RESULT).status_code == 409   # the longest key
+    for bad in ("task-result.\x7f", "task-result.\u00e9"):                 # not printable ASCII (a client may send it)
+        with pytest.raises(uhp_mod.UhpError) as e:
+            uhp_mod._idempotency_key(bad)
+        assert e.value.status == 422
+    assert uhp_mod._idempotency_key("  ") is None and uhp_mod._idempotency_key(" task-result.resp_a ") == "task-result.resp_a"
+
+
+def test_a_try_the_provider_refused_or_that_was_not_ready_keeps_no_key_and_the_next_goes_in(mcp_url):
+    async def go():
+        fake = FakeRealtime([], refuse_over=5000)
+        async with serving(mcp_url, fake) as (base, server, c):
+            p = await Phone(base).call()
+            key = _keyed("task-result.resp_b")
+            refused = await _put(c, p.id, headers=key, tool="research", text="x" * 6000)      # 422: the provider's words
+            kept = [dict(server.sessions[p.id].results_in)]
+            call = server.calls[p.id]
+            deliver = call.deliver
+
+            async def not_ready(*a, **kw):
+                raise call_mod.NotReady
+            call.deliver = not_ready
+            busy = await _put(c, p.id, headers=key, tool="research", text=RESULT)                # 503: nothing went in
+            kept.append(dict(server.sessions[p.id].results_in))
+            call.deliver = deliver
+            taken = await _put(c, p.id, headers=key, tool="research", text=RESULT)               # tried again: in
+            again = await _put(c, p.id, headers=key, tool="research", text=RESULT)
+            await p.answers(1)
+            await p.hang_up()
+        return fake, refused, busy, kept, taken, again
+    fake, refused, busy, kept, taken, again = asyncio.run(go())
+    assert refused.status_code == 422 and refused.json()["error"]["param"] == "text"
+    assert busy.status_code == 503 and busy.json()["error"]["code"] == "not_ready"
+    assert kept == [{}, {}]
+    assert taken.status_code == 200 and "duplicate" not in taken.json()
+    assert again.json() == {**taken.json(), "duplicate": True}
+    cid = taken.json()["call_id"]
+    put_in = _calls_put_in(fake)            # the refused one's function call went in, and was taken out again
+    assert len(put_in) == 2 and put_in[-1] == cid and put_in.count(cid) == 1
+    held = [i for i in fake.sessions[0]["items"] if str(i.get("type")).startswith("function_call")]
+    assert {i["call_id"] for i in held} == {cid}
+
+
+def test_a_try_that_comes_while_the_first_is_still_going_in_is_answered_with_it(mcp_url):
+    """2026-12-21: the gateway's replica that sent a result went before it had the answer. The result still goes in (its
+    own task), and the try another replica sends with the same key meanwhile waits for it, and is answered with it."""
+    async def go():
+        fake = FakeRealtime([], ack_delay=2.0)                 # the provider says it has an item 2 s after it got it
+        async with serving(mcp_url, fake) as (base, server, c):
+            p = await Phone(base).call()
+            key = _keyed("task-result.resp_c")
+            async with httpx.AsyncClient(base_url=base, timeout=0.5) as hasty:
+                with pytest.raises(httpx.TimeoutException):
+                    await _put(hasty, p.id, headers=key, tool="research", text=RESULT)
+            going = list(server.sessions[p.id].results_going)
+            retry = await _put(c, p.id, headers=key, tool="research", text=RESULT)
+            await p.answers(1)
+            rec = await p.hang_up()
+        return fake, going, retry, rec
+    fake, going, retry, rec = asyncio.run(go())
+    assert going == ["task-result.resp_c"]                     # the first was still going in when the retry came
+    assert retry.status_code == 200 and retry.json()["duplicate"] is True
+    assert _calls_put_in(fake) == [retry.json()["call_id"]]
+    assert [r["call_id"] for r in rec["tool_results"]] == [retry.json()["call_id"]]

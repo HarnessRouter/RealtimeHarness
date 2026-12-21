@@ -421,7 +421,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             await super()._send_user_audio(frame)
 
         def rth_held_audio_ms(self) -> float:
-            return self._rth_audio.ms if self._rth_audio is not None else 0.0
+            return self._rth_audio.lost_ms() if self._rth_audio is not None else 0.0
 
         _rth_started_with = None                   # (messages in the voice's start, of how many, one in part) for the log
 

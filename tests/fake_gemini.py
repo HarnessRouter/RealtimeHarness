@@ -13,7 +13,9 @@ Usage comes with each turnComplete.
 
 `drop_after` aborts a connection (no close frame) after that many answers on it. `resumable` hands out session
 resumption handles, and a connection opened with one continues that session. `go_away_after` sends goAway after
-that many answers and closes the connection a second later. `setup_delay` holds setupComplete that long.
+that many answers and closes the connection a second later. `setup_delay` holds setupComplete that long; each
+connection's `ready` is set once it has said setupComplete, and its `pcm` holds the caller's audio as heard, in order,
+at `rate`.
 `late_transcript` sends what the caller said only after the response to it has begun (the Live API's transcript
 can lag the model), and `barge_in` sends `interrupted` when the caller speaks while a response is under way.
 `usage_extra` is merged into every usageMetadata (a modality list given there replaces the default one).
@@ -107,7 +109,8 @@ class FakeGemini:
     async def _serve(self, ws) -> None:
         req = ws.request
         conn = {"path": req.path, "headers": {k.lower(): v for k, v in req.headers.raw_items()}, "setup": None,
-                "answers": 0, "loud": 0.0, "quiet": 0.0, "speaking": False, "generating": None, "turns": [], "ws": ws}
+                "answers": 0, "loud": 0.0, "quiet": 0.0, "speaking": False, "generating": None, "turns": [], "ws": ws,
+                "pcm": bytearray(), "rate": 0, "ready": False}
         self.connections.append(conn)
 
         async def send(m: dict) -> None:
@@ -123,6 +126,7 @@ class FakeGemini:
                         conn["resumed"] = handle
                     await asyncio.sleep(self.setup_delay)
                     await send({"setupComplete": {}})
+                    conn["ready"] = True
                 elif "clientContent" in m:
                     cc = m["clientContent"]
                     turns = cc.get("turns") or []
@@ -156,7 +160,10 @@ class FakeGemini:
                         await self._respond(conn, send)
                     audio = (m["realtimeInput"].get("audio") or {}).get("data")
                     if audio:
-                        await self._hear(conn, send, base64.b64decode(audio), m["realtimeInput"]["audio"].get("mimeType") or "")
+                        # Google's client sends the URL-safe alphabet: read as standard base64, its - and _ were dropped,
+                        # and a frame came out short and garbled
+                        await self._hear(conn, send, base64.urlsafe_b64decode(audio),
+                                         m["realtimeInput"]["audio"].get("mimeType") or "")
                 elif "toolResponse" in m:
                     conn["pending_call"] = None
                     if self.think_after_tool:
@@ -189,6 +196,9 @@ class FakeGemini:
         rate = int((re.search(r"rate=(\d+)", mime) or [0, 16000])[1])
         peak = max((abs(int.from_bytes(pcm[i:i + 2], "little", signed=True)) for i in range(0, len(pcm) - 1, 2)), default=0)
         ms = len(pcm) / 2 / rate * 1000
+        conn["pcm"] += pcm
+        conn["rate"] = rate
+        conn["largest_input"] = max(conn.get("largest_input", 0), len(pcm))
         conn["heard_ms"] = conn.get("heard_ms", 0.0) + ms
         if peak > 1000:
             conn["loud"] += ms
