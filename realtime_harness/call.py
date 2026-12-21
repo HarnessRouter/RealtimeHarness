@@ -50,7 +50,7 @@ from . import live, logs
 from . import window as window_
 from .config import transcription_language
 from .credentials import Connection, CredentialError, Credentials
-from .device import SAMPLE_RATE
+from .device import SAMPLE_RATE, in_stream_mute
 from . import ask
 from .tools import ToolExecutor
 
@@ -167,14 +167,24 @@ async def hold_until(ready: Callable[[], bool], over: asyncio.Event | None) -> b
         await asyncio.sleep(0.1)
 
 
+# The most of the caller's audio held for a session that cannot hear it yet (HeldAudio), in seconds. A minute keeps whole
+# what a person says to a call that is waking up or reconnecting: a provider ends a turn at its first pause, and the sentence
+# that woke a call on 2026-12-21 was 15 s. It also bounds what one call keeps for a session that never becomes ready: a
+# minute of 24 kHz 16-bit audio is 2.9 MB. Past it the oldest goes first, so what the session hears is the latest, and what
+# went is counted (`dropped_ms`) with what the model never had.
+HELD_AUDIO_MAX_S = 60.0
+
+
 class HeldAudio:
     """The caller's audio while the provider's session cannot hear it yet (the call is starting, or its connection is being
-    resumed or replaced): held whole and in order, and sent once the session is ready (`flush`). Nothing is dropped on a
-    timer; what is still held when the call ends is counted (`ms`) as audio the model never had."""
+    resumed or replaced): held in order, and sent once the session is ready (`flush`), before anything the caller says
+    after. Nothing is dropped on a timer. At most HELD_AUDIO_MAX_S is held, the latest of it; what went to make room
+    (`dropped_ms`) and what is still held when the call ends (`ms`) are counted as audio the model never had (`lost_ms`)."""
 
     def __init__(self):
         self.frames: list = []
         self.ms = 0.0
+        self.dropped_ms = 0.0
         self.flushing = False
 
     @staticmethod
@@ -189,6 +199,14 @@ class HeldAudio:
     def hold(self, frame) -> None:
         self.frames.append(frame)
         self.ms += self._ms(frame)
+        while len(self.frames) > 1 and self.ms > HELD_AUDIO_MAX_S * 1000 + 1e-6:
+            gone = self._ms(self.frames.pop(0))
+            self.ms = max(self.ms - gone, 0.0)
+            self.dropped_ms += gone
+
+    def lost_ms(self) -> float:
+        """What of the caller's audio the session has not had: still held, or gone to make room."""
+        return self.ms + self.dropped_ms
 
     async def flush(self, send) -> None:
         if self.flushing:
@@ -938,7 +956,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             await super()._send_user_audio(frame)
 
         def rth_held_audio_ms(self) -> float:
-            return self._rth_audio.ms if self._rth_audio is not None else 0.0
+            return self._rth_audio.lost_ms() if self._rth_audio is not None else 0.0
         # the event ids of the session updates sent on this connection, and of the messages the call starts with
         _rth_setups: frozenset = frozenset()
         _rth_sid = "-"              # the call's session id, for the log (logs.py: sizes and codes only)
@@ -1643,10 +1661,16 @@ def _gate_class():
     from pipecat.frames.frames import InputAudioRawFrame
     from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
+    mark = in_stream_mute()
+
     class MicGate(FrameProcessor):
         """The device's mute, on every transport: while muted, none of the caller's audio reaches the model. A mute after
         the caller was heard is followed by a moment of silence, then nothing: a provider hears the end of a turn in the
-        audio it gets, and audio that only stops leaves the turn open (hold-to-talk, let go right after the last word)."""
+        audio it gets, and audio that only stops leaves the turn open (hold-to-talk, let go right after the last word).
+
+        On the WebSocket device the mute and unmute come among its audio (device.in_stream_mute) and are taken here, where
+        they came: the audio before a mute has passed, and the silence follows it. Over WebRTC they come on the data
+        channel, apart from the audio, and are taken as they come (run_call's on_device_event)."""
 
         def __init__(self):
             super().__init__()
@@ -1657,7 +1681,12 @@ def _gate_class():
             return not (self.muted and isinstance(frame, InputAudioRawFrame))
 
         async def mute(self) -> None:
-            self.muted = True
+            """The silence after a mute; the gate was shut where the mute was taken. The device's latest word is the one in
+            force: when an unmute came before this ran (a mute and the unmute after it, read in one go, as a page's mute
+            as its socket opens and its unmute as the person talks are when both wait for the call to start), the gate
+            stays open. Shutting it again here muted the whole of the call woken on 2026-12-21."""
+            if not self.muted:
+                return
             heard, self._heard = self._heard, None
             if heard is None:
                 return
@@ -1674,6 +1703,13 @@ def _gate_class():
 
         async def process_frame(self, frame, direction):
             await super().process_frame(frame, direction)
+            if isinstance(frame, mark):
+                if frame.muted:
+                    self.muted = True
+                    await self.mute()
+                else:
+                    self.unmute()
+                return
             if not self.passes(frame):
                 return
             if isinstance(frame, InputAudioRawFrame):
@@ -1772,7 +1808,9 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             record.ignored_device_events += 1           # a device narrows a call and never widens it
             return
         if t == "realtime.input.mute":
-            gate.muted = True                                 # at once; the silence follows
+            # over WebRTC, as it comes (the WebSocket device's comes among its audio, to the gate itself); the silence
+            # follows, unless an unmute came first
+            gate.muted = True
             loop.create_task(gate.mute())
         elif t == "realtime.input.unmute":
             gate.unmute()

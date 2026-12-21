@@ -12,6 +12,12 @@ Pipecat's WebSocket transport reads and writes a `DeviceLink` as it would the de
 
 Each connection is read by its own task into one queue, so an old connection that never finishes closing
 cannot hold up the next.
+
+The device's audio and its events come on one connection, in one order, and the device's mute and unmute take effect
+where they came in it (`in_stream_mute`): what it sent before a mute is heard, what it sent after is not. Everything the
+device sends before the call runs (its tool servers and the provider still opening, as when a call is placed to wake a
+conversation and the person speaks at once) waits in the queue and is read all at once; a mute read with it then closes
+the gate only for the audio after it, never for the sentence it ended.
 """
 from __future__ import annotations
 
@@ -218,8 +224,37 @@ class DeviceSerializer:
             ev = json.loads(data)
         except (ValueError, TypeError):
             ev = {}
-        self.on_device_event(ev if isinstance(ev, dict) else {})
+        ev = ev if isinstance(ev, dict) else {}
+        if ev.get("type") in MUTE_EVENTS:
+            # among the audio, in the order it came: the transport reads ahead of the audio it hands on, and a mute acted
+            # on as it is read closed the gate for audio the device sent before it (call.py's MicGate takes it there)
+            return [in_stream_mute()(audio=_MARK_AUDIO, sample_rate=SAMPLE_RATE, num_channels=1,
+                                     muted=ev["type"] == "realtime.input.mute")]
+        self.on_device_event(ev)
         return []
+
+
+MUTE_EVENTS = ("realtime.input.mute", "realtime.input.unmute")
+# what a mark carries as audio: one silent sample, as the transport hands on no frame with none, and the gate takes it in
+_MARK_AUDIO = b"\x00\x00"
+_mark = None
+
+
+def in_stream_mute():
+    """The device's mute or unmute (`muted`) as a frame that goes with its audio, through the transport's audio queue, to
+    the call's gate (call.py MicGate), which takes it there and passes none of it on. Built lazily, so importing this
+    module does not import Pipecat."""
+    global _mark
+    if _mark is None:
+        from dataclasses import dataclass
+
+        from pipecat.frames.frames import InputAudioRawFrame
+
+        @dataclass
+        class InStreamMute(InputAudioRawFrame):
+            muted: bool = False
+        _mark = InStreamMute
+    return _mark
 
 
 def _serializer_class():

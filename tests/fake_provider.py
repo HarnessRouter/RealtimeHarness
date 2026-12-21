@@ -21,7 +21,8 @@ no audio.
 what that response answers in.
 `session_delays`: per connection, in order, how many seconds `session.updated` waits (a session slow to be ready; a
 connection past the list's end waits none).
-Each session's `sent` holds every event the harness sent on it but its audio, in order.
+Each session's `sent` holds every event the harness sent on it but its audio, in order; its `pcm` the audio itself, as
+heard, in order; and `ready` is set once it has said session.updated.
 
 The conversation's size: `window` is how much a response reads at most. Without `count` it is characters of the items'
 words and the usage is a fixed 100 tokens in, 30 out. With `count` (a function from text to tokens) the fake reads in
@@ -142,7 +143,7 @@ class FakeRealtime:
         self.connections += 1
         s = {"items": [], "tools": [], "instructions": "", "answers": 0, "loud": 0, "quiet": 0, "speaking": False,
              "modalities": ["audio"], "asked": [], "responses": [], "sent": [], "deleted": [], "gone": [], "orphans": 0, "reads": [],
-             "began": []}
+             "began": [], "pcm": bytearray(), "ready": False}
         delay = self.session_delays[self.connections - 1] if self.connections <= len(self.session_delays) else 0.0
         self.sessions.append(s)
 
@@ -182,6 +183,7 @@ class FakeRealtime:
                         except asyncio.TimeoutError:
                             pass
                     await send({"type": "session.updated", "session": {"type": "realtime", "output_modalities": s["modalities"]}})
+                    s["ready"] = True
                 elif t == "conversation.item.create" and self.drop_on_item and not self.dropped:
                     self.dropped += 1
                     ws.transport.abort()
@@ -237,7 +239,9 @@ class FakeRealtime:
                         ws.transport.abort()
                         return
                 elif t == "input_audio_buffer.append":
-                    await self._hear(s, send, base64.b64decode(m.get("audio") or ""))
+                    pcm = base64.b64decode(m.get("audio") or "")
+                    s["pcm"] += pcm
+                    await self._hear(s, send, pcm)
                 elif t == "response.create":
                     s["creates"] = s.get("creates", 0) + 1
                     asked = (m.get("response") or {}).get("output_modalities")
