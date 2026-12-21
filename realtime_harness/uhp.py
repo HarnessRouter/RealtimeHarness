@@ -146,6 +146,12 @@ class Session:
     handed: bool = False        # its harness came from an operator's request: its secrets go when a turn or call ends
     expires: bool = False       # an operator's text turn placed it: dropped a while after its last turn (Server._sweep)
     task_ids: list[str] = field(default_factory=list)
+    # the Idempotency-Key of each task result that went into its call -> the call_id it went in under, for the session's
+    # life (a call's session is kept while the server runs): a result sent again is answered with the first, and never
+    # put in twice. One entry per result that went in, as the call's record keeps one per result too.
+    results_in: dict[str, str] = field(default_factory=dict)
+    # one still going in (its own task, which goes on when the request that sent it goes away): a repeat waits for it
+    results_going: dict[str, asyncio.Task] = field(default_factory=dict)
 
 
 def _drop_secrets(h: HarnessConfig) -> None:
@@ -313,6 +319,24 @@ def _message_text(it: dict) -> str:
 TASK_ENDS = ("completed", "failed", "incomplete", "cancelled")
 
 
+IDEMPOTENCY_KEY_MAX = 256       # characters: a client's key names one request (the gateway's: task-result.<task id>)
+
+
+def _idempotency_key(value: str | None) -> str | None:
+    """A request's Idempotency-Key header: None without one; 422 for one that is too long or not printable ASCII."""
+    key = (value or "").strip()
+    if not key:
+        return None
+    if len(key) > IDEMPOTENCY_KEY_MAX or not all(" " <= ch <= "~" for ch in key):
+        raise UhpError(422, "invalid_input", f"Idempotency-Key is at most {IDEMPOTENCY_KEY_MAX} printable ASCII characters.",
+                       param="Idempotency-Key")
+    return key
+
+
+def _duplicate(call_id: str) -> dict:
+    return {"delivered": True, "call_id": call_id, "truncated": False, "duplicate": True}
+
+
 def _tool_result_item(body: dict) -> tuple[str, str, str, dict | None, bool]:
     """A request's task result: the tool, the text, the arguments, the task it ends ({id, status}) when the request names
     one, and whether the model is to answer it. 422 invalid_input, naming the field, for one that cannot be used."""
@@ -437,7 +461,7 @@ class Server:
                 "conformance_class": "core",
                 "capabilities": {"streaming": True, "sessions": True, "cancellation": True, "files_input": False,
                                  "files_output": False, "session_listing": False, "harness_management": False,
-                                 "session_sharing": False, "idempotency": False, "plugins": False, "environments": False,
+                                 "session_sharing": False, "idempotency": True, "plugins": False, "environments": False,
                                  "memories": False,
                                  # the Realtime chapter, proposed for the next version (design §6.2): additive
                                  "realtime": True},
@@ -1028,7 +1052,7 @@ class Server:
                                                                    param="session_id")
         return s
 
-    async def put_tool_result(self, sid: str, kid: str, body: dict) -> dict:
+    async def put_tool_result(self, sid: str, kid: str, body: dict, idempotency_key: str | None = None) -> dict:
         """A task's result into the session's live call (POST /v1/sessions/{id}/items; the route lets only an operator
         key in). The session is the key's own, or 404 as for an id this server never had. The result goes to the model
         as a tool's data (run_call's `deliver`), and this answers once it is in the call, never waiting for the model's
@@ -1042,29 +1066,64 @@ class Server:
 
         409 call_ended for a session with no live call (ended, still connecting, or never a call), and for every item still
         waiting when its call ends: an item waits for the device and the provider's connection for as long as the call lasts,
-        and the call's record counts the ones that never went in (undelivered.results)."""
-        self.session(sid, kid)
+        and the call's record counts the ones that never went in (undelivered.results).
+
+        `idempotency_key` (the Idempotency-Key header): a result sent again with the key of one that went in is answered
+        with the first one's call_id and `duplicate` true, and is not put in again, also once the call has ended; one sent
+        again while the first is still going in waits for it. A request answered 409, 422 or 503 keeps no key: sent again,
+        it is tried again."""
+        session = self.session(sid, kid)
         tool, text, arguments, task, respond = _tool_result_item(body)
+        key = _idempotency_key(idempotency_key)
+        if key is not None and (first := await self._result_in(session, key)) is not None:
+            return _duplicate(first)
         call = self.calls.get(sid)
         ended = UhpError(409, "call_ended", "This session has no live call.")
         if call is None or call.status not in ("live", "paused") or call.end_reason:
             raise ended
         call.waiting_items += 1
         try:
-            return await self._put_in(call, ended, tool, text, arguments, task, respond)
+            return await self._put_in(call, ended, tool, text, arguments, task, respond, session, key)
         finally:
             call.waiting_items -= 1
 
-    async def _put_in(self, call: Call, ended: UhpError, tool, text, arguments, task, respond) -> dict:
+    @staticmethod
+    async def _result_in(session: Session, key: str) -> str | None:
+        """The call_id the result sent with `key` went in under: at once when it is in, once it is when it is still going
+        in; None when it never went in (or the one going in did not get there: this one is tried)."""
+        if key in session.results_in:
+            return session.results_in[key]
+        going = session.results_going.get(key)
+        if going is not None:
+            await asyncio.wait({going})          # however it ends; only this request's own cancellation is raised
+        return session.results_in.get(key)
+
+    @staticmethod
+    def _went_in(session: Session, key: str, going: asyncio.Task) -> None:
+        """A result's own delivery is over: its key is kept only when it went in, whatever became of the request."""
+        if session.results_going.get(key) is going:
+            del session.results_going[key]
+        if not going.cancelled() and going.exception() is None:
+            session.results_in.setdefault(key, going.result())
+
+    async def _put_in(self, call: Call, ended: UhpError, tool, text, arguments, task, respond,
+                      session: Session, key: str | None) -> dict:
         async with call.items:
+            if key is not None and (first := await self._result_in(session, key)) is not None:
+                return _duplicate(first)                    # it went in while this one waited its turn
             if respond in call.went_in:
                 gap = ITEM_INTERVAL_S if respond else NOTE_INTERVAL_S
                 with contextlib.suppress(asyncio.TimeoutError):          # the pace, or the call's end if that is sooner
                     await asyncio.wait_for(call.closed.wait(), max(call.went_in[respond] + gap - self.clock(), 0))
             try:
                 deliver = await self._deliverable(call)
-                # its own task: a client that goes away mid-delivery does not leave half of it sent
-                call_id = await asyncio.shield(asyncio.get_running_loop().create_task(deliver(tool, text, arguments, task, respond)))
+                # its own task: a client that goes away mid-delivery does not leave half of it sent, and its key is kept
+                # when it gets there, so the client's retry is answered with it
+                going = asyncio.get_running_loop().create_task(deliver(tool, text, arguments, task, respond))
+                if key is not None:
+                    session.results_going[key] = going
+                    going.add_done_callback(lambda done: self._went_in(session, key, done))
+                call_id = await asyncio.shield(going)
             except NotReady:
                 if call.status == "ended" or call.end_reason:
                     if call.status != "ended":
@@ -1390,7 +1449,8 @@ def create_app(server: Server) -> FastAPI:
             if not operator(request):
                 raise UhpError(403, "operator_only", "Only the server this harness works for puts items into a call.",
                                etype="permission_error")
-            return await server.put_tool_result(sid, request.state.key_id, await json_body(request))
+            return await server.put_tool_result(sid, request.state.key_id, await json_body(request),
+                                                request.headers.get("idempotency-key"))
         return await guarded(request, h)
 
     @app.post("/v1/responses/{rid}/cancel")

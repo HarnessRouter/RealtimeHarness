@@ -732,16 +732,20 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   that comes sooner waits for its turn and is never refused for it. One that comes while the device is away or the
   provider's connection is being replaced waits for it, for as long as the call lasts. Give the request a timeout that allows for the ones
   before it: an item that waits still goes in after the client that sent it has stopped waiting.
+- A result sent again goes in once (0.4.16). Send it with an `Idempotency-Key` header (at most 256 printable characters),
+  the same on every try. A try whose key went in is answered with the first one's `call_id` and `"duplicate": true`, and
+  nothing is put in again, also after the call has ended. A try that comes while the first is still going in waits for
+  it. A `409`, `422` or `503` keeps no key, so the next try is tried again. Keys are kept while the server runs.
 - The answer comes once the result is in the call, without waiting for the model's answer:
 
 | Status | Body or `error.code` | When |
 |---|---|---|
-| `200` | `{"delivered": true, "call_id": "rth_res_…", "truncated": false}` | In the call. |
+| `200` | `{"delivered": true, "call_id": "rth_res_…", "truncated": false}` | In the call. With `"duplicate": true`: in it already, under that `call_id` (`Idempotency-Key`). |
 | `401` | `missing_credential`, `invalid_credential` | No key, or not one of the server's (a device's connect token is no key). |
 | `403` | `operator_only` | An API key, even on a call it made. |
 | `404` | `session_not_found` | No such session, or another key's, as for an id the server never had. |
 | `409` | `call_ended` | The session has no live call: it ended (also while the item waited for its turn, for the device or for the provider's connection; the session's `undelivered.results` counts it), its device never connected, or it was never a call. |
-| `422` | `invalid_input`, with `param` | `tool`, `text` or `arguments` cannot be used, or the model's provider did not take the text (the message has its reason). |
+| `422` | `invalid_input`, with `param` | `tool`, `text`, `arguments` or `Idempotency-Key` cannot be used, or the model's provider did not take the text (the message has its reason). |
 
 ## The API
 
