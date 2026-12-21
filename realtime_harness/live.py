@@ -37,9 +37,11 @@ LIVE_PREFIX = "gpt-live"
 # what the voice is told besides the owner's instructions: it hands over what needs work, and speaks the answer
 VOICE_NOTE = ("You have a backend that holds the tools and does the reasoning. Hand it any request that needs facts, a "
               "lookup, a tool or careful thought, tell the caller briefly that you are on it, and say its answer when "
-              "it comes. Never make up an answer the backend has not given. Your backend also has the whole conversation "
-              "so far and all that was given to it for this call, and you may have only the latest part: when something is "
-              "not here, hand the request over rather than say that you do not know it.")
+              "it comes. While you wait, say only that you are on it, in their terms: never how the work is done, what "
+              "you have so far, or what you cannot do yet. Never make up an answer the backend has not given. Your "
+              "backend also has the whole conversation so far and all that was given to it for this call, and you may "
+              "have only the latest part: when something is not here, hand the request over rather than say that you do "
+              "not know it.")
 # What a session may start with, as gpt-live-1.2 takes it (measured on Azure, 2026-12-20): 128 messages and 8,192 tokens
 # (o200k_base) in all. The voice gets the latest of the conversation, filled to both (voice_start); the brain has all of it.
 START_MESSAGES, START_TOKENS = 128, 8_192
@@ -64,8 +66,10 @@ BRAIN_PAIRING = ("You are the backend of a voice assistant on a call. The assist
                  "waits for it: answer every request, one that needs no tool too (a greeting, thanks, small talk) in a "
                  "few friendly words, never with nothing. Write only the answer, a question you cannot go on without, "
                  "or news the caller should have now, as short plain spoken sentences, with no headings, lists, "
-                 "Markdown or raw JSON. Never describe your steps or say that you are using a tool. A request may arrive "
-                 "while you work on an earlier one: follow the latest, and do not repeat work already done. A result "
+                 "Markdown or raw JSON. Never describe your steps or say that you are using a tool. While something you "
+                 "started has not answered yet, write nothing about it, what you have so far, or what you cannot do yet: "
+                 "write once it has answered. A request may arrive while you work on an earlier one: follow the latest, "
+                 "and do not repeat work already done. A result "
                  "that came in by itself says whether the caller is told of it: answer what the request asks, and never recite a "
                  "result they did not ask for.")
 # What comes before a result the operator put into the call, in the brain's conversation: whether the caller hears it. Without

@@ -61,6 +61,19 @@ def _seconds(duration) -> float:
         return 0.0
 
 
+def still_open(names: dict, completed: set, current) -> bool:
+    """Whether a call of the model's other than `current` has no result yet: Pipecat names every call it ran
+    (_tool_call_id_to_name) and marks each answered one (_completed_tool_calls). Every call ends with a result (the
+    harness's tool timeout answers one that runs too long, and no call is cancelled: run_call registers its handler with
+    cancel_on_interruption off)."""
+    return any(i != current and i not in completed for i in names)
+
+
+def with_still_coming(message: dict) -> dict:
+    """A function response's dict with call_mod.STILL_COMING beside the result."""
+    return {**message, "note": call_mod.STILL_COMING}
+
+
 def gemini_service(connections, model: str, harness, functions: list[dict], instructions: str | None,
                    earlier: list[dict]):
     """Gemini Live's service for one call, and the context its aggregators share (the earlier messages are in it,
@@ -134,6 +147,14 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             # BLOCKING call is answered before the model replies, so the paragraph is there only where calls are
             # NON_BLOCKING.
             return async_calls and super()._has_async_tools()
+
+        async def _tool_result(self, tool_call_id, tool_name, tool_result_message, *, is_final=True, spoken=True):
+            # A final result of the model's call while another of its calls is still running carries
+            # call_mod.STILL_COMING, so that what the model says on it is only that it is on it
+            open_ = still_open(self._tool_call_id_to_name, self._completed_tool_calls, tool_call_id)
+            await super()._tool_result(tool_call_id, tool_name,
+                                       with_still_coming(tool_result_message) if is_final and spoken and open_ else
+                                       tool_result_message, is_final=is_final, spoken=spoken)
 
         async def _connect(self, session_resumption_handle: str | None = None):
             if self._session:

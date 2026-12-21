@@ -73,8 +73,25 @@ SEED_PART = 20_000
 # minutes, and the session resumes on a new one) is resumed this many times per call at most: a 30-minute call
 # needs three, and the rest are for connections that drop early.
 MAX_PROVIDER_RESUMES = 8
-# Design §5.2: the provider waits on a tool in silence, so the caller hears why before the wait starts.
-SAY_BEFORE_A_TOOL = "Before you use a tool, tell the caller in a few words what you are about to check."
+# Design §5.2: the provider waits on a tool in silence, so the caller hears why before the wait starts, in their own terms.
+# And while a call of the model's is still running, the model says only that it is on it: with two calls under way, the
+# first result is answered as it comes (Pipecat answers each result on its own), and the model told a caller that the
+# other "search" was "still running" and what "tool list" it had meanwhile (NutchContract, 2026-12-21): the caller is told
+# nothing of how the work is done, nor of what is not there yet.
+WHILE_YOU_WORK = ("Before you look something up or act for the caller, say in a few words, in their terms, what you are "
+                  "doing for them. Until it answers, say only that you are on it: never name what you use, what you have "
+                  "so far, or what you cannot do yet.")
+# What a result of the model's own call carries when another of its calls is still running (_send_tool_result; Gemini's
+# _tool_result): that more is coming, so that what it says now is only that it is on it. It names nothing of the work: what
+# the model is given to say is the caller's to hear (test_pending_words)
+STILL_COMING = ("(More of what you started is still running, and its answer will come to you. If you speak before it does, "
+                "say only, in a few words, that you are on it, then stop. Never describe the work, what you have so far or "
+                "what you cannot do yet.)")
+
+
+def still_coming(result: str) -> str:
+    """A result of the model's call, with STILL_COMING after it: another of its calls has not answered yet."""
+    return f"{result}\n\n{STILL_COMING}"
 DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end",
                  "realtime.input.text", "realtime.input_response"}
 # What a caller types and what an operator puts into a call have no length limit of the harness's: the provider has each
@@ -1205,6 +1222,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             it will not take is replaced, under the same call, by a short one that says so."""
             self._open_function_calls.discard(tool_call_id)
             ms = tool_ms.pop(str(tool_call_id), None)
+            if self._open_function_calls:
+                result = still_coming(result)       # another call of the model's is still running (STILL_COMING)
 
             def output(text) -> ev.ConversationItem:
                 item = ev.ConversationItem(type="function_call_output", call_id=tool_call_id, output=text)
@@ -1605,9 +1624,9 @@ def context_messages(history: list[dict]) -> list[dict]:
 
 
 def call_instructions(owner: str, has_tools: bool, asking: bool = False) -> str | None:
-    """The owner's instructions, and, when the call has tools, the one line design §5.2 adds, and the one on questions
-    on the caller's screen when the call can put them (realtime_harness/ask.py)."""
-    parts = [p for p in ((owner or "").strip(), SAY_BEFORE_A_TOOL if has_tools else "",
+    """The owner's instructions, and, when the call has tools, the lines design §5.2 adds (WHILE_YOU_WORK), and the one on
+    questions on the caller's screen when the call can put them (realtime_harness/ask.py)."""
+    parts = [p for p in ((owner or "").strip(), WHILE_YOU_WORK if has_tools else "",
                          ask.INSTRUCTION if asking else "") if p]
     return "\n\n".join(parts) or None
 
