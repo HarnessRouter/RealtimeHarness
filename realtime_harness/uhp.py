@@ -461,7 +461,8 @@ class Server:
                 "conformance_class": "core",
                 "capabilities": {"streaming": True, "sessions": True, "cancellation": True, "files_input": False,
                                  "files_output": False, "session_listing": False, "harness_management": False,
-                                 "session_sharing": False, "idempotency": True, "plugins": False, "environments": False,
+                                 # the items route dedupes by Idempotency-Key; the flag waits for text turns
+                                 "session_sharing": False, "idempotency": False, "plugins": False, "environments": False,
                                  "memories": False,
                                  # the Realtime chapter, proposed for the next version (design §6.2): additive
                                  "realtime": True},

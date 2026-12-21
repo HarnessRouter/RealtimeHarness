@@ -574,7 +574,7 @@ def test_a_result_sent_again_with_its_key_goes_in_once_and_the_repeat_is_answere
 
 def test_a_try_answered_409_or_422_keeps_no_key():
     server, c = _app()
-    assert c.get("/v1/uhp", headers=OP).json()["capabilities"]["idempotency"] is True
+    assert c.get("/v1/uhp", headers=OP).json()["capabilities"]["idempotency"] is False      # text turns do not dedupe yet
     sid = _connecting_call(c)
     r = _put(c, sid, headers=_keyed("task-result.resp_a"), tool="research", text=RESULT)     # no call runs yet
     assert r.status_code == 409 and r.json()["error"]["code"] == "call_ended"

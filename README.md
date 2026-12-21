@@ -736,6 +736,9 @@ POST /v1/sessions/{id}/items      Authorization: Bearer <operator key>
   the same on every try. A try whose key went in is answered with the first one's `call_id` and `"duplicate": true`, and
   nothing is put in again, also after the call has ended. A try that comes while the first is still going in waits for
   it. A `409`, `422` or `503` keeps no key, so the next try is tried again. Keys are kept while the server runs.
+  A repeat of a key is a duplicate whatever its body: the body is not compared. Only an operator key reaches this route,
+  so give each result a key of its own (the task's id), and a changed result a new key.
+  Discovery's `idempotency` stays false: text turns (`POST /v1/responses`) do not read the key yet.
 - The answer comes once the result is in the call, without waiting for the model's answer:
 
 | Status | Body or `error.code` | When |
