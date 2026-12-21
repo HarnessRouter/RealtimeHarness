@@ -8,6 +8,10 @@ call was ready (unmute, the sentence, mute) reached the model as nothing: the mu
 the gate it went through. Now the device's mute and unmute take effect where they came in its audio, and the audio
 waits, in order, for the provider's session, and goes into it before anything said after.
 
+A page that holds what the person says until the call is live sends it then, all at once: up to a minute of audio, before
+the provider's session is ready. It all reaches the provider, in order: the mute that ends it takes effect after it, and
+the bound holds two minutes and cuts the oldest to the sample.
+
 A page that joins with its microphone off says so as its socket opens (realtime.input.mute), and unmutes when the
 person talks, both before the call runs. The mute's own step (the silence after it) ran after the unmute that followed
 it, and shut the gate again: the whole call was muted, and nothing the person said reached the model (2026-12-21: the
@@ -20,6 +24,7 @@ never had (undelivered.audio_ms), as it counts what is still held when a call en
 import array
 import asyncio
 import json
+import random
 
 import httpx
 import pytest
@@ -49,6 +54,42 @@ JOINED_READY_S = 0.85
 JOINED_SPEAKS_AFTER_S = 1.1
 SPOKEN = [3000 + 100 * i for i in range(30)]
 MUTED_AFTER = [9000, 9100]          # sent after the person let go: never heard
+
+
+# a page that holds the person's words until the call is live sends them then, unmute first, all at once: up to a minute
+# of audio, as fast as its socket takes it. Each 100 ms frame is noise of its own, so a frame lost, cut or out of place
+# shows in what the provider heard
+BURST_S = 60.0
+BURST_READY_S = 0.64        # the provider is ready this long after the call is live (06:46:10.75Z to 06:46:11.39Z)
+
+
+def _burst() -> list[bytes]:
+    rnd = random.Random(1221)
+    return [rnd.randbytes(int(RATE * FRAME_S) * 2) for _ in range(round(BURST_S / FRAME_S))]
+
+
+async def _live_then_burst(p: Phone, frames: list[bytes], one_message: bool) -> None:
+    """The page: muted as it joins, then, once the call says it is live, the unmute and the whole of what it held, as
+    one message or frame by frame with no pause, and the mute as the person had let go already."""
+    await p.ws.send(json.dumps({"type": "realtime.input.mute"}))
+    await _until(lambda: any(e.get("type") == "realtime.session.live" for e in p.page), timeout=15)
+    await p.ws.send(json.dumps({"type": "realtime.input.unmute"}))
+    for m in ([b"".join(frames)] if one_message else frames):
+        await p.ws.send(m)
+    await p.ws.send(json.dumps({"type": "realtime.input.mute"}))
+
+
+def _all_of_it_in_order(pcm: bytes, frames: list[bytes]) -> None:
+    sent = b"".join(frames)
+    assert len(pcm) >= len(sent), (len(pcm), len(sent))
+    if pcm[:len(sent)] != sent:
+        at = next(i for i in range(0, len(sent), len(frames[0])) if pcm[i:i + len(frames[0])] != sent[i:i + len(frames[0])])
+        raise AssertionError(f"what the provider heard differs from what was sent from frame {at // len(frames[0])} "
+                             f"of {len(frames)} on (heard {len(pcm)} bytes, sent {len(sent)})")
+    assert not any(pcm[len(sent):]), "after it, only the silence that follows the mute"
+
+
+BURSTS = pytest.mark.parametrize("one_message", [False, True], ids=["frame-by-frame", "one-message"])
 
 
 def _frame(level: int) -> bytes:
@@ -288,6 +329,51 @@ def test_an_unmute_that_comes_right_after_a_mute_leaves_the_gate_open():
     assert asyncio.run(go()) == (True, True)
 
 
+@BURSTS
+def test_a_minute_of_audio_sent_at_once_after_live_reaches_the_provider_whole_and_in_order(mcp_url, one_message):
+    from test_call_e2e import serving
+
+    async def go():
+        fake = FakeRealtime(["Are you still there?"], session_delays=[BURST_READY_S])
+        frames = _burst()
+        async with serving(mcp_url, fake) as (base, _, _):
+            p = await _wake(base)
+            await _live_then_burst(p, frames, one_message)
+            await _awhile(lambda: bool(fake.sessions) and len(fake.sessions[0]["pcm"]) >= len(frames) * len(frames[0]) + RATE * 2,
+                          30)
+            rec = await p.hang_up()
+        return fake, rec, frames
+    fake, rec, frames = asyncio.run(go())
+    assert len(fake.sessions) == 1
+    _all_of_it_in_order(bytes(fake.sessions[0]["pcm"]), frames)
+    assert fake.sessions[0]["largest_append"] <= RATE * 2 * call_mod.AUDIO_PIECE_S      # a minute in one goes as pieces
+    assert rec["undelivered"]["audio_ms"] == 0
+
+
+@BURSTS
+def test_on_gemini_a_minute_of_audio_sent_at_once_after_live_reaches_the_provider_whole_and_in_order(
+        mcp_url, monkeypatch, one_message):
+    pytest.importorskip("google.genai")
+    from test_gemini_call import loopback, serving
+    loopback.__wrapped__(monkeypatch)
+
+    async def go():
+        fake = FakeGemini(["Are you still there?"], setup_delay=BURST_READY_S)
+        frames = _burst()
+        async with serving(mcp_url, fake) as (base, _, _):
+            p = await _wake(base)
+            await _live_then_burst(p, frames, one_message)
+            await _awhile(lambda: bool(fake.connections) and len(fake.connections[0]["pcm"]) >= len(frames) * len(frames[0]) + RATE * 2,
+                          30)
+            rec = await p.hang_up()
+        return fake, rec, frames
+    fake, rec, frames = asyncio.run(go())
+    assert len(fake.connections) == 1 and fake.connections[0]["rate"] == RATE
+    _all_of_it_in_order(bytes(fake.connections[0]["pcm"]), frames)
+    assert fake.connections[0]["largest_input"] <= RATE * 2 * call_mod.AUDIO_PIECE_S
+    assert rec["undelivered"]["audio_ms"] == 0
+
+
 def test_the_audio_held_for_a_session_is_bounded_and_the_latest_of_it_is_kept():
     from pipecat.frames.frames import InputAudioRawFrame
     over = 100                                                              # ten seconds more than it holds
@@ -305,6 +391,32 @@ def test_the_audio_held_for_a_session_is_bounded_and_the_latest_of_it_is_kept():
     asyncio.run(held.flush(send))
     assert sent == frames[over:]                                            # the latest, whole and in order
     assert held.ms == 0 and not held.busy() and round(held.dropped_ms) == over * FRAME_S * 1000
+
+
+def test_what_does_not_fit_goes_from_the_oldest_to_the_sample_and_a_long_message_is_cut_not_dropped(monkeypatch):
+    """One device message can hold a minute: making room for a tenth of a second must not drop all of it."""
+    from pipecat.frames.frames import InputAudioRawFrame
+    monkeypatch.setattr(call_mod, "HELD_AUDIO_MAX_S", 1.0)
+    rnd = random.Random(7)
+
+    def frame(seconds: float):
+        return InputAudioRawFrame(audio=rnd.randbytes(int(RATE * seconds) * 2), sample_rate=RATE, num_channels=1)
+    said = [frame(0.8), frame(0.5), frame(0.25)]           # 1.55 s: the oldest 0.55 s goes, from inside the first
+    held, sent = call_mod.HeldAudio(), []
+    for f in said:
+        held.hold(f)
+    assert round(held.ms) == 1000 and round(held.dropped_ms) == 550
+
+    async def send(f):
+        sent.append(f.audio)
+    asyncio.run(held.flush(send))
+    assert b"".join(sent) == b"".join(f.audio for f in said)[-RATE * 2:]      # the latest second, to the byte
+
+    long = frame(3.0)                                       # one message longer than all that is held
+    held.hold(long)
+    sent.clear()
+    asyncio.run(held.flush(send))
+    assert sent == [long.audio[-RATE * 2:]] and round(held.dropped_ms) == 2550
 
 
 def test_audio_that_did_not_fit_is_counted_as_audio_the_model_never_had(mcp_url, monkeypatch):

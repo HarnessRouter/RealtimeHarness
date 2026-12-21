@@ -131,7 +131,8 @@ class FakeRealtime:
         self.sessions: list[dict] = []          # per connection: what it was told and what it holds
 
     async def start(self) -> str:
-        self._server = await websockets.serve(self._serve, "127.0.0.1", 0)
+        # any size, as the provider takes up to 15 MiB of audio in one append (the harness sends a second at most)
+        self._server = await websockets.serve(self._serve, "127.0.0.1", 0, max_size=None)
         port = self._server.sockets[0].getsockname()[1]
         return f"ws://127.0.0.1:{port}/v1/realtime"
 
@@ -241,6 +242,7 @@ class FakeRealtime:
                 elif t == "input_audio_buffer.append":
                     pcm = base64.b64decode(m.get("audio") or "")
                     s["pcm"] += pcm
+                    s["largest_append"] = max(s.get("largest_append", 0), len(pcm))
                     await self._hear(s, send, pcm)
                 elif t == "response.create":
                     s["creates"] = s.get("creates", 0) + 1

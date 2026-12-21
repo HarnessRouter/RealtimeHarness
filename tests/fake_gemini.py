@@ -198,6 +198,7 @@ class FakeGemini:
         ms = len(pcm) / 2 / rate * 1000
         conn["pcm"] += pcm
         conn["rate"] = rate
+        conn["largest_input"] = max(conn.get("largest_input", 0), len(pcm))
         conn["heard_ms"] = conn.get("heard_ms", 0.0) + ms
         if peak > 1000:
             conn["loud"] += ms

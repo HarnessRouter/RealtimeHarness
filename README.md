@@ -191,17 +191,19 @@ releases the dropped connection at once, opens a new one from what was said so f
 **Nothing waits on a timer.** Words the caller types, a task's result and the caller's audio that come while the
 provider's session is not ready (the call is starting, or its connection is being resumed or replaced) wait for it
 for as long as the call lasts, and go in when it is ready. Audio is held in order and sent before anything the caller
-says after. Since 0.4.16 at most a minute of it is held, the latest: past that the oldest goes, and is counted. An item
-whose connection goes before the provider says it has it goes in again on the next one. If the call ends first, the
-session's `undelivered` counts what never reached the model: `typed` (messages), `results` and `audio_ms`. The
-`realtime.session.ended` event carries the same counts, and so does the `call.ended` log line.
+says after. Since 0.4.16 at most two minutes of it are held, the latest: past that the oldest goes, to the sample, and
+is counted. An item whose connection goes before the provider says it has it goes in again on the next one. If the call
+ends first, the session's `undelivered` counts what never reached the model: `typed` (messages), `results` and
+`audio_ms`. The `realtime.session.ended` event carries the same counts, and so does the `call.ended` log line.
 
 **A call placed to wake a conversation hears what woke it** (0.4.16). A device that is on a new call speaks at once, while
 the call is still opening its tool servers and its provider session. All it sends waits for the call, and its mute and
 unmute take effect where they came among its audio; the latest of them is the one in force. Until 0.4.15 a device that
 muted as it joined (its microphone off) and unmuted right after, before the call ran, left the whole call muted: the
 model heard none of what the caller said. And a hold-to-talk sentence that was let go of before the call was ready was
-lost to the mute that ended it. Both now reach the model whole and in order, before what is said after them.
+lost to the mute that ended it, as was the end of what a device sent all at once just before a mute (a page that holds
+the person's words until the call is live). All of it now reaches the model whole and in order, before what is said
+after it.
 
 ## Every tool result gets an answer
 
@@ -260,7 +262,8 @@ Where a limit is real, it is refused loudly, with its number:
 | A finished session an operator's text turn placed | 86,400 seconds, 100,000 sessions | Settable (`RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX`). A request for a dropped one gets `410 session_expired`. |
 | A call | `max_call_minutes` | The call ends with `budget`. |
 | A provider connection that drops | 2 replacements (8 resumes on Gemini) | The call ends with `provider_closed`. |
-| The caller's audio held for a provider session that is not ready | 60 seconds, the latest | The oldest goes, and is counted in `undelivered.audio_ms` (0.4.16). |
+| The caller's audio held for a provider session that is not ready | 120 seconds, the latest | The oldest goes, and is counted in `undelivered.audio_ms` (0.4.16). |
+| The caller's audio in one message to the provider | 1 second | A longer device message goes as consecutive pieces, in order (0.4.16). |
 | A device that drops | 20 seconds | The call ends with `device_lost`. |
 | A harness's `languages` | 32 codes, 512 characters, 35 per code | The harness is refused. |
 

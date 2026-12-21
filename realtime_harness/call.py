@@ -37,8 +37,10 @@ Data it is only to know (`respond` false; the OpenAI realtime wire and GPT-Live,
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import json
+import math
 import re
 import secrets
 import time
@@ -167,12 +169,30 @@ async def hold_until(ready: Callable[[], bool], over: asyncio.Event | None) -> b
         await asyncio.sleep(0.1)
 
 
-# The most of the caller's audio held for a session that cannot hear it yet (HeldAudio), in seconds. A minute keeps whole
-# what a person says to a call that is waking up or reconnecting: a provider ends a turn at its first pause, and the sentence
-# that woke a call on 2026-12-21 was 15 s. It also bounds what one call keeps for a session that never becomes ready: a
-# minute of 24 kHz 16-bit audio is 2.9 MB. Past it the oldest goes first, so what the session hears is the latest, and what
-# went is counted (`dropped_ms`) with what the model never had.
-HELD_AUDIO_MAX_S = 60.0
+# The most of the caller's audio held for a session that cannot hear it yet (HeldAudio), in seconds. Two minutes keep whole
+# what a person says to a call that is waking up or reconnecting: the sentence that woke a call on 2026-12-21 was 15 s, and
+# a page that holds what the person says until the call is live sends up to a minute of it at once, before the provider's
+# session is ready (0.6 s after live), with the rest of what they say after it. It also bounds what one call keeps for a
+# session that never becomes ready: two minutes of 24 kHz 16-bit audio are 5.8 MB. Past it the oldest goes first, to the
+# sample, so what the session hears is the latest two minutes, and what went is counted (`dropped_ms`) with what the model
+# never had.
+HELD_AUDIO_MAX_S = 120.0
+
+
+# The longest piece of the caller's audio that goes to a provider in one message, in seconds. A device message may hold
+# minutes: a page that held what the person said until the call was live sends it at once, and the server takes a message
+# of up to 16 MiB (uvicorn's default), over eight minutes of 24 kHz 16-bit audio. A provider takes audio in pieces (OpenAI
+# realtime: at most 15 MiB of base64 in one input_audio_buffer.append, about four minutes of it), so what is longer goes
+# on as consecutive pieces of this length, in order, on every wire (MicGate).
+AUDIO_PIECE_S = 1.0
+
+
+def audio_pieces(frame) -> list:
+    """`frame` as pieces of at most AUDIO_PIECE_S, in order, never splitting a sample; itself when it is no longer."""
+    step = max(int((frame.sample_rate or 1) * AUDIO_PIECE_S), 1) * (frame.num_channels or 1) * 2
+    if len(frame.audio) <= step:
+        return [frame]
+    return [dataclasses.replace(frame, audio=frame.audio[i:i + step]) for i in range(0, len(frame.audio), step)]
 
 
 class HeldAudio:
@@ -199,8 +219,17 @@ class HeldAudio:
     def hold(self, frame) -> None:
         self.frames.append(frame)
         self.ms += self._ms(frame)
-        while len(self.frames) > 1 and self.ms > HELD_AUDIO_MAX_S * 1000 + 1e-6:
-            gone = self._ms(self.frames.pop(0))
+        while self.frames and self.ms > HELD_AUDIO_MAX_S * 1000 + 1e-6:
+            # the oldest goes first, to the sample: a frame is one device message, and one message may hold a minute
+            first = self.frames[0]
+            width = (first.num_channels or 1) * 2
+            over = math.ceil((self.ms - HELD_AUDIO_MAX_S * 1000) / 1000 * (first.sample_rate or 1) - 1e-6) * width
+            if over >= len(first.audio):
+                self.frames.pop(0)
+                gone = self._ms(first)
+            else:
+                self.frames[0] = dataclasses.replace(first, audio=first.audio[over:])
+                gone = self._ms(first) - self._ms(self.frames[0])
             self.ms = max(self.ms - gone, 0.0)
             self.dropped_ms += gone
 
@@ -1713,7 +1742,10 @@ def _gate_class():
             if not self.passes(frame):
                 return
             if isinstance(frame, InputAudioRawFrame):
-                self._heard = frame
+                for piece in audio_pieces(frame):           # a long device message goes on as pieces, in order
+                    self._heard = piece
+                    await self.push_frame(piece, direction)
+                return
             await self.push_frame(frame, direction)
     return MicGate
 
