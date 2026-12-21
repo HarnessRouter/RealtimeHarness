@@ -213,7 +213,14 @@ response that began before never read it, even when it ends after.
   way or being cut off, the model's audio played, the caller's turn had its chance) for a second, the harness asks for
   the answer itself, at most three times for one that never begins. Only one response is ever asked for at a time.
 - **Calls in parallel:** each result is answered as it comes. A call that is still running, or never settles, holds
-  none of the others.
+  none of the others. Since 0.4.15 a result that comes while another of the model's calls is still running carries a
+  short note that more is coming: if the model speaks on it, it says only that it is on it, and nothing of how the work
+  is done or of what is not there yet. The last result, and a lone one, carry nothing. The same holds on Gemini Live, and
+  the session record keeps each result as the tool gave it.
+- **What the caller hears while work runs** (0.4.15): a call with tools is told to say, before it looks something up or
+  acts, what it is doing for the caller in their own terms, and while something it started has not answered, only that
+  it is on it: never the names of what it uses, what it has so far, or what it cannot do yet. On GPT-Live the voice and
+  the brain are told the same.
 - **An answer cut off before it said anything** (0.4.12): a response is the answer to what it took in as it began only
   once it ends having said something (audio, text or a function call), or completed. Cancelled, incomplete or failed with
   no output at all, as when the caller barges in a few milliseconds after it began, it spoke to none of it: each result

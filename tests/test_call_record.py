@@ -163,11 +163,11 @@ def test_a_provider_drop_fails_a_turn_it_cut_off_and_keeps_one_it_had_answered()
     asyncio.run(go())
 
 
-def test_a_call_with_tools_is_told_to_say_so_before_using_one():
-    from realtime_harness.call import SAY_BEFORE_A_TOOL, call_instructions
-    assert call_instructions("Be brief.", True) == "Be brief.\n\n" + SAY_BEFORE_A_TOOL
+def test_a_call_with_tools_is_told_how_to_speak_of_its_work():
+    from realtime_harness.call import WHILE_YOU_WORK, call_instructions
+    assert call_instructions("Be brief.", True) == "Be brief.\n\n" + WHILE_YOU_WORK
     assert call_instructions("Be brief.", False) == "Be brief."
-    assert call_instructions("", True) == SAY_BEFORE_A_TOOL and call_instructions("", False) is None
+    assert call_instructions("", True) == WHILE_YOU_WORK and call_instructions("", False) is None
 
 
 def test_each_provider_response_is_its_own_message():
