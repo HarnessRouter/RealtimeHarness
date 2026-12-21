@@ -1,15 +1,16 @@
-"""While a call of the model's is still running, the caller hears only that the work is under way (NutchContract,
+"""While a call of the model's is still running, the caller hears only that the work is under way (a hosted call,
 2026-12-21: with two calls under way, the first result was answered as it came, and the model told the caller that the
 other "search" was "still running" and what "tool list" it had meanwhile). A result that comes while another call of the
 model's is open carries call.STILL_COMING; the last one, and a lone one, carry nothing. Nothing the harness gives the
-model to say, or puts beside a result, names how the work is done (CAT, 2026-12-21: no internals in what a caller hears)."""
+model to say, or puts beside a result, names how the work is done: a caller hears nothing of how it works."""
 import asyncio
 import json
 import re
 
 from fake_provider import FakeRealtime
-from realtime_harness import call, gemini_call, live
 from test_call_e2e import Phone, serving
+
+from realtime_harness import call, gemini_call, live
 
 # words that name how the work is done: none is in what the model is given to say or to read beside a result
 INTERNAL = re.compile(r"tool|list|search|mcp|harness|gateway", re.IGNORECASE)
@@ -42,7 +43,7 @@ def test_a_result_that_comes_while_another_call_runs_carries_the_note_and_the_la
     """One response calls weather (fast) and order_status (0.8 s): weather's result comes while the order's call runs."""
     async def go():
         fake = FakeRealtime(["What is the weather and my order?"], tool_delay=0.8)
-        async with serving(mcp_url, fake) as (base, server, creds):
+        async with serving(mcp_url, fake) as (base, _server, _creds):
             p = await Phone(base).call()
             await p.say()
             assert await _until(lambda: len(_outputs(fake)) == 2)
@@ -60,7 +61,7 @@ def test_a_result_that_comes_while_another_call_runs_carries_the_note_and_the_la
 def test_a_lone_call_carries_no_note(mcp_url):
     async def go():
         fake = FakeRealtime(["Where is my order?"], tool_delay=0.3)
-        async with serving(mcp_url, fake) as (base, server, creds):
+        async with serving(mcp_url, fake) as (base, _server, _creds):
             p = await Phone(base).call()
             await p.say()
             assert await _until(lambda: len(_outputs(fake)) == 1)

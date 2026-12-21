@@ -76,7 +76,7 @@ MAX_PROVIDER_RESUMES = 8
 # Design §5.2: the provider waits on a tool in silence, so the caller hears why before the wait starts, in their own terms.
 # And while a call of the model's is still running, the model says only that it is on it: with two calls under way, the
 # first result is answered as it comes (Pipecat answers each result on its own), and the model told a caller that the
-# other "search" was "still running" and what "tool list" it had meanwhile (NutchContract, 2026-12-21): the caller is told
+# other "search" was "still running" and what "tool list" it had meanwhile (a hosted call, 2026-12-21): the caller is told
 # nothing of how the work is done, nor of what is not there yet.
 WHILE_YOU_WORK = ("Before you look something up or act for the caller, say in a few words, in their terms, what you are "
                   "doing for them. Until it answers, say only that you are on it: never name what you use, what you have "
@@ -92,6 +92,8 @@ STILL_COMING = ("(More of what you started is still running, and its answer will
 def still_coming(result: str) -> str:
     """A result of the model's call, with STILL_COMING after it: another of its calls has not answered yet."""
     return f"{result}\n\n{STILL_COMING}"
+
+
 DEVICE_EVENTS = {"realtime.input.mute", "realtime.input.unmute", "realtime.response.cancel", "realtime.session.end",
                  "realtime.input.text", "realtime.input_response"}
 # What a caller types and what an operator puts into a call have no length limit of the harness's: the provider has each
