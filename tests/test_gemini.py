@@ -143,7 +143,7 @@ def test_standalone_a_sessions_model_picks_its_provider(monkeypatch):
     assert u.path == "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     with pytest.raises(CredentialError) as e:
         asyncio.run(creds.connect("gpt-realtime-2.1"))
-    assert "only GEMINI_API_KEY" in str(e.value)
+    assert "only a Gemini credential" in str(e.value)
     monkeypatch.setenv("OPENAI_API_KEY", "o-key")
     both = creds_mod.from_env()
     assert asyncio.run(both.connect("gpt-realtime-2.1")).provider == "openai"

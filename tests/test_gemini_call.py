@@ -55,7 +55,19 @@ class MintedGemini(Credentials):
 
 @contextlib.asynccontextmanager
 async def serving(mcp_url: str, fake: FakeGemini, voice: str = "marin", languages: list[str] | None = None, **harness):
-    creds = MintedGemini(await fake.start())
+    async with _served(mcp_url, fake, MintedGemini(await fake.start()), voice, languages, **harness) as up:
+        yield up
+
+
+@contextlib.asynccontextmanager
+async def serving_with(mcp_url: str, fake: FakeGemini, creds: Credentials):
+    """The server on credentials of the test's own; its address."""
+    async with _served(mcp_url, fake, creds, "marin", None) as (base, _server, _creds):
+        yield base
+
+
+@contextlib.asynccontextmanager
+async def _served(mcp_url: str, fake: FakeGemini, creds: Credentials, voice: str, languages: list[str] | None, **harness):
     server = Server([HarnessConfig(id="desk", name="Desk", instructions="Answer in English.", voice=voice,
                                    default_model=MODEL, mcp_servers=[McpServer("fx", mcp_url)],
                                    languages=list(languages or []), **harness)], creds, {KEY},

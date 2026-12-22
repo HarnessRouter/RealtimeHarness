@@ -24,6 +24,12 @@ Credentials (design §1.3): a Gemini API key (`x-goog-api-key`) opens `BidiGener
 `Authorization: Token …` or `?access_token=`. A token minted with `uses: 1` opens one session, and that session
 can be resumed on it (`sessionResumption`); a token whose `fieldMask` is `model` holds the session to its model
 whatever the setup names.
+
+On Google Cloud (Vertex AI, or Agent Platform) the same messages go over a different address, with a Google Cloud
+access token as the bearer and the model named by its project and location (`projects/…/locations/…/publishers/google/
+models/…`). Measured on gemini-3.8-live at the `eu` and `us` multi-regions on 2026-12-22: the setup, the BLOCKING call
+with its id, the transcript and the turn's end are the same; the usage names the answer's tokens `candidatesTokenCount`
+and `candidatesTokensDetails`. It mints no ephemeral token.
 """
 from __future__ import annotations
 
@@ -39,6 +45,8 @@ KEY_METHOD = "BidiGenerateContent"                       # opened with a Gemini 
 TOKEN_METHOD = "BidiGenerateContentConstrained"          # opened with an ephemeral token
 TOKEN_PREFIX = "auth_tokens/"
 DEFAULT_MODEL = "gemini-3.8-live"
+VERTEX_PATH = "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+_VERTEX_MODEL = re.compile(r"^projects/[a-z0-9:.-]+/locations/[a-z0-9-]+/publishers/google/models/[A-Za-z0-9._-]+$")
 OUTPUT_RATE = 24000             # the model's audio, PCM16 mono: the rate the harness runs every path at
 OPEN_TIMEOUT_S = 15
 EVENT_TIMEOUT_S = 120           # no message from the provider for this long ends a typed turn as failed
@@ -55,10 +63,35 @@ def is_gemini(model: str) -> bool:
     return m.startswith("gemini-") or m.startswith("models/gemini-")
 
 
+def vertex_url(location: str) -> str:
+    """The Live API's WebSocket address on Google Cloud, for a location: a multi-region (`eu`, `us`), whose processing
+    stays inside it, `global`, or a region."""
+    loc = str(location or "").strip().lower()
+    if not re.fullmatch(r"[a-z]+(-[a-z]+[0-9]+)?", loc):
+        raise ValueError("not a Google Cloud location")
+    host = (f"aiplatform.{loc}.rep.googleapis.com" if loc in ("eu", "us") else
+            "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com")
+    return f"wss://{host}{VERTEX_PATH}"
+
+
+def vertex_model(project: str, location: str, model: str) -> str:
+    """A model as Google Cloud's Live API names it."""
+    name = (f"projects/{str(project or '').strip()}/locations/{str(location or '').strip().lower()}"
+            f"/publishers/google/models/{str(model or '').strip().removeprefix('models/')}")
+    if not _VERTEX_MODEL.match(name):
+        raise ValueError("not a Google Cloud project, location and model")
+    return name
+
+
+def on_vertex(model: str) -> bool:
+    """Whether a connection's model is named the way Google Cloud names it (vertex_model)."""
+    return bool(_VERTEX_MODEL.match(str(model or "")))
+
+
 def model_name(model: str) -> str:
-    """The model as the setup names it: `models/<id>`."""
+    """The model as the setup names it: `models/<id>`, or Google Cloud's own name as it is."""
     m = str(model or "").strip()
-    return m if m.startswith("models/") else f"models/{m}"
+    return m if m.startswith("models/") or on_vertex(m) else f"models/{m}"
 
 
 def live_url(token: bool, host: str = HOST, scheme: str = "wss") -> str:
@@ -84,14 +117,15 @@ def voice_of(voice: str) -> str | None:
 
 
 def _version(model: str) -> tuple[int, int] | None:
-    m = re.search(r"gemini(?:-[a-z]+)*-(\d+)(?:\.(\d+))?", str(model or ""))
+    # the model's own part: a Google Cloud name starts with a project, which may be called anything
+    m = re.search(r"gemini(?:-[a-z]+)*-(\d+)(?:\.(\d+))?", str(model or "").rsplit("/", 1)[-1])
     return (int(m.group(1)), int(m.group(2) or 0)) if m else None
 
 
 def thinks_in_background(model: str) -> bool:
     """A Live thinking model (3.8 extended thinking on): it takes NON_BLOCKING calls only."""
     v = _version(model)
-    return "thinking" in str(model or "") and v is not None and v >= (3, 8)
+    return "thinking" in str(model or "").rsplit("/", 1)[-1] and v is not None and v >= (3, 8)
 
 
 def call_behavior(model: str) -> str | None:
@@ -187,15 +221,17 @@ def usage_of(um) -> dict | None:
     Gemini counts a tool result fed back to the model apart from the prompt (`toolUsePromptTokenCount`), and the
     thinking apart from the response (`thoughtsTokenCount`), and both are input and output it charges for; its
     `totalTokenCount` leaves the thinking out (measured), so the total here is the sum. Audio is the AUDIO entry
-    of each modality list, and images are `image_usage`."""
+    of each modality list, and images are `image_usage`. Google Cloud names the answer's tokens `candidates…` where the
+    Gemini API names them `response…`."""
     if not isinstance(um, dict) or not um:
         return None
+    said = "candidates" if um.get("responseTokenCount") is None and um.get("candidatesTokenCount") is not None else "response"
     inp = _n(um.get("promptTokenCount")) + _n(um.get("toolUsePromptTokenCount"))
-    out = _n(um.get("responseTokenCount")) + _n(um.get("thoughtsTokenCount"))
+    out = _n(um.get(f"{said}TokenCount")) + _n(um.get("thoughtsTokenCount"))
     u = {"input_tokens": inp, "output_tokens": out, "total_tokens": inp + out,
          "cache_read_tokens": _n(um.get("cachedContentTokenCount"))}
     audio_in = _modality(um.get("promptTokensDetails"), "AUDIO") + _modality(um.get("toolUsePromptTokensDetails"), "AUDIO")
-    audio_out = _modality(um.get("responseTokensDetails"), "AUDIO")
+    audio_out = _modality(um.get(f"{said}TokensDetails"), "AUDIO")
     if audio_in:
         u["input_audio_tokens"] = audio_in
     if audio_out:
@@ -467,3 +503,16 @@ def minted_connection(d: dict, ref: dict):
         raise CredentialError("the server's mint answered without a usable credential")
     return Connection(url=live_url(True, host), headers={"Authorization": f"Token {secret}"}, model=model, ref=ref,
                       provider="gemini")
+
+
+def handed_vertex(d: dict, ref: dict):
+    """A server's answer for a Gemini connection on Google Cloud (`provider: "gemini-vertex"`): the socket to open (the
+    server's own relay, or Google's), a bearer good for this connection, and the model as Google Cloud names it. Google
+    Cloud mints no token narrower than its account's own, so a server that keeps its account to itself relays."""
+    from .credentials import Connection, CredentialError, _loopback
+    u = urllib.parse.urlsplit(str(d.get("url") or ""))
+    token, model = str(d.get("token") or ""), str(d.get("model") or "")
+    if not (u.scheme == "wss" or (u.scheme == "ws" and _loopback(u.hostname))) or not u.hostname or not token \
+            or not on_vertex(model):
+        raise CredentialError("the server's mint answered without a usable Gemini credential")
+    return Connection(url=u.geturl(), headers={"Authorization": f"Bearer {token}"}, model=model, ref=ref, provider="gemini")

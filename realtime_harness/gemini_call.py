@@ -163,6 +163,18 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             if self._rth_conn is None:
                 self._rth_conn = await connections()
             conn = self._rth_conn
+            if gemini.on_vertex(conn.model):
+                # Google Cloud: the library opens the address it is given, with the headers it is given, and speaks
+                # Vertex AI's names on it (no project or location of its own, so it looks for no other sign-in)
+                self._client = Client(vertexai=True, http_options=update_google_client_http_options(
+                    HttpOptions(base_url=conn.url, headers=dict(conn.headers))))
+                if urllib.parse.urlsplit(conn.url).scheme == "ws":
+                    # a server's relay on this machine (credentials take ws:// for a loopback host only): the library
+                    # hands a TLS context to every socket, and a plain one refuses it
+                    self._client._api_client._websocket_ssl_ctx = {}
+                self._settings.model = conn.model
+                await super()._connect(session_resumption_handle)
+                return
             u = urllib.parse.urlsplit(conn.url)
             base = f"{'http' if u.scheme in ('ws', 'http') else 'https'}://{u.netloc}"     # the library adds /ws/…
             self._client = Client(api_key=gemini.secret_of(conn.headers), http_options=update_google_client_http_options(
@@ -297,8 +309,11 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
 
         async def _rth_resume(self) -> bool:
             """The same session on a new connection, with the same credential (an ephemeral token resumes the
-            session it opened, measured): the provider keeps the conversation."""
+            session it opened, measured): the provider keeps the conversation. On Google Cloud the session is the
+            project's, not a token's, and a server's bearer opens one connection: a new one is asked for."""
             handle = self._session_resumption_handle
+            if self._rth_conn is not None and gemini.on_vertex(self._rth_conn.model):
+                self._rth_conn = None
             self._rth_switching = True
             try:
                 await self._rth_disconnect()
