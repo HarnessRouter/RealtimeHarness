@@ -20,6 +20,7 @@ account by default, or RTH_BRAIN_BASE_URL with RTH_BRAIN_API_KEY.
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import ipaddress
 
@@ -163,6 +164,53 @@ class GeminiKey(Credentials):
                           provider="gemini")
 
 
+class GeminiVertex(Credentials):
+    """Gemini Live on Google Cloud (Vertex AI), signed in as this machine's Google Cloud identity: Application Default
+    Credentials (a service account's file, a workload identity, or `gcloud auth application-default login`). Named the
+    way Google's own client library names it: GOOGLE_GENAI_USE_VERTEXAI=true, GOOGLE_CLOUD_PROJECT and
+    GOOGLE_CLOUD_LOCATION. At the location `eu` Google processes the call inside the European Union."""
+
+    def __init__(self, project: str | None = None, location: str | None = None, token=None):
+        self.project = (project or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+        self.location = (location or os.environ.get("GOOGLE_CLOUD_LOCATION") or "").strip().lower()
+        if not self.project or not self.location:
+            raise CredentialError("Gemini Live on Vertex AI needs GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION")
+        try:
+            self.url = gemini.vertex_url(self.location)
+            gemini.vertex_model(self.project, self.location, gemini.DEFAULT_MODEL)
+        except ValueError:
+            raise CredentialError("GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION is not one Google Cloud has") from None
+        self._token = token or self._adc
+        self._creds = None
+
+    def _adc(self) -> str:
+        """A Google Cloud access token, kept by the library until it is close to its end."""
+        try:
+            import google.auth
+            import google.auth.transport.requests
+        except ImportError:
+            raise CredentialError("Gemini Live on Vertex AI needs the harness's gemini extra "
+                                  "(pip install 'realtime-harness[gemini]')") from None
+        try:
+            if self._creds is None:
+                self._creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+            if not self._creds.valid:
+                self._creds.refresh(google.auth.transport.requests.Request())
+        except Exception as e:  # noqa: BLE001  # the type only: the library's words can name a file or an account
+            raise CredentialError(f"this machine has no Google Cloud sign-in that works ({type(e).__name__})") from None
+        return str(self._creds.token or "")
+
+    async def connect(self, model: str) -> Connection:
+        try:
+            name = gemini.vertex_model(self.project, self.location, model)
+        except ValueError:
+            raise CredentialError(f"{model} is not a model Vertex AI can name") from None
+        token = await asyncio.to_thread(self._token)
+        if not token:
+            raise CredentialError("Google Cloud answered without an access token")
+        return Connection(url=self.url, headers={"Authorization": f"Bearer {token}"}, model=name, ref={}, provider="gemini")
+
+
 class ByModel(Credentials):
     """The credentials a session's model needs: Gemini Live for a `gemini-…` model, the OpenAI realtime wire
     (Azure OpenAI or OpenAI) for any other. Either may be absent, and a model whose side has none is refused."""
@@ -175,10 +223,11 @@ class ByModel(Credentials):
     def _for(self, model: str) -> Credentials:
         if gemini.is_gemini(model):
             if self.gemini is None:
-                raise CredentialError(f"{model} is a Gemini Live model, and this server has no GEMINI_API_KEY")
+                raise CredentialError(f"{model} is a Gemini Live model, and this server has no Gemini credential (GEMINI_API_KEY, or "
+                                      "GOOGLE_GENAI_USE_VERTEXAI for Vertex AI)")
             return self.gemini
         if self.openai is None:
-            raise CredentialError(f"{model} is not a Gemini Live model, and this server has only GEMINI_API_KEY")
+            raise CredentialError(f"{model} is not a Gemini Live model, and this server has only a Gemini credential")
         return self.openai
 
     async def connect(self, model: str) -> Connection:
@@ -265,10 +314,13 @@ def _loopback(host: str | None) -> bool:
 def _minted(d, ref: dict) -> Connection:
     """A server's mint answer as a connection: the provider's host, the deployment, and the client secret as
     the bearer that opens the socket. An answer with `provider: "gemini"` is a Gemini Live ephemeral token
-    (gemini.minted_connection)."""
+    (gemini.minted_connection), and one with `provider: "gemini-vertex"` a Gemini Live connection on Google Cloud
+    (gemini.handed_vertex)."""
     d = d if isinstance(d, dict) else {}
     if str(d.get("provider") or "").lower() == "gemini":
         return gemini.minted_connection(d, ref)
+    if str(d.get("provider") or "").lower() == "gemini-vertex":
+        return gemini.handed_vertex(d, ref)
     if str(d.get("provider") or "").lower() == "openai-live":
         # GPT-Live: the server hands the live endpoint (the provider's, or its own relay of it) and a bearer good for this
         # connection; the session names the voice deployment in session.start (live.py), not in the URL
@@ -334,7 +386,8 @@ class ServerCall(Credentials):
 
 def from_env() -> Credentials:
     """The credentials this process was given: a server's mint; else Azure or OpenAI for the OpenAI realtime
-    wire, and GEMINI_API_KEY for Gemini Live, each session taking the one its model needs (ByModel)."""
+    wire, and for Gemini Live GEMINI_API_KEY, or Google Cloud where GOOGLE_GENAI_USE_VERTEXAI says so, each session
+    taking the one its model needs (ByModel)."""
     if os.environ.get("RTH_SERVER_URL"):
         return HarnessRouterMint()
     openai: Credentials | None = None
@@ -342,10 +395,14 @@ def from_env() -> Credentials:
         openai = AzureKey()
     elif os.environ.get("OPENAI_API_KEY"):
         openai = OpenAIKey()
-    gem = GeminiKey() if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else None
+    if (os.environ.get("GOOGLE_GENAI_USE_VERTEXAI") or "").strip().lower() in ("true", "1"):
+        gem: Credentials | None = GeminiVertex()
+    else:
+        gem = GeminiKey() if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else None
     if openai is None and gem is None:
         raise CredentialError("no provider credentials: set RTH_SERVER_URL (a HarnessRouter server), "
-                              "AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY")
+                              "AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or "
+                              "GOOGLE_GENAI_USE_VERTEXAI with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION")
     return ByModel(openai, gem)
 
 

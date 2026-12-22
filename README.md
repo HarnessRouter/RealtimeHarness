@@ -313,10 +313,15 @@ A session's model picks its provider. One server with both credentials serves bo
 |---|---|---|---|
 | Azure OpenAI | `gpt-realtime-2.1` (a deployment), on the OpenAI realtime wire | `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`, or a server's short-lived credential | **R-01 to R-11, 11/11**, over WebSocket and WebRTC, through a server's short-lived credential, 2026-10-27 ([report](docs/reports/realtime-checks-2026-10-27.json)) |
 | Gemini Live | `gemini-3.8-live`, on Google's Live API (Gemini API, `v1beta`) | `GEMINI_API_KEY`, or an ephemeral token per connection from a server | **R-01 to R-11, 11/11**, over WebSocket and WebRTC, with a key ([report](docs/reports/realtime-checks-gemini-3.8-live-2026-11-30.json)) and with an ephemeral token per connection ([report](docs/reports/realtime-checks-gemini-3.8-live-token-2026-11-30.json)), 2026-11-30 |
+| Gemini Live on Google Cloud (Vertex AI) | `gemini-3.8-live` | `GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, signed in with [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials); or a server's relay, with a bearer per connection | **R-01 to R-11, 11/11**, over WebSocket and WebRTC, at the location `eu`, 2026-12-21 ([report](docs/reports/realtime-checks-gemini-3.8-live-vertex-eu-2026-12-21.json)) |
 | OpenAI | the OpenAI realtime wire | `OPENAI_API_KEY` | Not measured. It uses the same wire as Azure OpenAI. |
 | Azure OpenAI, OpenAI | `gpt-live-1.2`, `gpt-live-1.1` (GPT-Live: a voice, with a brain model, [below](#gpt-live-a-voice-and-a-brain)) | as above, for the voice and the brain; or `RTH_BRAIN_BASE_URL` for the brain | A live check on Azure OpenAI, 2026-12-19, both models with a gpt-5.5 brain: a spoken question and typed words, each answered with an MCP tool, recorded as one turn each. R-01 to R-11 not run on it yet. |
 
-Not supported yet: Vertex AI for Gemini, Nova Sonic, Grok Voice and the other providers in
+**To keep Gemini calls in the European Union,** set `GOOGLE_CLOUD_LOCATION=eu`: Google processes the call
+[inside EU member states](https://docs.cloud.google.com/gemini/platform/resources/data-residency) there. The Gemini API
+(`GEMINI_API_KEY`) makes no such promise. With `GOOGLE_GENAI_USE_VERTEXAI=true` the key is not used, even if it is set.
+
+Not supported yet: Nova Sonic, Grok Voice and the other providers in
 [design §10](docs/design.md), each until it is measured. A Gemini Live model answers in audio only, so a typed
 turn on it is spoken, its text is the provider's transcript, and it is billed as audio output.
 
@@ -432,6 +437,7 @@ and writes the report.
 | Gemini Live `gemini-3.8-live`, a Gemini API key, WebSocket and WebRTC | the 0.2.0 branch | 2026-11-30 | **11/11** ([report](docs/reports/realtime-checks-gemini-3.8-live-2026-11-30.json)) |
 | Gemini Live `gemini-3.8-live`, an ephemeral token per connection, WebSocket and WebRTC | the 0.2.0 branch | 2026-11-30 | **11/11** ([report](docs/reports/realtime-checks-gemini-3.8-live-token-2026-11-30.json)) |
 | Gemini Live `gemini-3.8-live`, a Gemini API key, WebSocket and WebRTC | 0.2.1 | 2026-11-30 | **11/11** ([report](docs/reports/realtime-checks-gemini-3.8-live-0.2.1-2026-11-30.json)) |
+| Gemini Live `gemini-3.8-live` on Google Cloud (Vertex AI), location `eu`, WebSocket and WebRTC | the 0.4.17 branch | 2026-12-21 | **11/11** ([report](docs/reports/realtime-checks-gemini-3.8-live-vertex-eu-2026-12-21.json)) |
 | UHP `2026-10-04` conformance suite, class `core`, on text turns (Azure OpenAI `gpt-realtime-2.1`) | 0.1.0.dev0 | 2026-10-27 | **40/40** ([report](docs/reports/uhp-conformance-core-2026-10-27.json)) |
 | UHP `2026-10-19` conformance suite (`2026.10.19.post12`), class `full`, strict, as HarnessRouter Community Edition's Realtime base (Azure OpenAI `gpt-realtime-2.1`): the harness behind HarnessRouter, which serves the full class's files, branching and input requests around it | 0.2.1 | 2026-12-02 | **111/111** ([report](docs/reports/uhp-conformance-full-in-harnessrouter-2026-12-02.json)) |
 

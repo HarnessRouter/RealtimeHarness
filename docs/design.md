@@ -167,7 +167,7 @@ from a test machine in the US: first by hand, on the raw wire, then through the 
 | Function calling | Declared in the setup; called by `toolCall`; answered by `toolResponse` matched by `id`; no automatic handling. 3.8 Live runs calls NON_BLOCKING unless declared `BLOCKING`. [Tools](https://aistudio.google.com/docs/live-api/tools), [3.8 Live migration notes](https://aistudio.google.com/docs/models/gemini-3.8-live) |
 | Transcription | `inputAudioTranscription` and `outputAudioTranscription` in the setup; the native audio models answer in AUDIO only, and the output transcript is their text. Input audio 16-bit PCM, 16 kHz natively (another rate is resampled when its MIME type says it); output 24 kHz. [Capabilities](https://aistudio.google.com/docs/live-api/capabilities) |
 | Ephemeral tokens | `POST /v1beta/auth_tokens` with the key (`x-goog-api-key`): `uses`, `expireTime` (default 30 minutes), `newSessionExpireTime` (default 1 minute), `bidiGenerateContentSetup` and `fieldMask` to lock fields. The answer's `name` is the token; it opens `BidiGenerateContentConstrained` as `?access_token=` or `Authorization: Token`. Live API only, `v1beta` only, preview. [Ephemeral tokens](https://aistudio.google.com/docs/live-api/ephemeral-tokens), [Live API reference](https://aistudio.google.com/api-reference/live) |
-| How it is reached | The Gemini API: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` with a Gemini API key, or `…BidiGenerateContentConstrained` with an ephemeral token. Vertex AI serves the Live API too, with Google Cloud credentials and no ephemeral token; this harness uses the Gemini API. [WebSocket guide](https://aistudio.google.com/docs/live-api/get-started-websocket) |
+| How it is reached | The Gemini API: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` with a Gemini API key, or `…BidiGenerateContentConstrained` with an ephemeral token. Vertex AI serves the Live API too, with Google Cloud credentials and no ephemeral token; this harness opens either (Vertex AI from 0.4.17: `LlmBidiService/BidiGenerateContent`, the model named by project and location). [WebSocket guide](https://aistudio.google.com/docs/live-api/get-started-websocket) |
 | Usage | `usageMetadata`: `promptTokenCount`, `cachedContentTokenCount`, `responseTokenCount`, `toolUsePromptTokenCount`, `thoughtsTokenCount`, `totalTokenCount` and the per-modality lists. The reference does not say whether it is per turn or for the session. [Live API reference](https://aistudio.google.com/api-reference/live) |
 
 **What was measured:**
@@ -192,7 +192,7 @@ from a test machine in the US: first by hand, on the raw wire, then through the 
 | A call past one connection's lifetime | One call on one ephemeral token, a question, 11.5 minutes of silence, a second question. Gemini closed the connection at exactly 10 minutes (1011, "The service is currently unavailable."), with no `goAway` before it; the harness resumed the session on the same token, connected again 1.1 s later, and the model answered the second question from the first ("You just asked about the weather in Paris"). One token served the whole call. |
 
 Still to measure on Gemini: whether `goAway` comes before a connection's end at all (it did not in the one call
-held past ten minutes), the usage against Google's own billing for the same session, and Vertex AI.
+held past ten minutes), and the usage against Google's own billing for the same session.
 
 ## 2. First principles: what a harness for a realtime model is
 
@@ -615,7 +615,7 @@ Model ids are confirmed from each provider's model list at measurement, not copi
 | OpenAI (gpt-realtime family) | OpenAI Realtime | WebSocket | yes | output can follow | yes | documented | docs read; **to measure** |
 | OpenAI GPT-Live | GPT-Live | WebSocket | delegation | yes | yes | documented | docs read; **to measure** |
 | Azure OpenAI (gpt-realtime deployment) | OpenAI Realtime | WebSocket | yes | as OpenAI | yes | not documented | first to measure |
-| Gemini Live (Gemini API; Vertex AI) | Gemini Live | WebSocket | yes | 3.8 Live and 2.5 Flash Live; 3.8 Extended Thinking async only; 3.1 Flash Live none | Gemini API only; the model lockable (measured) | no | **measured** on `gemini-3.8-live` through the Gemini API (§1.8), 11/11 realtime checks; Vertex AI not measured |
+| Gemini Live (Gemini API; Vertex AI) | Gemini Live | WebSocket | yes | 3.8 Live and 2.5 Flash Live; 3.8 Extended Thinking async only; 3.1 Flash Live none | Gemini API only; the model lockable (measured) | no | **measured** on `gemini-3.8-live` through the Gemini API (§1.8), 11/11 realtime checks, and through Vertex AI at the location `eu`, 11/11 |
 | Nova Sonic (Bedrock) | Nova Sonic | HTTP/2 SigV4 | yes | undocumented | STS | no | docs read; **to measure** |
 | xAI Grok Voice | OpenAI Realtime (compatible) | WebSocket | yes | not documented | yes, cannot lock | no | docs read; **to measure** |
 | Azure Voice Live | Azure Voice Live | WebSocket | results only on a later context update (§3.1) | errors on intermediate results | Entra | no | after the first release |
