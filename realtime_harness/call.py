@@ -399,6 +399,14 @@ class CallRecord:
         live["text"] += delta
         self.event({"type": "realtime.input_transcript.delta", "item_id": live["id"], "delta": delta})
 
+    def user_saying_whole(self, text: str, source: str | None = None) -> None:
+        """As user_saying, where the provider's piece is all of the utterance so far (GPT-Live's) and not what is new in it:
+        what it adds to the words already sent goes on the stream. Words the provider changed that were already sent stay as
+        they were until the final ones (user_said) take their place."""
+        live = self._saying.get(source or "")
+        had, text = live["text"] if live else "", text.lstrip()
+        self.user_saying(text[len(had):], source)
+
     def user_said(self, text: str, source: str | None = None) -> None:
         live = self._saying.pop(source or "", None)
         item = {"id": live["id"] if live else _id("msg"), "type": "message", "role": "user", "status": "completed",
@@ -1592,6 +1600,12 @@ def _transcript_source(frame) -> str | None:
     return src if isinstance(src, str) and src else None
 
 
+def _is_whole(frame) -> bool:
+    """Whether an interim transcript's text is all of the utterance so far: Pipecat's GPT-Live service accumulates it, and its
+    event is the wire's session transcript delta; the realtime and Gemini Live services pass each piece as it comes."""
+    return type(getattr(frame, "result", None)).__module__.startswith("pipecat.services.openai.live.")
+
+
 def _recorder_class():
     from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
                                        ExternalFunctionCallCancelFrame, ExternalFunctionCallInProgressFrame,
@@ -1623,7 +1637,7 @@ def _recorder_class():
                 # the caller's words before they are final (OpenAI's input_audio_transcription.delta, Gemini Live's
                 # input_transcription pieces): shown live, recorded only once final
                 if f.text:
-                    self.record.user_saying(f.text, _transcript_source(f))
+                    (self.record.user_saying_whole if _is_whole(f) else self.record.user_saying)(f.text, _transcript_source(f))
             elif isinstance(f, TranscriptionFrame):
                 if f.text and f.text.strip():
                     self.record.user_said(f.text.strip(), _transcript_source(f))

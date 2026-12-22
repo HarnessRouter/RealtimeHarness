@@ -74,8 +74,11 @@ def test_the_voice_hands_the_question_to_the_brain_which_runs_the_tool_and_the_v
             p = await Phone(base).call({"model": MODEL})
             await p.say()
             await p.answers(1)
-            return await p.hang_up(), creds
-    rec, creds = asyncio.run(go())
+            return await p.hang_up(), creds, p.events
+    rec, creds, events = asyncio.run(go())
+    # the caller's words as they are said: each once, though the provider's service sends all of them again with every word
+    said = [e["delta"] for e in events if e["type"] == "realtime.input_transcript.delta"]
+    assert len(said) > 1 and "".join(said).strip() == "What is the weather in Paris?"
     t = rec["responses"][0]
     assert t["input"][0]["content"][0]["text"].strip() == "What is the weather in Paris?"
     # one turn: the question, the voice's own line, the brain's tool call and its result, and the answer

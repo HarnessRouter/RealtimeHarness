@@ -275,3 +275,14 @@ def test_a_final_transcript_with_no_pieces_before_it_is_as_before_and_empty_piec
     rec.user_said("Just this.")
     assert [e["type"] for e in events] == ["realtime.input_transcript.done"]
     assert rec.pending_input[0]["content"][0]["text"] == "Just this."
+
+
+def test_a_provider_that_sends_the_utterance_so_far_streams_each_word_once():
+    rec, events = _record()
+    for so_far in (" 好,", " 好,你", " 好,你现在", " 好,你现在", " 好,你现在知道 吗"):
+        rec.user_saying_whole(so_far)
+    rec.user_said("好,你现在知道吗")
+    deltas = [e["delta"] for e in events if e["type"] == "realtime.input_transcript.delta"]
+    assert deltas == ["好,", "你", "现在", "知道 吗"]
+    rec.user_saying_whole("好")                    # the next utterance starts over
+    assert [e["delta"] for e in events if e["type"] == "realtime.input_transcript.delta"][-1] == "好"
