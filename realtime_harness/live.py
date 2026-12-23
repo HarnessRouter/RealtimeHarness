@@ -26,7 +26,10 @@ import dataclasses
 import json
 import re
 import secrets
+import time
 from typing import TYPE_CHECKING, Awaitable, Callable
+
+import httpx
 
 from . import logs
 
@@ -97,6 +100,20 @@ USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voi
 # How a provider says no to a text, when the brain's request fails: the status of a request it will not take, or, in a stream
 # that had begun, words that say it is too long. Any other failure is not the text's, which stays in the conversation.
 REFUSED_STATUS = (400, 413, 422)
+# ... and the statuses that say the brain cannot be used at all (its credential, its account or the model's name): asking
+# again would be refused again, so the call says so and ends. Every other failure leaves the call on, and the caller is told.
+GONE_STATUS = (401, 402, 403, 404)
+BRAIN_DOWN = "Something went wrong while working that out, so there is no answer yet. The caller can ask again."
+BRAIN_GONE = "This call has to end now: the model it thinks with cannot be used. Another can be chosen in the agent's settings."
+# A brain that says nothing for this long, in one request, has failed: it is asked once more, and then the caller is told. The
+# client's own limit is ten minutes, and the caller is waiting on the line
+BRAIN_SILENT_S = 60.0
+BRAIN_RETRIES = 1
+# ... and until then the caller is not left in silence: this much is said once the brain has worked on one request this long,
+# and again as it is asked the second time
+STILL_AFTER_S = 8.0
+STILL_ON_IT = "Still working on that."
+GONE_START_S, GONE_SAY_S = 5.0, 15.0        # how long the voice may take to begin saying that, and to say it, before the call ends
 TOO_LONG = re.compile(r"context.?(window|length)|too (long|large)|maximum (context|length)", re.IGNORECASE)
 LEFT_OUT = "(Left out: the model's provider would not take this text.)"
 
@@ -135,16 +152,24 @@ def brain_service(brain: "Brain", harness):
     api = getattr(brain, "api", "") or getattr(harness, "brain_api", "responses")
     if api == "chat":
         from pipecat.services.openai.llm import OpenAILLMService
-        return OpenAILLMService(api_key=brain.api_key, base_url=brain.base_url, default_headers=brain.headers or None,
-                                settings=OpenAILLMService.Settings(model=brain.model, system_instruction=system))
+        return _bounded(OpenAILLMService(
+            api_key=brain.api_key, base_url=brain.base_url, default_headers=brain.headers or None,
+            settings=OpenAILLMService.Settings(model=brain.model, system_instruction=system)))
     from pipecat.services.openai.responses.llm import OpenAIResponsesHttpLLMService, OpenAIResponsesReasoningConfig
     effort = brain.reasoning_effort if getattr(brain, "reasoning_effort", None) is not None \
         else getattr(harness, "brain_reasoning_effort", "low")
     settings = OpenAIResponsesHttpLLMService.Settings(model=brain.model, system_instruction=system)
     if effort:
         settings.reasoning = OpenAIResponsesReasoningConfig(effort=effort)
-    return OpenAIResponsesHttpLLMService(api_key=brain.api_key, base_url=brain.base_url,
-                                         default_headers=brain.headers or None, settings=settings)
+    return _bounded(OpenAIResponsesHttpLLMService(api_key=brain.api_key, base_url=brain.base_url,
+                                                  default_headers=brain.headers or None, settings=settings))
+
+
+def _bounded(service):
+    """The brain's service with its provider's client held to BRAIN_SILENT_S and BRAIN_RETRIES: a refusal for now (429, 5xx) and
+    a silence are asked again so often and no more."""
+    service._client = service._client.with_options(timeout=httpx.Timeout(BRAIN_SILENT_S, connect=10.0), max_retries=BRAIN_RETRIES)
+    return service
 
 
 def _tokens(piece: str) -> int:
@@ -253,6 +278,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     from pipecat.frames.frames import LLMContextFrame
     from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.services.openai.live import events as ev
+    from pipecat.workers.llm.backend_llm_worker import BackendError
     from pipecat.services.openai.live.llm import ClientDelegation, OpenAILiveLLMService, OpenAILiveLLMSettings
     from pipecat.utils.errors import extract_http_status_code
     from pipecat.workers.llm.backend_llm_worker import BackendLLMWorker
@@ -283,7 +309,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                                 + window_.count(json.dumps(functions, default=str)))
             if harness.when_context_is_full == "drop_oldest" else None)
     # a request refused for a full context is asked again once, after a drop; and whether the one under way failed
-    refit = {"again": False, "failed": False}
+    refit = {"again": False, "failed": False, "gone": None, "told": False}
 
     async def told(output):
         # what the brain answers is for the caller; only its reasoning summaries are kept from them
@@ -334,10 +360,12 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 trim.asked(frame.context.messages)
             refit["failed"] = False
             held[:] = given
+            llm._rth_still(True)
 
     @brain_llm.event_handler("on_after_process_frame")
     async def brain_answered(_llm, frame):
         if isinstance(frame, LLMContextFrame):      # without an error: the provider took what was new in it
+            llm._rth_still(False)
             if not refit["failed"]:
                 refit["again"] = False
             for key in held:
@@ -353,7 +381,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         status = extract_http_status_code(error.exception) if error.exception is not None else None
         body = getattr(error.exception, "body", None)
         why = str((body.get("message") if isinstance(body, dict) else None) or error.error)
-        refit["failed"] = True
+        refit["failed"], refit["told"] = True, False
+        refit["gone"] = status if status in GONE_STATUS else None
         code = body.get("code") if isinstance(body, dict) else None
         if (trim is not None and not refit["again"] and (status in REFUSED_STATUS or error.exception is None)
                 and (TOO_LONG.search(why) or context_full({"code": code, "message": why}))):
@@ -373,6 +402,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 return
         new = [k for k in held if k in given]
         if new and (status in REFUSED_STATUS or (error.exception is None and TOO_LONG.search(error.error))):
+            refit["told"] = llm._rth_on_refused is not None
             for key in new:
                 name, text = given.pop(key)
                 for m in worker.context.messages:
@@ -538,6 +568,55 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 pass
             if not self._disconnecting and not self._rth_leaving and self._rth_dropped is not None:
                 asyncio.get_running_loop().create_task(self._rth_dropped())
+
+        async def _on_backend_event(self, event):
+            """A failure of the brain's is told to the caller whichever way they asked. Pipecat says one only for a spoken
+            question (a hand-over): words the caller typed have none, and were met with silence. A brain that cannot be
+            used at all ends the call once the voice has said so."""
+            if not isinstance(event, BackendError):
+                await super()._on_backend_event(event)
+                return
+            current, gone = self._current_delegation, refit["gone"]
+            logs.line("WARNING", f"call.brain_failed sid={self._rth_sid} status={gone or 'other'}")
+            # a typed text the provider would not take is told of where it was typed, in the provider's words (_rth_on_refused)
+            if self._rth_ending or (current is None and refit["told"]):
+                return
+            self._rth_ending = bool(gone)
+            await self._send_context_append(current.id if current else None, BRAIN_GONE if gone else BRAIN_DOWN, spoken=True)
+            if current is not None:
+                await self._finish_delegation()
+            if gone:
+                self.create_task(self._rth_end_unthinking(gone), "rth-brain-gone")
+
+        _rth_waiting: "asyncio.Task | None" = None      # says that the brain is still at it, while one request of its is out
+
+        def _rth_still(self, asked: bool) -> None:
+            if self._rth_waiting is not None:
+                self._rth_waiting.cancel()
+                self._rth_waiting = None
+            if asked:
+                self._rth_waiting = asyncio.get_running_loop().create_task(self._rth_say_still())
+
+        async def _rth_say_still(self) -> None:
+            for wait in (STILL_AFTER_S, max(BRAIN_SILENT_S - STILL_AFTER_S, 0.0)):
+                await asyncio.sleep(wait)
+                if self._disconnecting or self._rth_ending or not worker.working:
+                    return
+                if not self._rth_quiet and not self._rth_talking():
+                    current = self._current_delegation
+                    await self._send_context_append(current.id if current else None, STILL_ON_IT, spoken=True)
+
+        _rth_ending = False                     # the brain cannot be used: the voice says so, and the call ends
+        _rth_brain_gone = None                  # (status): ends the call for it (call.py)
+
+        async def _rth_end_unthinking(self, status: int) -> None:
+            began = time.monotonic()
+            while time.monotonic() - began < GONE_START_S and not self._rth_talking():
+                await asyncio.sleep(0.1)
+            while time.monotonic() - began < GONE_START_S + GONE_SAY_S and self._rth_talking():
+                await asyncio.sleep(0.1)
+            if self._rth_brain_gone is not None:
+                self._rth_brain_gone(status)
 
         async def _send_context_append(self, delegation_id, text: str, *, spoken: bool, result: tuple[str, str] | None = None):
             if spoken:

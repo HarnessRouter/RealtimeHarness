@@ -251,3 +251,11 @@ def test_without_an_operator_key_the_harness_file_and_the_provider_are_still_req
     f.write_text("id: desk\nname: Desk\n", encoding="utf-8")
     code, ran = _serve(monkeypatch, ["--config", str(f)], {"RTH_API_KEYS": KEY})
     assert code == 2 and ran == [] and "no provider credentials" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host,path", [("api.openai.com", "/v1/realtime"), ("res.openai.azure.com", "/openai/v1/realtime"),
+                                       ("api.openai.com.example", "/openai/v1/realtime")])
+def test_a_minted_credential_opens_the_socket_where_its_provider_has_it(host, path):
+    from realtime_harness import credentials
+    c = credentials._minted({"client_secret": "ek_once", "webrtc_url": f"https://{host}/v1/realtime/calls", "deployment": "gpt-realtime-2.1"}, {})
+    assert c.url == f"wss://{host}{path}?model=gpt-realtime-2.1" and c.headers == {"Authorization": "Bearer ek_once"}

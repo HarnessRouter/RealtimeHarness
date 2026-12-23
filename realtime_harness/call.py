@@ -63,6 +63,9 @@ TURN_END_GRACE_S = 0.6
 # A turn whose last item is a tool's result waits for the model's answer to it, which comes in the provider's
 # next response; this bounds that wait for a model that never answers.
 ANSWER_WAIT_S = 20.0
+# ... and this much is enough when the model went on speaking after the result came: what it said since may be the answer
+# already, run into the sentence it was saying as the result came, or only that sentence's end.
+SPOKE_ON_WAIT_S = 3.0
 # A provider connection that drops mid-call is replaced this many times per call (design §9 item 2), each new
 # one seeded with what was said so far; after that the call ends with reason `provider_closed`.
 MAX_PROVIDER_RECONNECTS = 2
@@ -263,6 +266,7 @@ class Turn:
     error: dict | None = None                # why it failed, when the provider said so
     message: dict | None = None          # the item carrying what the model said
     calls: dict[str, dict] = field(default_factory=dict)
+    spoke_on: bool = False               # words were said after the latest result, in the message that was open as it came
 
     def calls_pending(self) -> bool:
         """A turn whose calls are not all answered goes on: the model's answer to the results is the same turn."""
@@ -433,6 +437,7 @@ class CallRecord:
             self.event({"type": "response.output_item.added", "response_id": t.id,
                         "output_index": len(t.output) - 1, "item": {**t.message, "content": []}})
         t.message["content"][0]["text"] += delta
+        t.spoke_on = True
         self.event({"type": "realtime.output_transcript.delta", "response_id": t.id, "item_id": t.message["id"], "delta": delta})
 
     def _close_message(self, t: Turn, status: str = "completed") -> None:
@@ -476,6 +481,7 @@ class CallRecord:
         item = {"id": _id("fco"), "type": "function_call_output", "call_id": call_id,
                 "output": result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)}
         t.output.append(item)
+        t.spoke_on = False
         self.event({"type": "response.output_item.added", "response_id": t.id, "output_index": len(t.output) - 1, "item": item})
         self.event({"type": "response.output_item.done", "response_id": t.id, "output_index": len(t.output) - 1, "item": item})
 
@@ -548,7 +554,8 @@ class CallRecord:
             return
         if not waited and t.output and t.output[-1].get("type") == "function_call_output":
             # the results are in, and the model's answer to them is the rest of this turn
-            self._ending = asyncio.get_running_loop().call_later(ANSWER_WAIT_S, self._end_if_settled, True)
+            self._ending = asyncio.get_running_loop().call_later(
+                SPOKE_ON_WAIT_S if t.spoke_on else ANSWER_WAIT_S, self._end_if_settled, True)
             return
         self.end_turn("completed")
 
@@ -2015,6 +2022,18 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             finish("session_refused")
         if hasattr(llm, "_rth_refused"):
             llm._rth_refused = session_refused
+
+        def brain_gone(status: int) -> None:
+            """The brain model a GPT-Live call thinks with cannot be used (its provider's 401, 402, 403 or 404): the caller has
+            been told, the call ends with `brain_refused`, and the record has the status. Never the provider's own words: a
+            refused credential's can quote a part of it."""
+            if end_reason:
+                return
+            record.event({"type": "error", "error": {"type": "provider_error", "code": "brain_refused", "param": "brain_model",
+                                                     "message": f"The brain model cannot be used: its provider answered HTTP {status}."}})
+            finish("brain_refused")
+        if hasattr(llm, "_rth_brain_gone"):
+            llm._rth_brain_gone = brain_gone
 
         def context_is_full(error: dict, dropping: bool = False) -> None:
             """The provider says the conversation is longer than the model can read, on a call that lets it drop none of it

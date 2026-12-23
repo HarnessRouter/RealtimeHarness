@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.16/realtime_harness-0.4.16-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.19/realtime_harness-0.4.19-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -262,6 +262,8 @@ Where a limit is real, it is refused loudly, with its number:
 | A finished session an operator's text turn placed | 86,400 seconds, 100,000 sessions | Settable (`RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX`). A request for a dropped one gets `410 session_expired`. |
 | A call | `max_call_minutes` | The call ends with `budget`. |
 | A provider connection that drops | 2 replacements (8 resumes on Gemini) | The call ends with `provider_closed`. |
+| A GPT-Live call's brain that says nothing | 60 seconds, then asked once more | The caller hears that it is still being worked on, after 8 seconds and as it is asked again, and then that there is no answer yet, and the call goes on (0.4.19). A refusal for now (429, 5xx) is the same. |
+| A GPT-Live call's brain that cannot be used (its provider answers 401, 402, 403 or 404) | the first such answer | The caller is told, and the call ends with `brain_refused` (0.4.19). |
 | The caller's audio held for a provider session that is not ready | 120 seconds, the latest | The oldest goes, and is counted in `undelivered.audio_ms` (0.4.16). |
 | The caller's audio in one message to the provider | 1 second | A longer device message goes as consecutive pieces, in order (0.4.16). |
 | A device that drops | 20 seconds | The call ends with `device_lost`. |

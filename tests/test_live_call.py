@@ -603,6 +603,7 @@ def test_a_text_the_brains_provider_will_not_take_is_told_in_its_words_and_the_b
     (typed,) = [e for e in p.events if e["type"] == "realtime.input_text.refused"]
     assert (result["call_id"], result["name"], result["code"]) == (put["call_id"], "research", "provider_refused")
     assert TOO_LONG in result["message"] and TOO_LONG in typed["message"]
+    assert "went wrong" not in _voiced(p)                                          # it is on the screen, in better words
     last = json.dumps(brain.requests[-1]["input"])
     assert "zzzz" not in last and "And now?" not in last and "forecast page" in last     # what it had taken stays
     answered = [e for e in p.events if e["type"] == "response.completed" and e["response"]["output"][-1]["type"] == "message"]
@@ -651,3 +652,93 @@ def test_a_piece_of_a_result_the_voice_will_not_take_is_told_by_the_results_call
     (e,) = [e for e in p.events if e["type"] == "realtime.tool_result.refused"]
     assert (e["call_id"], e["name"], e["message"]) == (
         put["call_id"], "research", f"The model's provider did not take this text: {PIECE_TOO_LONG}")
+
+
+def _voiced(p) -> str:
+    return "".join(e.get("delta", "") for e in p.events if e["type"] == "realtime.output_transcript.delta")
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_a_brain_that_cannot_be_used_is_said_and_ends_the_call(mcp_url, typed):
+    """Its provider's 404 (a model that is not there): asked again it would say so again. The caller hears why, by voice, however
+    they asked, and then the call ends and its record says why."""
+    fake, brain = FakeLive([] if typed else ["What is the weather in Tokyo?"]), FakeBrain(fail=9, fail_status=404)
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            if typed:
+                await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello there"}))
+            else:
+                await p.say()
+            await asyncio.wait_for(p.ws.wait_closed(), 20)
+            await asyncio.wait_for(p._follow, 10)
+            return p, await p.hang_up()
+    p, s = asyncio.run(go())
+    assert "This call has to end now" in _voiced(p)
+    assert brain.failed == 1 and s["ended_reason"] == "brain_refused"
+    (error,) = [e["error"] for e in p.events if e["type"] == "error"]
+    assert (error["code"], error["message"]) == ("brain_refused", "The brain model cannot be used: its provider answered HTTP 404.")
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_a_brain_that_fails_once_is_said_and_the_call_goes_on(mcp_url, typed):
+    fake, brain = FakeLive([] if typed else ["What is the weather in Tokyo?"]), FakeBrain(fail=1, fail_status=503)
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            if typed:
+                await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello there"}))
+            else:
+                await p.say()
+            async with asyncio.timeout(15):
+                while "Something went wrong" not in _voiced(p):
+                    await asyncio.sleep(0.05)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Lisbon?"}))
+            async with asyncio.timeout(15):
+                while "Lisbon" not in _voiced(p):
+                    await asyncio.sleep(0.05)
+            return p, await p.hang_up()
+    p, s = asyncio.run(go())
+    assert "has to end" not in _voiced(p) and s["ended_reason"] == "hangup"
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_a_brain_that_never_answers_is_asked_once_more_and_then_said(mcp_url, typed, monkeypatch):
+    from realtime_harness import live
+    monkeypatch.setattr(live, "BRAIN_SILENT_S", 4.0)
+    monkeypatch.setattr(live, "STILL_AFTER_S", 1.0)
+    monkeypatch.setattr(live, "ANSWER_WAIT_S", 60)
+    fake, brain = FakeLive([] if typed else ["What is the weather in Tokyo?"]), FakeBrain(think_s=30)
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            if typed:
+                await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "Hello there"}))
+            else:
+                await p.say()
+            async with asyncio.timeout(25):
+                while "Something went wrong" not in _voiced(p):
+                    await asyncio.sleep(0.05)
+            return p, len(brain.requests), await p.hang_up()
+    p, asked, s = asyncio.run(go())
+    assert asked == 2 and "has to end" not in _voiced(p) and s["ended_reason"] == "hangup"
+    assert _voiced(p).count("Still working on that.") == 2                 # after a while, and as it is asked again
+
+
+def test_a_brain_that_answers_in_time_is_not_said_to_be_still_at_it(mcp_url, monkeypatch):
+    from realtime_harness import live
+    monkeypatch.setattr(live, "STILL_AFTER_S", 3.0)
+    fake, brain = FakeLive([]), FakeBrain(think_s=0.5)
+
+    async def go():
+        async with serving(mcp_url, fake, brain) as (base, server, creds):
+            p = await _placed(base)
+            await p.ws.send(json.dumps({"type": "realtime.input.text", "text": "What is the weather in Tokyo?"}))
+            await p.answers(1)
+            await asyncio.sleep(3.5)
+            await p.hang_up()
+            return p
+    assert "Still working" not in _voiced(asyncio.run(go()))
