@@ -30,3 +30,16 @@ jobs:
           assert not left, left
           PY
       - run: python -m pytest -q
+
+  # The same suite with the `tokens` extra: a call's start is then filled by the exact token count instead of the estimate.
+  test-exact-count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[test,webrtc,gemini,tokens]"
+      - run: python -c "from realtime_harness import live; assert live.load_tokenizer() and live.counted_exactly()"
+      - run: python -m pytest -q
