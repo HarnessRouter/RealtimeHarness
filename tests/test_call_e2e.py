@@ -111,7 +111,7 @@ class Phone:
     async def answers(self, n: int) -> None:
         async def wait():
             while sum(1 for e in self.events if e["type"] == "response.completed"
-                      and e["response"]["output"][-1]["type"] == "message") < n:
+                      and any(i["type"] == "message" for i in e["response"]["output"])) < n:
                 await asyncio.sleep(0.02)
         await asyncio.wait_for(wait(), 15)
 

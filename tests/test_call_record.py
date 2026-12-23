@@ -286,3 +286,24 @@ def test_a_provider_that_sends_the_utterance_so_far_streams_each_word_once():
     assert deltas == ["好,", "你", "现在", "知道 吗"]
     rec.user_saying_whole("好")                    # the next utterance starts over
     assert [e["delta"] for e in events if e["type"] == "realtime.input_transcript.delta"][-1] == "好"
+
+
+def test_an_answer_that_ran_into_the_sentence_before_it_ends_its_turn_soon(monkeypatch):
+    """The result came while the voice was still saying that it is looking, and it went on into the answer: one message, begun
+    before the result. The turn does not wait the whole time a model may take to begin an answer."""
+    from realtime_harness import call
+    monkeypatch.setattr(call, "SPOKE_ON_WAIT_S", 0.2)
+
+    async def go(on: str):
+        rec, events = _record()
+        rec.call_started("call_1", "weather", {"city": "Tokyo"})
+        rec.model_said("One moment")
+        rec.call_finished("call_1", "clear, 18")
+        if on:
+            rec.model_said(on)
+        rec.response_ended()
+        await asyncio.sleep(TURN_END_GRACE_S + 0.5)
+        return [e["type"] for e in events if e["type"] == "response.completed"], rec.turns[0].output[1]
+    done, said = asyncio.run(go(", please. It is clear."))
+    assert done == ["response.completed"] and said["content"][0]["text"] == "One moment, please. It is clear."
+    assert asyncio.run(go(""))[0] == []                         # nothing said since: the answer is still to come

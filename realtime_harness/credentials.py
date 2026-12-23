@@ -336,7 +336,9 @@ def _minted(d, ref: dict) -> Connection:
     deployment = str(d.get("deployment") or "")
     if not (host and secret and deployment):
         raise CredentialError("the server's mint answered without a usable credential")
-    url = f"wss://{host}/openai/v1/realtime?model={urllib.parse.quote(deployment)}"
+    # OpenAI's own API has its realtime socket at /v1, an Azure OpenAI resource at /openai/v1
+    path = "/v1/realtime" if host == "api.openai.com" else "/openai/v1/realtime"
+    url = f"wss://{host}{path}?model={urllib.parse.quote(deployment)}"
     return Connection(url=url, headers={"Authorization": f"Bearer {secret}"}, model=deployment, ref=ref)
 
 
