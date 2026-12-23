@@ -531,8 +531,9 @@ A tool server may start with a few tools and offer more when they are needed. It
   model is told.
 - **It lasts one typed turn or one call.** The next starts from what the server lists then.
 
-A server that sends no notice is never asked again. One that says at the start that it sends them (`listChanged`) is given a
-quarter of a second after each of its results, for a notice that comes on a stream of its own. A Gemini Live session takes its
+A server that sends no notice is not asked again, unless its connection broke and it had more tools when it was opened
+again. One that says at the start that it sends them (`listChanged`) is given a quarter of a second after a result of its, for
+a notice that comes on a stream of its own; after two results in a row without one, it is not waited for any more. A Gemini Live session takes its
 tools once, at the start, and keeps them.
 
 #### How long a tool may take

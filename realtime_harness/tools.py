@@ -72,6 +72,7 @@ SSE_READ_MIN_S = 300.0          # the SSE client's own default: its event stream
 REFRESH_TIMEOUT_S = 3           # listing a server's tools again, while the model waits to be asked
 REFRESH_FAILURES = 2            # after so many that failed, the server is not asked again in this turn or call
 NOTICE_WAIT_S = 0.25            # a server that says it sends the notice may send it just after the tool's result
+NOTICE_WAITS = 2                # and after so many results in a row that brought none, it is not waited for
 UPDATE_TIMEOUT_S = 5            # the provider's answer to tools added to its session: without it, it has the ones it had
 NAMES_TOLD = 20                 # how many added tools the model is told by name
 CALL_ID_META = "ai.harnessrouter/tool_call_id"     # the `_meta` key of a tools/call's function call id
@@ -135,6 +136,7 @@ class ServerState:
     listed: int = 0
     noticed: asyncio.Event = field(default_factory=asyncio.Event)
     refresh_failed: int = 0
+    quiet: int = 0              # the waits for a notice in a row that brought none
     waits: bool = False         # a tool of it has answered since, and it says it sends the notice: wait for one briefly
 
     @property
@@ -188,15 +190,51 @@ def _connection_gone(e: BaseException) -> bool:
                           anyio.BrokenResourceError, anyio.EndOfStream, httpx2.TransportError, ConnectionError))
 
 
+_JSON = {"string": str, "number": (int, float), "integer": int, "boolean": bool, "object": dict, "array": list, "null": type(None)}
+
+
+def _is(value, kind) -> bool:
+    if kind == "integer" and isinstance(value, float):
+        return value.is_integer()
+    if isinstance(value, bool):
+        return kind == "boolean"
+    return kind not in _JSON or isinstance(value, _JSON[kind])
+
+
 def _takes(parameters: dict, arguments: dict) -> bool:
-    """Whether a tool with these inputs takes these arguments. A schema that cannot be read takes none. References
-    resolve within the schema only: nothing is ever fetched for one."""
-    from jsonschema.validators import validator_for
-    from referencing import Registry
-    try:
-        return validator_for(parameters)(parameters, registry=Registry()).is_valid(arguments)
-    except Exception:  # noqa: BLE001  # the server's schema is not one
+    """Whether a tool with these inputs takes these arguments, as far as one look says: every required one is there, none is
+    beside the ones it names when it takes no others, and each is of its simple JSON type. The rest is the server's to
+    check. A schema comes from outside and this runs where every call does, so none of it is ever evaluated: one pattern
+    in it could hold them all up for minutes."""
+    props, required = parameters.get("properties"), parameters.get("required")
+    props = props if isinstance(props, dict) else {}
+    if any(isinstance(k, str) and k not in arguments for k in (required if isinstance(required, list) else [])):
         return False
+    if parameters.get("additionalProperties") is False and any(k not in props for k in arguments):
+        return False
+    for k, value in arguments.items():
+        kinds = props[k].get("type") if isinstance(props.get(k), dict) else None
+        kinds = [kinds] if isinstance(kinds, str) else kinds if isinstance(kinds, list) else []
+        if kinds and not any(_is(value, kind) for kind in kinds if isinstance(kind, str)):
+            return False
+    return True
+
+
+async def list_tools(session) -> list:
+    """Every tool a server offers, page by page to the end. One that hands out a page's cursor twice has no end: the listing
+    fails, as one that fails on the way does. So what is returned is whole, and a tool that is not in it is not offered;
+    the caller bounds the time."""
+    from mcp.types import PaginatedRequestParams
+    tools, cursor, seen = [], None, set()
+    while True:
+        page = await (session.list_tools(params=PaginatedRequestParams(cursor=cursor)) if cursor else session.list_tools())
+        tools += page.tools
+        cursor = page.next_cursor
+        if not cursor:
+            return tools
+        if cursor in seen:
+            raise ValueError("the server's list of tools has no end")
+        seen.add(cursor)
 
 
 # A tool that starts a task says which in its result's own metadata: {"harnessrouter/task": {"id": "...", "status": "started"}}
@@ -275,7 +313,7 @@ class ToolExecutor:
                 self.left_out[f"server:{cfg.name}"] = state.error
                 continue
             state.session = session
-            for t in listed.tools:
+            for t in listed:
                 self._offer(cfg, t)
 
     def _offer(self, cfg: McpServer, t) -> Tool | None:
@@ -301,7 +339,7 @@ class ToolExecutor:
     def _compare(self, state: ServerState, listed) -> None:
         """What a server offers now against what the model was offered of it: a tool it withdrew, or whose inputs changed.
         The model keeps the list it has; `call` goes by this."""
-        now = {t.name: _parameters(t) for t in listed.tools}
+        now = {t.name: _parameters(t) for t in listed}
         for tool in self.tools.values():
             if tool.server != state.config.name:
                 continue
@@ -319,7 +357,7 @@ class ToolExecutor:
         has, and is asked again next time, REFRESH_FAILURES times at most."""
         async with self.refreshing:
             asked = [s for s in self.servers.values() if s.session is not None and s.refresh_failed < REFRESH_FAILURES]
-            late = [s for s in asked if s.waits and not s.stale]
+            late = [s for s in asked if s.waits and not s.stale and s.quiet < NOTICE_WAITS]
             for s in asked:
                 s.waits = False
             if not self.grows:
@@ -329,6 +367,8 @@ class ToolExecutor:
                 await asyncio.wait(waits, timeout=NOTICE_WAIT_S, return_when=asyncio.FIRST_COMPLETED)
                 for w in waits:
                     w.cancel()
+                for s in late:
+                    s.quiet += not s.stale
             stale = [s for s in asked if s.stale]
             if not stale:
                 return None
@@ -341,7 +381,7 @@ class ToolExecutor:
 
             async def ask(s: ServerState):
                 try:
-                    return await asyncio.wait_for(s.session.list_tools(), REFRESH_TIMEOUT_S)
+                    return await asyncio.wait_for(list_tools(s.session), REFRESH_TIMEOUT_S)
                 finally:
                     took[s.index] = round((loop.time() - started) * 1000)
             answers = await asyncio.gather(*(ask(s) for s in stale), return_exceptions=True)
@@ -356,7 +396,7 @@ class ToolExecutor:
                 answered, s.listed = True, n
                 self._compare(s, listed)
                 had = {t.remote_name for t in self.tools.values() if t.server == s.config.name}
-                fresh = [t for t in listed.tools if t.name not in had]
+                fresh = [t for t in listed if t.name not in had]
                 added = [t for t in (self._offer(s.config, t) for t in fresh) if t is not None]
                 out.added += added
                 counts.append((s, "ok", len(added), len(fresh) - len(added)))
@@ -384,7 +424,7 @@ class ToolExecutor:
                 async with asyncio.timeout(CONNECT_TIMEOUT_S):
                     session = await self._connect(stack, state.config, self.harness.tool_timeout_seconds,
                                                   self._listener(state))
-                    listed = await session.list_tools()
+                    listed = await list_tools(session)
                 ready.set_result((session, listed))
                 await state.stop.wait()
         except BaseException as e:  # noqa: BLE001  # reported through `ready`; a closing call ends here too
@@ -398,7 +438,7 @@ class ToolExecutor:
                 return
             if not self.grows and not state.notices:
                 logs.line("INFO", f"call.tools_fixed sid={logs.code(self.sid)} server_index={state.index}")
-            state.notices += 1
+            state.notices, state.quiet = state.notices + 1, 0
             state.noticed.set()
         return heard
 
@@ -502,6 +542,10 @@ class ToolExecutor:
                 return False
             state.session, state.broken = session, False
             self._compare(state, listed)
+            had = ({t.remote_name for t in self.tools.values() if t.server == state.config.name} | set(self.left_out)
+                   | set(self.harness.disabled_tools) | set(state.config.disabled_tools))
+            if self.grows and any(t.name not in had for t in listed):
+                state.notices += 1              # its notice went with the old connection: the next refresh brings them
             logs.line("INFO", f"call.tool_server_reconnect sid={logs.code(self.sid)} server_index={state.index} "
                               f"result=ok ms={round((loop.time() - started) * 1000)}")
             return True

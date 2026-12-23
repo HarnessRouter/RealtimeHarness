@@ -146,10 +146,103 @@ def test_what_a_server_offers_now_decides_what_runs():
     assert server.calls == ["load_tools", "clock", "load_tools"]
 
 
-def test_a_changed_schema_that_points_elsewhere_or_is_none_takes_nothing_and_fetches_nothing():
-    assert not tools._takes({"$ref": "http://127.0.0.1:9/schema.json"}, {})
-    assert not tools._takes({"type": 7}, {})
-    assert tools._takes({"type": "object"}, {})
+def test_a_changed_tools_schema_is_looked_at_and_never_run():
+    """It comes from outside: a pattern that takes minutes on forty letters would hold up every call of the server."""
+    slow = {**tool("clock"), "inputSchema": {"type": "object", "properties": {"place": {"type": "string", "pattern": "(a+)+$"}}}}
+    server = GrowingMcp(adds=(), changes=[slow])
+
+    async def go():
+        async with opened(server) as ex:
+            await ex.call("load_tools", {})
+            await ex.refresh()
+            assert "clock" in ex.inputs
+            started = time.monotonic()
+            got = await ex.call("clock", {"place": "a" * 39 + "!"})
+            return got, time.monotonic() - started
+    got, took = asyncio.run(asyncio.wait_for(go(), 20))
+    assert got["status"] == "done" and took < 0.1              # what it is worth is the server's to say
+
+
+@pytest.mark.parametrize("schema, arguments, taken", [
+    ({"required": ["zone"]}, {}, False),
+    ({"required": ["zone"]}, {"zone": 1}, True),
+    ({"properties": {"a": {}}, "additionalProperties": False}, {"b": 1}, False),
+    ({"properties": {"a": {}}}, {"b": 1}, True),
+    ({"properties": {"a": {"type": "integer"}}}, {"a": True}, False),
+    ({"properties": {"a": {"type": "integer"}}}, {"a": 2.0}, True),
+    ({"properties": {"a": {"type": ["string", "null"]}}}, {"a": None}, True),
+    ({"properties": {"a": {"type": ["string", "null"]}}}, {"a": 3}, False),
+    ({"$ref": "http://127.0.0.1:9/x", "properties": 7, "required": 7}, {"a": 1}, True),
+    ({"properties": {"a": {"type": {"x": 1}}, "b": 4}, "required": [["a"]]}, {"a": 1, "b": 2}, True)])
+def test_what_one_look_at_a_schema_says(schema, arguments, taken):
+    assert tools._takes(schema, arguments) is taken
+
+
+def test_a_listing_is_read_to_its_end_and_a_tool_on_a_later_page_is_not_withdrawn():
+    first = [tool(n) for n in ("sun", "wind", "rain")]
+    server = GrowingMcp(page=2)
+
+    async def go():
+        async with opened(server) as ex:
+            sid = next(iter(server.offered))
+            await ex.call("load_tools", {})
+            server.offered[sid] = first + server.offered[sid]        # what it had is on the last pages now
+            assert names((await ex.refresh()).functions()) == ["sun", "wind", "rain", "tide", "moon"]
+            assert not ex.changed and (await ex.call("clock", {}))["status"] == "done"
+        async with server.serving() as url:                          # at the start, too
+            server.offered.clear()
+            ex = ToolExecutor(HarnessConfig(id="h", name="h", mcp_servers=[McpServer("fx", url)]))
+            server.page = 1
+            await ex.open()
+            assert names(ex.functions()) == ["load_tools", "clock"]
+            await ex.close()
+    asyncio.run(go())
+
+
+def test_a_server_that_sends_its_notice_after_all_is_waited_for_again():
+    server = GrowingMcp()
+
+    async def go():
+        async with opened(server) as ex:
+            state = ex.servers["fx"]
+            state.quiet = tools.NOTICE_WAITS
+            await ex.call("load_tools", {})
+            await ex.refresh()
+            return state.quiet
+    assert asyncio.run(go()) == 0
+
+
+def test_a_listing_without_an_end_fails_and_withdraws_nothing():
+    server = GrowingMcp(page=1, endless=True, drops=["clock"])
+
+    async def go():
+        async with opened(server) as ex:
+            await ex.call("load_tools", {})
+            started = time.monotonic()
+            assert await ex.refresh() is None and time.monotonic() - started < 2       # not until the time is up
+            assert not ex.changed and ex.servers["fx"].refresh_failed == 1
+            assert (await ex.call("clock", {}))["status"] == "done"
+    asyncio.run(go())
+
+
+def test_tools_added_while_a_connection_was_gone_are_offered_after_it_is_back():
+    server = GrowingMcp()
+
+    async def go():
+        async with opened(server, disabled_tools=["hidden"]) as ex:
+            state = ex.servers["fx"]
+            server.start = [tool("load_tools"), tool("clock"), tool("hidden")]
+            state.broken = True
+            await ex.call("clock", {})
+            assert await ex.refresh() is None                       # a switched-off tool is no news
+            server.start.append(tool("sun"))
+            state.broken = True
+            await ex.call("clock", {})
+            assert names((await ex.refresh()).functions()) == ["sun"]
+            state.broken = True                                     # nor is one it has
+            await ex.call("clock", {})
+            assert await ex.refresh() is None
+    asyncio.run(go())
 
 
 def test_one_sessions_tools_are_not_anothers():
@@ -221,6 +314,13 @@ def test_a_server_that_sends_no_notice_is_never_asked_again_and_only_one_that_sa
             assert (tools.NOTICE_WAIT_S - 0.05 <= took < 1) if declares else took < 0.05
             started = time.monotonic()
             assert await ex.refresh() is None and time.monotonic() - started < 0.05     # and once for each result
+            took = []
+            for _ in range(3):
+                await ex.call("clock", {})
+                started = time.monotonic()
+                await ex.refresh()
+                took.append(time.monotonic() - started > 0.1)
+            assert took == [declares, False, False]                 # two in a row without one: waited for no more
     asyncio.run(go())
     assert list(server.lists.values()) == [1]
 

@@ -4,7 +4,8 @@ first and the result after it. It speaks Streamable HTTP over POST alone: there 
 
 `declares`: whether it says at the start that it sends the notice. `notices`: how many it sends with the call that changed
 its tools (0: none at all). `list_s`: how long a listing after the first takes, and `list_fails` how many of
-those fail. `later`: tools the first call of `tide` adds, with a notice of its own. `lists` counts the listings per session and `calls` names every tool run."""
+those fail. `page`: how many tools a page of the
+listing holds (0: all), and `endless` whether its last page hands out the first cursor again. `later`: tools the first call of `tide` adds, with a notice of its own. `lists` counts the listings per session and `calls` names every tool run."""
 from __future__ import annotations
 
 import asyncio
@@ -27,11 +28,14 @@ def tool(name: str, required: tuple = (), words: str = "") -> dict:
 
 class GrowingMcp:
     def __init__(self, adds=("tide", "moon"), drops=(), changes=(), declares: bool = True, notices: int = 1,
-                 list_s: float = 0.0, list_fails: int = 0, later=()):
+                 list_s: float = 0.0, list_fails: int = 0, later=(), page: int = 0,
+                 endless: bool = False):
+        self.page, self.endless = page, endless
         self.later = [tool(a) for a in later]
         self.adds = [a if isinstance(a, dict) else tool(a) for a in adds]
         self.drops, self.changes = set(drops), list(changes)
         self.declares, self.notices, self.list_s, self.list_fails = declares, notices, list_s, list_fails
+        self.start = [tool("load_tools"), tool("clock")]            # what a new session is offered
         self.offered: dict[str, list[dict]] = {}
         self.lists: dict[str, int] = {}
         self.calls: list[str] = []
@@ -59,7 +63,7 @@ class GrowingMcp:
                 return JSONResponse({"jsonrpc": "2.0", "id": mid, "result": result}, headers=headers)
             if method == "initialize":
                 sid = secrets.token_hex(6)
-                self.offered[sid], self.lists[sid] = [tool("load_tools"), tool("clock")], 0
+                self.offered[sid], self.lists[sid] = list(self.start), 0
                 return ok({"protocolVersion": "2025-06-18", "serverInfo": {"name": "growing", "version": "1"},
                            "capabilities": {"tools": {"listChanged": True} if self.declares else {}}},
                           **{"mcp-session-id": sid})
@@ -72,7 +76,12 @@ class GrowingMcp:
                     if self.list_fails:
                         self.list_fails -= 1
                         return JSONResponse({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "no"}})
-                return ok({"tools": self.offered[sid]})
+                have, at = self.offered[sid], int((m.get("params") or {}).get("cursor") or 0)
+                if not self.page:
+                    return ok({"tools": have})
+                end = at + self.page
+                following = end if end < len(have) else self.page if self.endless and self.lists[sid] > 2 else None
+                return ok({"tools": have[at:end], **({"nextCursor": str(following)} if following else {})})
             if method == "tools/call":
                 text, notices = self._answer(sid, m["params"]["name"])
                 result = {"content": [{"type": "text", "text": text}]}
