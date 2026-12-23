@@ -273,10 +273,8 @@ def voice_start(messages: list[dict], items: int = START_MESSAGES, tokens: int |
 def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Connection", harness, functions: list[dict],
                  instructions: str | None, earlier: list[dict], greet: bool, brain: "Brain"):
     """The GPT-Live service for one call, with its brain, and the context the call's aggregators share."""
-    from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
-    from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
     from pipecat.frames.frames import LLMContextFrame
-    from pipecat.processors.aggregators.llm_context import LLMContext
+    from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
     from pipecat.services.openai.live import events as ev
     from pipecat.workers.llm.backend_llm_worker import BackendError
     from pipecat.services.openai.live.llm import ClientDelegation, OpenAILiveLLMService, OpenAILiveLLMSettings
@@ -285,11 +283,10 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     from websockets.asyncio.client import connect as websocket_connect
     from websockets.exceptions import ConnectionClosed
 
-    from .call import HeldAudio, NotReady, hold_until
+    from .call import HeldAudio, NotReady, hold_until, tools_schema
+    from .tools import CHAT_MOST_TOOLS, appends_tools, replaces_tools, tools_item
 
-    tools = ToolsSchema(standard_tools=[FunctionSchema(
-        name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
-        required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
+    tools = tools_schema(functions)
     from pipecat.frames.frames import LLMMessagesAppendFrame
 
     from . import window as window_
@@ -310,6 +307,12 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             if harness.when_context_is_full == "drop_oldest" else None)
     # a request refused for a full context is asked again once, after a drop; and whether the one under way failed
     refit = {"again": False, "failed": False, "gone": None, "told": False}
+
+    # the tools added as the call went: all the brain has now; the items that added them; whether its provider takes such an
+    # item (else all of them go in `tools`), and whether it has taken a request with the added ones, either way
+    chat = (getattr(brain, "api", "") or getattr(harness, "brain_api", "responses")) == "chat"
+    grown = {"all": list(functions), "items": [], "appends": not chat and appends_tools(brain),
+             "asked": False, "known": False}
 
     async def told(output):
         # what the brain answers is for the caller; only its reasoning summaries are kept from them
@@ -333,15 +336,18 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                                                                    "function": {"name": name, "arguments": arguments}}]},
             {"role": "tool", "tool_call_id": call_id, "content": (TOLD if told else NOT_TOLD) + text}])
 
-    def brain_dropped(ctx, trigger: str, positions: list[int], freed: int) -> None:
-        """Takes the messages at `positions` out of the brain's conversation (`ctx`, the worker's own, changed in place), and
-        says so in the record and the log."""
+    def without(ctx, positions: list[int]) -> None:
+        """Takes the messages at `positions` out of the brain's conversation (`ctx`, the worker's own, changed in place)."""
         ctx.set_messages(window_.take_out(ctx.messages, positions))
         # the worker keeps where a request held for the current step lands, as a position in this conversation: it moves
         # back by what was taken out before it, or it would wait on a message that is not coming and run the model again
         waiting = getattr(worker, "_request_awaiting_run", None)
         if waiting is not None:
             worker._request_awaiting_run = waiting - sum(1 for k in positions if k < waiting)
+
+    def brain_dropped(ctx, trigger: str, positions: list[int], freed: int) -> None:
+        """Takes the oldest out of the brain's conversation, and says so in the record and the log."""
+        without(ctx, positions)
         entry = window_.dropped(trigger, "brain", len(positions), freed, trim, trim.read, trim.estimate(ctx.messages),
                                 trim.placed)
         logs.line("INFO", window_.log_line(llm._rth_sid, entry))
@@ -359,6 +365,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                     brain_dropped(frame.context, "proactive", positions, freed)
                 trim.asked(frame.context.messages)
             refit["failed"] = False
+            grown["asked"] = bool(grown["items"])       # this request has the tools added so far
             held[:] = given
             llm._rth_still(True)
 
@@ -368,11 +375,22 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             llm._rth_still(False)
             if not refit["failed"]:
                 refit["again"] = False
+                if grown["asked"] and not grown["known"]:
+                    grown["known"] = True
+                    if not grown["appends"]:
+                        replaces_tools(brain.base_url, brain.model)
             for key in held:
                 given.pop(key, None)
             held.clear()
 
     push_error_frame = brain_llm.push_error_frame
+
+    async def ask_again() -> None:
+        """The request that was refused, asked again as the worker asks for one of its own: counted as pending until the
+        conversation has it, so the worker is never seen idle between the refusal and the request asked again (the voice
+        would be told the brain is done)."""
+        worker._requests_pending += 1
+        await worker.queue_frame(LLMMessagesAppendFrame(messages=[], run_llm=True))
 
     async def brain_failed(error, **kw):
         """A request of the brain's that failed. One the provider would not take would be refused again with every question
@@ -394,12 +412,19 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 brain_dropped(worker.context, "refused", positions, freed)
                 refit["again"] = True
                 held.clear()                    # what was new in it is new still, for the request asked again
-                # asked again as the worker asks for a request of its own: counted as pending until the conversation has it,
-                # so the worker is never seen idle between the refusal and the request asked again (the voice would be told
-                # the brain is done)
-                worker._requests_pending += 1
-                await worker.queue_frame(LLMMessagesAppendFrame(messages=[], run_llm=True))
+                await ask_again()
                 return
+        if (grown["asked"] and grown["appends"] and not grown["known"] and status in REFUSED_STATUS
+                and not TOO_LONG.search(why) and not context_full({"code": code, "message": why})):
+            # it does not take the added tools as an item of its input: the same request, with all of them in `tools`
+            logs.line("WARNING", f"call.tools_replaced sid={llm._rth_sid} status={status} code={logs.code(code)}")
+            grown["appends"] = False
+            at = [k for k, m in enumerate(worker.context.messages) if any(m is i for i in grown["items"])]
+            without(worker.context, at)
+            worker.context.set_tools(tools_schema(grown["all"]))
+            held.clear()
+            await ask_again()
+            return
         new = [k for k in held if k in given]
         if new and (status in REFUSED_STATUS or (error.exception is None and TOO_LONG.search(error.error))):
             refit["told"] = llm._rth_on_refused is not None
@@ -454,6 +479,27 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             return self._rth_audio.lost_ms() if self._rth_audio is not None else 0.0
 
         _rth_started_with = None                   # (messages in the voice's start, of how many, one in part) for the log
+
+        def rth_fits(self, more: list[dict]) -> bool:
+            """Whether the brain has room for these tools too: its provider's own limit on how many, and its window."""
+            if chat and len(grown["all"]) + len(more) > CHAT_MOST_TOOLS:
+                return False
+            return trim is None or window_.has_room(trim.tokens, trim.estimate(worker.context.messages),
+                                                    [json.dumps(more, default=str)])
+
+        async def rth_offer(self, more: list[dict]) -> bool:
+            """Adds tools to the brain's conversation, from its next request on: as an item of its input, which leaves all its
+            provider has cached as it was, or in `tools` where the provider takes no such item. The voice has no tools."""
+            grown["all"] += more
+            if grown["appends"]:
+                item = LLMSpecificMessage(llm="openai_responses", message=tools_item(more))
+                grown["items"].append(item)
+                worker.context.add_message(item)
+            else:
+                worker.context.set_tools(tools_schema(grown["all"]))
+                if trim is not None:
+                    trim.base += window_.count(json.dumps(more, default=str))       # until the next read says better
+            return True
 
         async def send_client_event(self, event):
             if isinstance(event, ev.SessionStartEvent):

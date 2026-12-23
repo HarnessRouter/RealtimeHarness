@@ -246,6 +246,7 @@ class StreamListener(Listener):
     def __init__(self, task: Task):
         self.task = task
         self.attempt = 1
+        self.requests = 0
 
     def _where(self) -> str:
         return f"sid={self.task.session.id} response={self.task.id} attempt={self.attempt}"
@@ -258,6 +259,11 @@ class StreamListener(Listener):
 
     async def stepped(self, step: int, calls: int) -> None:
         logs.line("INFO", f"turn.step {self._where()} step={step} tool_calls={calls}")
+
+    async def requested(self, n: int, numbers: dict) -> None:
+        self.requests += 1
+        logs.line("INFO", f"turn.request {self._where()} n={n} "
+                          + " ".join(f"{k}={v}" for k, v in numbers.items() if v is not None))
 
     def _index(self, item: dict) -> int:
         return next(i for i, it in enumerate(self.task.output) if it is item)
@@ -549,7 +555,8 @@ class Server:
             raise UhpError(400, "invalid_input", f"harness: {e}", param="harness") from None
 
     def _handed_brain(self, given) -> Brain:
-        """The brain an operator hands one call or text turn: {base_url, api_key, model, api?, reasoning_effort?}. The
+        """The brain an operator hands one call or text turn: {base_url, api_key, model, api?, reasoning_effort?,
+        appends_tools?}. The
         server that placed the call brokers the model, meters it and keeps its own keys; this one only gets a key good
         for the call. Never logged."""
         if not isinstance(given, dict):
@@ -559,16 +566,18 @@ class Server:
         key, model = str(given.get("api_key") or "").strip(), str(given.get("model") or "").strip()
         api = str(given.get("api") or "").strip().lower()
         effort = given.get("reasoning_effort")
+        appends = given.get("appends_tools")
         effort = None if effort is None else str(effort).strip().lower()
         why = ("base_url is an http(s) URL" if u.scheme not in ("http", "https") or not u.hostname
                else "api_key is missing" if not key
                else "model names one model" if not model or len(model) > 200
                else f"api is one of {', '.join(BRAIN_APIS)}" if api and api not in BRAIN_APIS
                else f"reasoning_effort is one of {', '.join(BRAIN_EFFORTS)}, or empty"
-               if effort and effort not in BRAIN_EFFORTS else "")
+               if effort and effort not in BRAIN_EFFORTS
+               else "appends_tools is true or false" if appends is not None and not isinstance(appends, bool) else "")
         if why:
             raise UhpError(400, "invalid_input", f"brain: {why}.", param="brain")
-        return Brain(base_url=base, api_key=key, model=model, headers={}, api=api, reasoning_effort=effort)
+        return Brain(base_url=base, api_key=key, model=model, headers={}, api=api, reasoning_effort=effort, appends_tools=appends)
 
     def _handed_upstream(self, given, many: bool = False) -> Credentials:
         """The way to the provider an operator hands one call or text turn: {url, token} (ServerCall). A text turn's may
@@ -723,6 +732,9 @@ class Server:
             err = result.error or {}
             task.error = {"type": "harness_error", "code": err.get("code") or "harness_error",
                           "message": err.get("message") or "The turn failed."}
+            said = {k: v for k, v in (err.get("provider") or {}).items() if v}
+            if said:
+                task.error["provider"] = said           # its own type, code and param: what to do about it, for a program
         if result.status == "incomplete" and task.incomplete_details is None:
             task.incomplete_details = {"reason": "max_step"}
         if result.status in ("completed", "incomplete"):
@@ -737,7 +749,11 @@ class Server:
                   f"turn.end sid={session.id} response={task.id} status={task.status} "
                   f"code={logs.code((task.error or {}).get('code')) if task.status == 'failed' else '-'} "
                   f"attempts={task.attempts} input_tokens={int(usage.get('input_tokens') or 0)} "
-                  f"output_tokens={int(usage.get('output_tokens') or 0)}")
+                  f"output_tokens={int(usage.get('output_tokens') or 0)}"
+                  + (f" cached_tokens={int(usage['cache_read_tokens'])}" if usage.get("cache_read_tokens") is not None else "")
+                  + f" requests={listener.requests}"
+                  + (f" provider_type={logs.code(said.get('type'))} provider_code={logs.code(said.get('code'))}"
+                     if (said := (task.error or {}).get("provider")) and task.status == "failed" else ""))
         terminal = {"completed": "response.completed", "incomplete": "response.incomplete"}.get(task.status, "response.failed")
         task.publish({"type": terminal, "response": task.to_dict()})
         task.done.set()

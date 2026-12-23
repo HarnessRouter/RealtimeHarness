@@ -342,6 +342,7 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
 
     from .call import context_full
     from .textturn import TurnResult, failure
+    executor.grows = False              # the Live API takes a session's tools once, in its setup
     # the served model is left unsaid: the Live API's setupComplete names none (a token minted for the model holds
     # the session to it, but that is the mint's promise, not the provider's report)
     result = TurnResult()

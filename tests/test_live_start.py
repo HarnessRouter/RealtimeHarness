@@ -43,8 +43,14 @@ class CharTokens:
         return chr(token).encode("utf-8")
 
 
+@pytest.fixture(autouse=True)
+def by_the_estimate(monkeypatch):
+    """A test that started the service may have loaded the exact count: these begin with the estimate, whatever ran first."""
+    monkeypatch.setattr(live, "_ENCODING", None)
+
+
 @pytest.fixture
-def exact(monkeypatch):
+def exact(by_the_estimate, monkeypatch):
     monkeypatch.setattr(live, "_ENCODING", CharTokens())
 
 

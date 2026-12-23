@@ -22,9 +22,11 @@ from typing import Awaitable, Callable
 import websockets
 
 from . import call as calls_
+from . import logs
 from .call import no_room, openai_image_usage, transient
 from .credentials import Connection
-from .tools import ToolExecutor
+from .tools import UPDATE_TIMEOUT_S, Refreshed, ToolExecutor
+from .window import count, has_room
 
 OPEN_TIMEOUT_S = 15
 EVENT_TIMEOUT_S = 120           # no event from the provider for this long ends the turn as failed
@@ -44,6 +46,25 @@ class TurnResult:
     # the model the provider says it is running, read off its own `session.created` (on Azure, where the
     # request names a deployment, this is the model behind it); "" when the provider named none
     model: str = ""
+    requests: int = 0                       # the model requests the provider answered to their end
+    held: int | None = None                 # the tokens the conversation held at the latest one's end: read and written
+
+    async def asked(self, listener: "Listener", usage: dict | None, tools: int, started: float) -> None:
+        """One model request has ended: what the provider said it read, had cached and wrote. A number it did not give is
+        None, never 0."""
+        u = usage if isinstance(usage, dict) else {}
+
+        def number(*names):
+            return next((int(u[k]) for k in names if isinstance(u.get(k), int)), None)
+        read, wrote = number("input_tokens", "prompt_tokens"), number("output_tokens", "completion_tokens")
+        details = next((u[k] for k in ("input_tokens_details", "input_token_details", "prompt_tokens_details")
+                        if isinstance(u.get(k), dict)), {})
+        cached = details.get("cached_tokens")
+        self.requests += 1
+        self.held = read + (wrote or 0) if read is not None else None
+        await listener.requested(self.requests, {
+            "input_tokens": read, "cached_tokens": cached if isinstance(cached, int) else None, "output_tokens": wrote,
+            "tools": tools, "ms": round((asyncio.get_running_loop().time() - started) * 1000)})
 
 
 class Listener:
@@ -55,6 +76,30 @@ class Listener:
     # of `calls` tool calls the model asked for, the `step`th of the turn. Codes and numbers only: they are logged
     async def connected(self, code: str | None) -> None: ...
     async def stepped(self, step: int, calls: int) -> None: ...
+    # the `n`th model request of the turn ended, with its numbers; None where the provider gave none
+    async def requested(self, n: int, numbers: dict) -> None: ...
+
+
+async def refresh_tools(executor: ToolExecutor, result: TurnResult, outputs: list[dict], text: Callable[[], str],
+                        offer: Callable[[Refreshed], Awaitable[bool]], most: int | None = None) -> None:
+    """Between a round's results and the next request: the tools its servers added, `offer`ed to the model, and a line of it
+    beside the last result. `text` is the whole conversation, counted only when the provider has not said what it holds;
+    `most` is how many tools the provider takes."""
+    def fits(more: list[dict]) -> bool:
+        if most is not None and len(executor.tools) > most:
+            return False
+        window = executor.harness.context_window_tokens
+        if not window:
+            return True
+        held = result.held if result.held is not None else count(text())
+        return has_room(window, held, [json.dumps(outputs, default=str), json.dumps(more, default=str)])
+    refreshed = await executor.refresh(fits)
+    if refreshed is None:
+        return
+    if refreshed.added and not await offer(refreshed):
+        executor.grows = False              # it does not take them: what it was set up with is what the turn has
+        executor.withdraw(refreshed, "not offered: it could not be added to this conversation")
+    outputs[-1] = {**outputs[-1], "tools": refreshed.note()}
 
 
 def failure(code: str, message: str, retry: bool, provider: dict | None = None) -> dict:
@@ -156,13 +201,38 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
             await send(ev)
         await send({"type": "conversation.item.create", "item": {"type": "message", "role": "user",
                                                                   "content": [{"type": "input_text", "text": text}]}})
+        updates: set[str] = set()           # the event ids of the tools added in the turn, to know a refusal of one
+
+        async def offer(_: Refreshed) -> bool:
+            """The tools the turn has now, the new ones last; whether the provider has them."""
+            eid = item_id("evt")
+            updates.add(eid)
+            await send({"type": "session.update", "event_id": eid,
+                        "session": {"type": "realtime", "tools": executor.functions()}})
+            code = "timeout"
+            try:
+                async with asyncio.timeout(UPDATE_TIMEOUT_S):
+                    while True:
+                        ev = await next_event()
+                        if ev.get("type") == "session.updated":
+                            return True
+                        err = ev.get("error") or {}
+                        if ev.get("type") == "error" and err.get("event_id") in (eid, None):
+                            code = err.get("code") or err.get("type") or "error"
+                            break
+            except TimeoutError:
+                pass
+            logs.line("WARNING", f"call.tools_refused sid={logs.code(executor.sid)} code={logs.code(code)}")
+            return False
+
         steps = 0
         waits = list(calls_.ROOM_WAITS_S)
         while True:
-            given = len(result.output)
+            given, started = len(result.output), asyncio.get_running_loop().time()
             await send({"type": "response.create", "response": {"output_modalities": TEXT_OUT}})
             try:
-                outcome, calls = await _one_response(next_event, send, listener, result, cancelled)
+                outcome, calls = await _one_response(next_event, send, listener, result, cancelled, updates,
+                                                     lambda usage: result.asked(listener, usage, len(executor.tools), started))
             except _ProviderError as e:
                 if not waits or len(result.output) > given or not no_room(e.error):
                     raise
@@ -188,6 +258,9 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
                 result.status = "incomplete"          # the step budget ended the turn (Tasks §1.4)
                 return result
             outputs = await asyncio.gather(*(executor.call(c["name"], c["arguments"], c["call_id"] or None) for c in calls))
+            await refresh_tools(executor, result, outputs,
+                                lambda: instructions + json.dumps([executor.functions(), history, text, result.output],
+                                                                  default=str), offer)
             for call, out in zip(calls, outputs):
                 item = {"id": item_id("fco"), "type": "function_call_output", "call_id": call["call_id"],
                         "output": json.dumps(out, ensure_ascii=False)}
@@ -221,7 +294,8 @@ class _ProviderError(Exception):
 
 
 async def _one_response(next_event: Callable[[], Awaitable[dict]], send: Callable[[dict], Awaitable[None]],
-                        listener: Listener, result: TurnResult, cancelled: asyncio.Event) -> tuple[str, list[dict]]:
+                        listener: Listener, result: TurnResult, cancelled: asyncio.Event, updates: set[str],
+                        ended: Callable[[dict | None], Awaitable[None]]) -> tuple[str, list[dict]]:
     """Follow one model response to its end; returns (status, the function calls it made)."""
     by_provider_id: dict[str, dict] = {}         # the provider's item id -> our item
     calls: list[dict] = []
@@ -247,6 +321,8 @@ async def _one_response(next_event: Callable[[], Awaitable[dict]], send: Callabl
             err = ev.get("error") or {}
             if cancel_sent and "cancel" in str(err.get("code") or "").lower():
                 continue        # nothing left to cancel: the response.done that follows says how it ended
+            if err.get("event_id") in updates:
+                continue        # tools the turn stopped waiting to have added: it goes on without them
             raise _ProviderError(err)
         if t == "response.output_item.added":
             pit = ev.get("item") or {}
@@ -285,6 +361,7 @@ async def _one_response(next_event: Callable[[], Awaitable[dict]], send: Callabl
         elif t == "response.done":
             resp = ev.get("response") or {}
             result.usage = _add_usage(result.usage, resp.get("usage"))
+            await ended(resp.get("usage"))
             status = str(resp.get("status") or "completed")
             for item in by_provider_id.values():
                 if item.get("status") == "in_progress":

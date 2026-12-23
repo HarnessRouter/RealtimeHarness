@@ -54,7 +54,7 @@ from .config import transcription_language
 from .credentials import Connection, CredentialError, Credentials
 from .device import SAMPLE_RATE, in_stream_mute
 from . import ask
-from .tools import ToolExecutor
+from .tools import NOTICE_WAIT_S, REFRESH_TIMEOUT_S, UPDATE_TIMEOUT_S, ToolExecutor
 
 # The provider says a response is done before Pipecat has started the tool calls it made, so the end of a
 # turn waits this long for a call that belongs to it (one turn: the model's words, its calls, and its
@@ -1004,9 +1004,49 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         # the event ids of the session updates sent on this connection, and of the messages the call starts with
         _rth_setups: frozenset = frozenset()
         _rth_sid = "-"              # the call's session id, for the log (logs.py: sizes and codes only)
+        _rth_updates: frozenset = frozenset()   # the event ids of the updates that added tools: refused, the call goes on
+        _rth_update: tuple | None = None        # tools added to the call, not answered yet: event id, their names, the answer
+
+        def rth_fits(self, more: list[dict]) -> bool:
+            """Whether the conversation has room for these tools too (window.py's own count; True when no window is known)."""
+            w = self._rth_window
+            return w is None or window_.has_room(w.tokens, w.estimate(), [json.dumps(more, default=str)])
+
+        async def rth_offer(self, more: list[dict]) -> bool:
+            """Adds tools to the provider's session, after the ones it has: nothing else of the session is named, so all it
+            has cached of the conversation stays. True once the provider says it has them; else the call has the tools it
+            had, on this connection and on any after it."""
+            if not await hold_until(self._rth_can_send, self._rth_over):
+                return False
+            props = self._settings.session_properties
+            tools = [*(props.tools or []), *more]
+            update = ev.SessionUpdateEvent(session=ev.SessionProperties(tools=tools, tool_choice="auto"))
+            answer = asyncio.get_running_loop().create_future()
+            self._rth_update = (update.event_id, {f["name"] for f in more}, answer)
+            try:
+                await self.send_client_event(update)
+                code = await asyncio.wait_for(answer, UPDATE_TIMEOUT_S)
+            except TimeoutError:
+                code = "timeout"
+            finally:
+                self._rth_update = None
+            if code:
+                logs.line("WARNING", f"call.tools_refused sid={self._rth_sid} code={logs.code(code)}")
+                return False
+            props.tools, props.tool_choice = tools, "auto"         # a connection that replaces this one is set up with them
+            if getattr(self, "_rth_context", None) is not None:
+                self._rth_context.set_tools(tools_schema(tools))
+            if self._rth_window is not None:
+                self._rth_window.base += window_.count(json.dumps(more, default=str))      # until the next read says better
+            return True
 
         async def send_client_event(self, event):
-            if isinstance(event, ev.SessionUpdateEvent):
+            adding = self._rth_update is not None and getattr(event, "event_id", None) == self._rth_update[0]
+            if isinstance(event, ev.SessionUpdateEvent) and adding:
+                self._rth_updates = self._rth_updates | {event.event_id}
+                logs.line("INFO", f"call.sent sid={self._rth_sid} event=session.update instructions=unchanged "
+                                  f"tools={len(event.session.tools or [])}")
+            elif isinstance(event, ev.SessionUpdateEvent):
                 self._rth_setups = self._rth_setups | {event.event_id}
                 s = event.session
                 said = getattr(s, "instructions", None)
@@ -1031,6 +1071,12 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
 
         async def _handle_evt_session_updated(self, evt):
             self._rth_alive = True
+            if self._rth_update is not None and not self._rth_update[2].done():
+                # the answer to the tools just added, unless it names tools and they are not among them: an earlier update's
+                has = {t.get("name") if isinstance(t, dict) else getattr(t, "name", None)
+                       for t in getattr(evt.session, "tools", None) or []}
+                if not has or self._rth_update[1] <= has:
+                    self._rth_update[2].set_result("")
             seed, self._rth_seed = self._rth_seed, []
             logs.line("INFO", f"call.accepted sid={self._rth_sid} event=session.updated earlier_messages={len(seed or [])}")
             for n, m in enumerate(seed):
@@ -1084,6 +1130,10 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             err = getattr(evt, "error", None)
             said = {"code": getattr(err, "code", None), "message": getattr(err, "message", None)}
             full = context_full(said) and self._rth_context_full is not None
+            if getattr(err, "event_id", None) in self._rth_updates:
+                if self._rth_update is not None and err.event_id == self._rth_update[0] and not self._rth_update[2].done():
+                    self._rth_update[2].set_result(said["code"] or getattr(err, "type", None) or "refused")
+                return True             # tools the provider did not take: the call has the ones it had (rth_offer)
             if getattr(err, "event_id", None) in self._rth_drops:
                 # a delete of the harness's the provider would not do: the item was no longer there, or it stays; either way
                 # the next read sets the estimate right
@@ -1454,8 +1504,10 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
 
         async def _handle_evt_response_done(self, evt):
             answer_owed = getattr(self, "_rth_typed_owed", False) or self._rth_answer_owed
+            said = ((evt.response.status_details or {}).get("error") or {}) if evt.response.status == "failed" else {}
             logs.line("INFO", f"call.response sid={self._rth_sid} id={logs.code(evt.response.id)} event=done "
-                              f"status={logs.code(evt.response.status)} output_items={len(evt.response.output or [])}")
+                              f"status={logs.code(evt.response.status)} output_items={len(evt.response.output or [])}"
+                              + (f" type={logs.code(said.get('type'))} code={logs.code(said.get('code'))}" if said else ""))
             self._rth_settle(evt.response)
             if self._rth_cut:
                 self._rth_turn_until = now() + TURN_CHANCE_S       # cut off: the caller's own turn comes first
@@ -1520,12 +1572,19 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
     return Seeded
 
 
+def tools_schema(functions: list[dict]):
+    """The tools as Pipecat's shared context holds them; None for none."""
+    from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+    from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+    return ToolsSchema(standard_tools=[FunctionSchema(
+        name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
+        required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
+
+
 def _openai_service(first: Connection, connections, harness, functions: list[dict], instructions: str | None,
                     earlier: list[dict], greet: bool = False):
     """The OpenAI realtime wire's service (OpenAI, Azure OpenAI) and the context its aggregators share. `greet`: the
     model speaks first (`_seeded`)."""
-    from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
-    from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
     from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.services.azure.realtime.llm import AzureRealtimeLLMService
     from pipecat.services.openai.realtime import events as ev
@@ -1547,7 +1606,8 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
             truncation="disabled"))
     base = first.url.split("?", 1)[0]
     settings.model = first.model
-    timeout = harness.tool_timeout_seconds + 5      # the executor's own limit answers first; this is only a backstop
+    # the executor's own limit answers first, and what its servers added is offered in the time after: this is only a backstop
+    timeout = harness.tool_timeout_seconds + 5 + NOTICE_WAIT_S + REFRESH_TIMEOUT_S + UPDATE_TIMEOUT_S
     host = (urllib.parse.urlsplit(base).hostname or "").lower()
     cls = AzureRealtimeLLMService if host.endswith(".azure.com") else OpenAIRealtimeLLMService
     # the key passed here is never sent: every connection authenticates through `connections`
@@ -1556,9 +1616,7 @@ def _openai_service(first: Connection, connections, harness, functions: list[dic
     if harness.when_context_is_full == "drop_oldest":
         llm._rth_window = window_.Window(harness.context_window_tokens, harness.context_reserve_percent,
                                          harness.context_target_percent)
-    tools = ToolsSchema(standard_tools=[FunctionSchema(
-        name=f["name"], description=f["description"], properties=dict(f["parameters"].get("properties") or {}),
-        required=list(f["parameters"].get("required") or [])) for f in functions]) if functions else None
+    tools = tools_schema(functions)
     context = LLMContext([], tools) if tools else LLMContext([])          # the earlier messages are seeded as items
     llm._rth_context = context            # the context the aggregators share: typed words may come before any of theirs
     return llm, context
@@ -1926,7 +1984,25 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
                                           llm.rth_call_id(params.tool_call_id))
             if hasattr(llm, "rth_tool_ms"):
                 llm.rth_tool_ms(params.tool_call_id, round((time.monotonic() - started) * 1000))
+            if questions is None or params.function_name != ask.TOOL_NAME:
+                out = await grown(out)
             await params.result_callback(out)
+
+        # the tools its servers add during the call are offered before the result goes in, so the answer to it has them
+        executor.grows = hasattr(llm, "rth_offer")          # Gemini Live takes a session's tools once, in its setup
+        if questions is not None:
+            executor.reserved.add(ask.TOOL_NAME)
+        growing = asyncio.Lock()
+
+        async def grown(out: dict) -> dict:
+            async with growing:
+                refreshed = await executor.refresh(llm.rth_fits if executor.grows else lambda more: True)
+                if refreshed is None:
+                    return out
+                if refreshed.added and not await llm.rth_offer(refreshed.functions()):
+                    executor.grows = False              # it does not take them: what it was set up with is what the call has
+                    executor.withdraw(refreshed, "not offered: it could not be added to this conversation")
+                return {**out, "tools": refreshed.note()}
 
         def show_question(args: dict) -> dict:
             """The model's question, on the caller's screen at once: the tool returns, and the call goes on."""

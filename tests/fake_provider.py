@@ -47,7 +47,10 @@ of its audio had begun, else with what it had said (counted in `barged`). `drop_
 connection goes, once, soon after the provider has a tool's result (function_call_output). Each session's `began` holds,
 per response asked for or begun on its own, the ids of the items the conversation held as it began.
 `conversation.item.delete` deletes an item by id and says so (conversation.item.deleted); an id the conversation does not
-hold is refused, as a provider refuses it. Each session's `deleted` holds the ids it deleted (`gone` the items), `orphans` the
+hold is refused, as a provider refuses it. "the tide" with load_tools offered calls it, then `tide` once that is offered.
+`new_tools`: tools added after the set-up are "taken", "refused" (an error event), met with silence ("silent"), or refused only as the next answer
+is asked for ("late"), or refused after a session.updated that names the tools it had ("stale"). Each
+session's `offers` holds the names of every tool list it was given. Each session's `deleted` holds the ids it deleted (`gone` the items), `orphans` the
 function call outputs a delete left without their call, at most, at any moment.
 """
 from __future__ import annotations
@@ -95,7 +98,8 @@ class FakeRealtime:
                  count=None, audio_tokens: int = 0, says_limit: bool = False, lose: str = "",
                  server_fail: int = 0, server_fail_from: int = 0, server_fail_usage: bool = False,
                  tool_delay: float = 0.0, ack_delay: float = 0.0, drop_on_output: bool = False, think_s: float = 0.3,
-                 barge_in: bool = False):
+                 barge_in: bool = False, new_tools: str = "taken"):
+        self.new_tools = new_tools
         self.think_s = think_s
         self.barge_in, self.barged = barge_in, 0
         self.tool_delay, self.ack_delay, self.drop_on_output = tool_delay, ack_delay, drop_on_output
@@ -164,12 +168,24 @@ class FakeRealtime:
                     await send({"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value",
                                                            "param": "session.instructions", "event_id": m.get("event_id"),
                                                            "message": SETUP_TOO_LONG}})
+                elif t == "session.update" and s["ready"] and self.new_tools != "taken":
+                    refusal = {"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_value",
+                                                          "param": "session.tools", "event_id": m.get("event_id"),
+                                                          "message": "Too many."}}
+                    if self.new_tools == "stale":
+                        await send({"type": "session.updated", "session": {"type": "realtime", "tools": [
+                            {"type": "function", "name": n, "parameters": {"type": "object"}} for n in s["tools"]]}})
+                        await asyncio.sleep(0.05)
+                    if self.new_tools in ("refused", "stale"):
+                        await send(refusal)
+                    s["late"] = refusal if self.new_tools == "late" else None
                 elif t == "session.update":
                     sess = m.get("session") or {}
                     s["instructions"] = sess.get("instructions") or s["instructions"]
                     s["truncation"] = sess.get("truncation") or s.get("truncation") or "auto"
                     if sess.get("tools") is not None:
                         s["tools"] = [x.get("name") for x in sess["tools"]]
+                        s.setdefault("offers", []).append(s["tools"])
                         s["described"] = {x.get("name"): x.get("description") for x in sess["tools"]}
                     if sess.get("audio") is not None:
                         s["audio"] = sess["audio"]
@@ -246,6 +262,8 @@ class FakeRealtime:
                     await self._hear(s, send, pcm)
                 elif t == "response.create":
                     s["creates"] = s.get("creates", 0) + 1
+                    if s.get("late"):
+                        await send(s.pop("late"))
                     asked = (m.get("response") or {}).get("output_modalities")
                     s["responses"].append(asked)
                     await self._answer(s, send, asked or s["modalities"])
@@ -368,6 +386,14 @@ class FakeRealtime:
         last = s["items"][-1] if s["items"] else {}
         if last.get("type") == "function_call_output" and '"shown"' in str(last.get("output") or ""):
             await self._say(s, send, "Pick one on your screen, or just tell me.", modalities)   # ask_user returned at once
+            return
+        about = next((self._text(it) for it in reversed(s["items"]) if it.get("role") == "user"), "").lower()
+        ran = [it.get("name") for it in s["items"] if it.get("type") == "function_call"]
+        if "the tide" in about and "load_tools" in s["tools"]:
+            if "load_tools" not in ran or ("tide" in s["tools"] and "tide" not in ran):
+                await self._call(s, send, "tide" if "load_tools" in ran else "load_tools", {})
+                return
+            await self._say(s, send, "High at noon." if "tide" in ran else "I have no tide table.", modalities)
             return
         if last.get("type") == "function_call_output":
             asked = next((self._text(it) for it in reversed(s["items"]) if it.get("role") == "user"), "")
