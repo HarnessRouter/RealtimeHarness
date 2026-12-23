@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.19/realtime_harness-0.4.19-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.20/realtime_harness-0.4.20-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -258,6 +258,7 @@ Where a limit is real, it is refused loudly, with its number:
 | A question's arguments (`ask_user`) | 1,000,000 characters | The tool is refused, and the model is told the number. |
 | A task result's `arguments` (`POST /v1/sessions/{id}/items`) | 1,000,000 characters | `422` on `arguments`, with the limit and the request's own length. |
 | A GPT-Live voice's start | 128 messages, 8,192 tokens | The voice starts with the latest that fit; the brain has all of it. The log says how many. |
+| Listing a tool server's tools again | 3 seconds, and 2 that failed | The model has the tools it had; after the second, that server is not asked again in the turn or call. |
 | The model's context | the provider's, or `context_window_tokens` | By default the call ends with `context_full`. On `drop_oldest` the harness drops the oldest of the conversation, never what the call was placed with, and each drop is a `realtime.context.dropped` event ([when_context_is_full](#when-the-models-context-is-full)). |
 | A finished session an operator's text turn placed | 86,400 seconds, 100,000 sessions | Settable (`RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX`). A request for a dropped one gets `410 session_expired`. |
 | A call | `max_call_minutes` | The call ends with `budget`. |
@@ -393,7 +394,7 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   caller; it is told to write nothing else.
 - **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.
 - **A call placed by a server** (an operator key) may bring, beside its `harness` and `upstream`:
-  - **`brain`** {base_url, api_key, model, api?, reasoning_effort?}: an endpoint that server brokers and meters, and
+  - **`brain`** {base_url, api_key, model, api?, reasoning_effort?, appends_tools?}: an endpoint that server brokers and meters, and
     a key good for the call alone. It is sent as `Authorization: Bearer`. It replaces the harness's brain for that
     call or text turn, is never logged, and is forgotten when the call ends.
   - **The voice connection**: the upstream's mint answers
@@ -511,6 +512,29 @@ mcp_servers:
 | `ask_user` | `false` | The model may put a question on the caller's screen. |
 | `disabled_tools`, `mcp_servers` | none | The tools, and the ones left out. |
 
+#### Tools a server adds as the conversation goes on
+
+A tool server may start with a few tools and offer more when they are needed. It says so with MCP's own notice,
+`notifications/tools/list_changed`, and the harness then lists its tools again before the model is next asked
+(0.4.20):
+
+- **The new tools are added after the ones the model has**, and nothing else changes, so what the provider has cached of
+  the conversation stays cached. On the realtime API that is a `session.update` with the tools alone; for a brain on the
+  Responses API at OpenAI or Azure OpenAI it is an `additional_tools` item in its input. Any other endpoint has them all in
+  `tools`, unless the operator who hands the brain says it takes the item (`"appends_tools": true`).
+- **The model is told by name**, in the result of the tool that ran (`"tools": "Now available: …"`).
+- **The harness's rules hold for them as for any other:** a tool in `disabled_tools` is never added, a name another tool has
+  gets the server's name before it, and a call runs the same way.
+- **What the server offers now decides what runs.** A tool it withdrew, or arguments the tool no longer takes, are refused in
+  words, even though the model's own list stays as it was.
+- **Tools that do not fit** (`context_window_tokens`, or the 128 of the chat completions API) are left out whole, and the
+  model is told.
+- **It lasts one typed turn or one call.** The next starts from what the server lists then.
+
+A server that sends no notice is never asked again. One that says at the start that it sends them (`listChanged`) is given a
+quarter of a second after each of its results, for a notice that comes on a stream of its own. A Gemini Live session takes its
+tools once, at the start, and keeps them.
+
 #### How long a tool may take
 
 `tool_timeout_seconds` is the only limit on a tool call. Since 0.4.13 the harness's connection to a tool server waits as
@@ -611,9 +635,13 @@ counts, codes and reasons:
 | `call.context_dropped` | `drop_oldest` dropped the oldest of the model's conversation: `context` (`realtime` or `brain`), `trigger` (`proactive` or `refused`), `items`, `freed_tokens_est`, `window_tokens`, `window_from`, `read_tokens`, `estimate_tokens`, `placed_items`. |
 | `call.drop_refused` | The provider would not delete an item the harness dropped, with its `code` and `param`. The call goes on. |
 | `call.answer_retry` | The provider failed an answer on its own side before it began, with its `type` and `code`: the answer is asked for once more. |
-| `call.response` | Each response, as it begins (`event=created`) and as it ends (`event=done`): its `id`, `status` and `output_items`. |
+| `call.response` | Each response, as it begins (`event=created`) and as it ends (`event=done`): its `id`, `status` and `output_items`, and when it failed the provider's `type` and `code`. |
 | `call.tool_result` | Each result of the model's own tool calls, once the response that took it in has ended having said something, or completed: `ms` (how long the tool ran), `answered_by` (`response`, or `rth` when the harness asked for that response itself) and `wait_ms` (from the provider having the result to that response beginning). |
 | `call.tool_server_reconnect` | A tool server's connection closed or broke and was opened again before the next call to it: `server_index` (its place in the harness's `mcp_servers`), `result` (`ok` or `failed`) and `ms`. |
+| `call.tools_refreshed` | A tool server that said its tools changed was listed again: `server_index`, `result` (`ok`, `failed` or `timeout`), how many tools were `added` and `refused`, the `total` offered, and `ms`. |
+| `call.tools_refused` | The provider did not take the added tools, with its `code` (`timeout` when it said nothing in 5 seconds). The conversation goes on with the ones it had. |
+| `call.tools_replaced` | A brain's provider did not take added tools as an item of the input (its `status` and `code`): the request is asked again with all of them in `tools`, and so are the later ones. |
+| `call.tools_fixed` | A tool server says its tools changed in a Gemini Live session, which keeps the ones it began with. |
 | `call.tool_result_requeued` | A response that took results in ended with no output at all (`reason=cancelled_no_output`, or `incomplete_no_output`, `failed_no_output`): `count` results are owed an answer again. |
 | `call.answer_asked` | The harness asked for an answer itself, with how many items were `owed` one ([Every tool result gets an answer](#every-tool-result-gets-an-answer)). `call.answer_ask_refused` (with the provider's `code`) and `call.answer_unasked` (after three asks with no response) are its rare ends. |
 | `call.tool_result_unanswered` | At the call's end, how many results were still owed an answer (`count`), when any were. |
@@ -621,8 +649,9 @@ counts, codes and reasons:
 | `turn.start` | A text turn (`sid`, `response`): `kind` (`text`, or `brain` on a GPT-Live harness), the `model`, `upstream=yes` when an operator handed it, and `earlier_items`, the conversation it carries. |
 | `turn.connect` | Per `attempt`: `result=ok`, or `result=failed` with its `code` (`provider_unavailable`, or the brain's `http_<status>`). |
 | `turn.step` | Per `attempt`: each round of tool calls, `step` and `tool_calls`. |
+| `turn.request` | Each request to the model, the `n`th of the turn: `input_tokens`, `cached_tokens`, `output_tokens` (each left out when the provider gives none), how many `tools` it had, and `ms`. |
 | `turn.retry` | `attempt=2`, with the first failure's `first_type` and `first_code`. |
-| `turn.end` | `status`, `code` (when failed), `attempts`, `input_tokens`, `output_tokens`. |
+| `turn.end` | `status`, `code` (when failed), `attempts`, `input_tokens`, `output_tokens`, `cached_tokens`, `requests`, and when the provider refused it its `provider_type` and `provider_code`. |
 
 `tokens_est` is the exact `o200k_base` count when the `tokens` extra is installed (the `serve token_count=exact` line
 says it is loaded). Without it, it is an estimate that runs high on most text and at most 12% low. No line holds what
@@ -786,6 +815,9 @@ connection closed with 1006, 1011, 1012, 1013 or 1014; the brain's HTTP 5xx or 4
 - **The response says so:** `attempts` is `1` or `2`, and with `2`, `first_attempt_error` {type, code, param} is the
   first failure's codes (the provider's own when it gave them, else `harness_error` and `provider_unavailable` or
   `provider_error`), never its words. `null` otherwise.
+
+A failed turn's `error` has `provider` {type, code, param} when the provider gave them: its own codes, for a program to act on
+(0.4.20).
 
 A call's answer the provider failed on its own side (`server_error`) before any of it was given, with no tokens counted,
 is asked for once more on the same connection; a second failure fails the turn (`call.answer_retry` in the log).

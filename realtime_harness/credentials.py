@@ -58,6 +58,8 @@ class Brain:
     # the harness's own brain_api and brain_reasoning_effort. Empty / None: the harness's
     api: str = ""
     reasoning_effort: str | None = None
+    # whether it takes tools added to a conversation as an item of its input (tools.tools_item). None: as its address says
+    appends_tools: bool | None = None
 
 
 def brain_from_env(model: str) -> Brain | None:

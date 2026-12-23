@@ -17,11 +17,14 @@ import json
 
 import httpx
 
+from . import logs
 from .call import SERVER_CODES, context_full
 from .credentials import Brain
-from .textturn import EVENT_TIMEOUT_S, Listener, TurnResult, failure, item_id
+from .textturn import EVENT_TIMEOUT_S, Listener, TurnResult, failure, item_id, refresh_tools
+from .tools import CHAT_MOST_TOOLS, Refreshed, appends_tools, replaces_tools, tools_item
 
 REASONING_OFF = ("", "none")
+REFUSED = (400, 404, 422)       # a request the provider will not take as it is
 
 
 def _history(items: list[dict]) -> list[dict]:
@@ -80,8 +83,9 @@ class _BrainError(Exception):
     """The brain's provider refused or failed a request: its words (the response's message), and for the turn's one
     retry (uhp.Server._run) its own type, code and param, and whether a new request may not meet it (`retry`)."""
 
-    def __init__(self, message: str, error: dict | None = None, retry: bool = False):
+    def __init__(self, message: str, error: dict | None = None, retry: bool = False, status: int | None = None):
         super().__init__(message)
+        self.status = status                    # the HTTP status it was refused with
         self.error, self.retry = (error if isinstance(error, dict) else {}), retry
 
 
@@ -104,6 +108,17 @@ async def run_brain_turn(brain: Brain, *, api: str, effort: str, instructions: s
     convo = _history(history) + [{"role": "user", "content": [{"type": "input_text", "text": text}]}]
     headers = {"Authorization": f"Bearer {brain.api_key}", **(brain.headers or {})}
     steps = 0
+    first = executor.functions()            # what the turn began with: `tools` in every request, and the later ones after it
+    added: list[dict] = []                  # the items that added tools, in the conversation
+    appends = api != "chat" and appends_tools(brain)
+    known = False                           # the provider has taken a request with the tools added, either way
+
+    async def offer(refreshed: Refreshed) -> bool:
+        if appends:
+            added.append(tools_item(refreshed.functions()))
+            pending.append(added[-1])
+        return True
+    pending: list[dict] = []                # the items the next request has first, after the results
     asked = [False]                         # the first request was answered at all: the brain was reached (connected)
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(EVENT_TIMEOUT_S, connect=15)) as client:
@@ -114,8 +129,23 @@ async def run_brain_turn(brain: Brain, *, api: str, effort: str, instructions: s
                 if api == "chat":
                     calls = await _chat(client, brain, headers, instructions, executor, convo, listener, result, asked)
                 else:
-                    calls = await _responses(client, brain, headers, effort, instructions, executor, convo, listener,
-                                             result, cancelled, asked)
+                    try:
+                        calls = await _responses(client, brain, headers, effort, instructions,
+                                                 first if appends else executor.functions(), executor, convo, listener,
+                                                 result, cancelled, asked)
+                    except _BrainError as e:
+                        if not (appends and added and not known and e.status in REFUSED and not context_full(e.error)):
+                            raise
+                        # it does not take the added tools as an item of the input: the same request, with all in `tools`
+                        logs.line("WARNING", f"call.tools_replaced sid={logs.code(executor.sid)} status={e.status} "
+                                             f"code={logs.code(e.error.get('code') or e.error.get('type'))}")
+                        convo[:] = [it for it in convo if not any(it is a for a in added)]
+                        appends = False
+                        continue
+                    if added and not known:
+                        known = True
+                        if not appends:
+                            replaces_tools(brain.base_url, brain.model)
                 if result.status != "completed" or not calls:
                     return result
                 steps += 1
@@ -125,6 +155,8 @@ async def run_brain_turn(brain: Brain, *, api: str, effort: str, instructions: s
                     return result
                 outputs = await asyncio.gather(*(executor.call(c["name"], c["arguments"], c["call_id"] or None)
                                                  for c in calls))
+                await refresh_tools(executor, result, outputs, lambda: instructions + json.dumps([first, convo], default=str),
+                                    offer, CHAT_MOST_TOOLS if api == "chat" else None)
                 for call, out in zip(calls, outputs):
                     item = {"id": item_id("fco"), "type": "function_call_output", "call_id": call["call_id"],
                             "output": json.dumps(out, ensure_ascii=False)}
@@ -132,6 +164,8 @@ async def run_brain_turn(brain: Brain, *, api: str, effort: str, instructions: s
                     await listener.item_added(item)
                     await listener.item_done(item)
                     convo.append({"type": "function_call_output", "call_id": call["call_id"], "output": item["output"]})
+                convo += pending
+                pending.clear()
     except _BrainError as e:
         result.status, result.error = "failed", failure("provider_error", str(e), e.retry, e.error)
     except httpx.HTTPError as e:
@@ -154,7 +188,7 @@ async def _refused(r: httpx.Response) -> _BrainError:
         err = {}
     why = str(err.get("message") or err.get("code") or "")
     return _BrainError(f"The brain model refused the request (HTTP {r.status_code}){': ' + why if why else ''}.", err,
-                       _server_side(err, r.status_code))
+                       _server_side(err, r.status_code), r.status_code)
 
 
 async def _reached(listener: Listener, asked: list[bool], status: int) -> None:
@@ -165,12 +199,11 @@ async def _reached(listener: Listener, asked: list[bool], status: int) -> None:
         await listener.connected(None if status == 200 else f"http_{status}")
 
 
-async def _responses(client, brain: Brain, headers: dict, effort: str, instructions: str, executor, convo: list[dict],
-                     listener: Listener, result: TurnResult, cancelled: asyncio.Event, asked: list[bool]) -> list[dict]:
+async def _responses(client, brain: Brain, headers: dict, effort: str, instructions: str, tools: list[dict], executor,
+                     convo: list[dict], listener: Listener, result: TurnResult, cancelled: asyncio.Event, asked: list[bool]) -> list[dict]:
     body = {"model": brain.model, "input": convo, "stream": True, "store": False}
     if instructions:
         body["instructions"] = instructions
-    tools = executor.functions()
     if tools:
         body["tools"] = tools
     if effort:
@@ -179,6 +212,7 @@ async def _responses(client, brain: Brain, headers: dict, effort: str, instructi
             body["include"] = ["reasoning.encrypted_content"]       # carried back, since nothing is stored there
     ours: dict[str, dict] = {}                                         # the provider's item id -> our item
     calls: list[dict] = []
+    started = asyncio.get_running_loop().time()
     async with client.stream("POST", f"{brain.base_url}/responses", json=body, headers=headers) as r:
         await _reached(listener, asked, r.status_code)
         if r.status_code != 200:
@@ -222,12 +256,14 @@ async def _responses(client, brain: Brain, headers: dict, effort: str, instructi
             elif t == "response.completed":
                 resp = ev.get("response") or {}
                 result.usage = _usage(result.usage, resp.get("usage"), brain.model)
+                await result.asked(listener, resp.get("usage"), len(executor.tools), started)
                 result.model = str(resp.get("model") or result.model)
                 # what the brain said and called, its reasoning included, goes back in the next request
                 convo.extend(x for x in map(_as_input, resp.get("output") or []) if x)
             elif t in ("response.failed", "response.incomplete"):
                 resp = ev.get("response") or {}
                 result.usage = _usage(result.usage, resp.get("usage"), brain.model)
+                await result.asked(listener, resp.get("usage"), len(executor.tools), started)
                 if t == "response.incomplete":
                     result.status = "incomplete"
                 else:
@@ -260,12 +296,14 @@ async def _chat(client, brain: Brain, headers: dict, instructions: str, executor
              for f in executor.functions()]
     if tools:
         body["tools"] = tools
+    started = asyncio.get_running_loop().time()
     r = await client.post(f"{brain.base_url}/chat/completions", json=body, headers=headers)
     await _reached(listener, asked, r.status_code)
     if r.status_code != 200:
         raise await _refused(r)
     d = r.json()
     result.usage = _usage(result.usage, d.get("usage"), brain.model)
+    await result.asked(listener, d.get("usage"), len(executor.tools), started)
     msg = ((d.get("choices") or [{}])[0] or {}).get("message") or {}
     calls = []
     if msg.get("content"):

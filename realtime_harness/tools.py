@@ -21,6 +21,12 @@ The rules (UHP Harnesses §4.1 and §4.3, design §5):
 - A call tells the tool server which function call it runs: the provider's id for that call, as the request's
   `_meta` (CALL_ID_META), so a server can tell a call run again from a new one. A call the provider gave no id
   carries none: an id made up here would differ each time and tell the server nothing.
+- A server may offer more tools as the session goes on, and says so with MCP's own notice (tools/list_changed). Its
+  tools are then listed again before the model is next asked (`refresh`), and the new ones offered after those the model
+  has: the list only grows, at its end, so what the provider has cached of the conversation stays cached. Nothing is
+  asked of a server that sends no notice.
+- What a server offers now decides what runs, not what the model was once shown: a call to a tool its server has
+  withdrawn, or with arguments the tool no longer takes, is refused in words and never sent on.
 """
 from __future__ import annotations
 
@@ -29,6 +35,7 @@ import contextlib
 import inspect
 import json
 import re
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -62,6 +69,11 @@ HTTP_CONNECT_S = 15
 HTTP_SEND_S = 30                # write and pool, Streamable HTTP
 SSE_HTTP_S = 5.0                # the SSE client's connect, write and pool: its POSTs are answered at once (202)
 SSE_READ_MIN_S = 300.0          # the SSE client's own default: its event stream also idles between calls, never cut sooner
+REFRESH_TIMEOUT_S = 3           # listing a server's tools again, while the model waits to be asked
+REFRESH_FAILURES = 2            # after so many that failed, the server is not asked again in this turn or call
+NOTICE_WAIT_S = 0.25            # a server that says it sends the notice may send it just after the tool's result
+UPDATE_TIMEOUT_S = 5            # the provider's answer to tools added to its session: without it, it has the ones it had
+NAMES_TOLD = 20                 # how many added tools the model is told by name
 CALL_ID_META = "ai.harnessrouter/tool_call_id"     # the `_meta` key of a tools/call's function call id
 
 
@@ -78,6 +90,36 @@ class Tool:
         return {"type": "function", "name": self.name, "description": self.description, "parameters": self.parameters}
 
 
+def tools_item(functions: list[dict]) -> dict:
+    """Tools added to a Responses API conversation under way, as an item of its input: `tools` stays as it was, and so does
+    all the provider has cached of the request (measured: with `tools` replaced it reads the whole start again)."""
+    return {"type": "additional_tools", "role": "developer", "tools": functions}
+
+
+# the brains whose provider did not take that item and took the same tools in `tools`: (endpoint, model). They are asked
+# that way from then on, by this server, rather than refused once in every turn
+_REPLACES: set[tuple[str, str]] = set()
+MOST_REPLACES = 256
+CHAT_MOST_TOOLS = 128           # the chat completions API's own limit on the tools of a request
+
+
+def appends_tools(brain) -> bool:
+    """Whether a brain (credentials.Brain) is given added tools as that item: where OpenAI or Azure OpenAI answers, whose
+    models take it, or where the operator who handed the brain says so. Any other endpoint might pass over an item it does
+    not know without a word, and the model would be told of tools it does not have: it has them all in `tools`."""
+    if (brain.base_url, brain.model) in _REPLACES:
+        return False
+    if brain.appends_tools is not None:
+        return brain.appends_tools
+    host = (urllib.parse.urlsplit(brain.base_url).hostname or "").lower()
+    return host == "api.openai.com" or host.endswith((".openai.azure.com", ".cognitiveservices.azure.com", ".services.ai.azure.com"))
+
+
+def replaces_tools(base_url: str, model: str) -> None:
+    if len(_REPLACES) < MOST_REPLACES:
+        _REPLACES.add((base_url, model))
+
+
 @dataclass
 class ServerState:
     config: McpServer
@@ -89,6 +131,44 @@ class ServerState:
     broken: bool = False        # a call on it met a closed or broken connection: the next call connects again first
     retired: list = field(default_factory=list)                 # the tasks of its earlier connections, closing
     reopening: asyncio.Lock | None = None                       # one reconnection at a time
+    notices: int = 0            # how often it said its tools changed, and how many of those the last listing answers
+    listed: int = 0
+    noticed: asyncio.Event = field(default_factory=asyncio.Event)
+    refresh_failed: int = 0
+    waits: bool = False         # a tool of it has answered since, and it says it sends the notice: wait for one briefly
+
+    @property
+    def stale(self) -> bool:
+        return self.notices > self.listed
+
+    def says_when_tools_change(self) -> bool:
+        said = getattr(self.session, "initialize_result", None)
+        return bool(getattr(getattr(getattr(said, "capabilities", None), "tools", None), "list_changed", False))
+
+
+@dataclass
+class Refreshed:
+    """What listing the servers' tools again brought: the tools added, in the order they are offered, and whether some were
+    left out because they do not fit (`too_much`) or the provider did not take them (`not_taken`)."""
+    added: list[Tool] = field(default_factory=list)
+    too_much: bool = False
+    not_taken: bool = False
+
+    def functions(self) -> list[dict]:
+        return [t.function() for t in self.added]
+
+    def note(self) -> str:
+        """The line the model reads of it, as data beside a tool's result. Names only, held to the API's own rule for them
+        (_NAME), so none can carry words of its server's."""
+        if self.too_much:
+            return "These tools don't fit in this conversation any more."
+        if self.not_taken:
+            return "The new tools could not be added."
+        if not self.added:
+            return "No tools were added."
+        more = len(self.added) - NAMES_TOLD
+        return ("Now available: " + ", ".join(json.dumps(t.name) for t in self.added[:NAMES_TOLD])
+                + (f" and {more} more" if more > 0 else "") + ".")
 
 
 def _parameters(t) -> dict:
@@ -106,6 +186,17 @@ def _connection_gone(e: BaseException) -> bool:
     from mcp.shared.exceptions import ConnectionClosedError, SessionNotFoundError
     return isinstance(e, (ConnectionClosedError, SessionNotFoundError, anyio.ClosedResourceError,
                           anyio.BrokenResourceError, anyio.EndOfStream, httpx2.TransportError, ConnectionError))
+
+
+def _takes(parameters: dict, arguments: dict) -> bool:
+    """Whether a tool with these inputs takes these arguments. A schema that cannot be read takes none. References
+    resolve within the schema only: nothing is ever fetched for one."""
+    from jsonschema.validators import validator_for
+    from referencing import Registry
+    try:
+        return validator_for(parameters)(parameters, registry=Registry()).is_valid(arguments)
+    except Exception:  # noqa: BLE001  # the server's schema is not one
+        return False
 
 
 # A tool that starts a task says which in its result's own metadata: {"harnessrouter/task": {"id": "...", "status": "started"}}
@@ -153,13 +244,17 @@ class ToolExecutor:
     sid: str = ""                                               # the session's id, for the log
     # offered tools a reconnected server no longer offers as the call was set up with: name -> why, refused in words
     changed: dict[str, str] = field(default_factory=dict)
+    # and the ones whose inputs changed: name -> the inputs it takes now, which a call to it is checked against
+    inputs: dict[str, dict] = field(default_factory=dict)
+    reserved: set[str] = field(default_factory=set)             # names the harness's own tools have: never a server's
+    grows: bool = True          # the provider takes more tools in a session under way (Gemini Live does not)
+    refreshing: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def open(self) -> None:
         """Connect to the harness's enabled servers, at once, and list their tools. Each server's
         connection lives in a task of its own, which opens it and closes it (the MCP client's transports
         must be left in the task that entered them), so a server that fails takes nothing else with it.
         Calls may come from any task."""
-        blocked = set(self.harness.disabled_tools)
         ready: dict[str, asyncio.Future] = {}
         for index, cfg in enumerate(self.harness.mcp_servers):
             state = ServerState(cfg, index=index)
@@ -181,24 +276,114 @@ class ToolExecutor:
                 continue
             state.session = session
             for t in listed.tools:
-                remote = t.name
-                if remote in blocked or remote in cfg.disabled_tools:
-                    self.left_out[remote] = "disabled"
+                self._offer(cfg, t)
+
+    def _offer(self, cfg: McpServer, t) -> Tool | None:
+        """Offers a listed tool to the model, after those it has; None, with the reason kept, for one it may not have."""
+        remote = t.name
+        if remote in self.harness.disabled_tools or remote in cfg.disabled_tools:
+            self.left_out[remote] = "disabled"
+            return None
+        taken = set(self.tools) | self.reserved
+        name = remote if remote not in taken else f"{cfg.name}__{remote}"
+        if not _NAME.fullmatch(name):
+            self.left_out[remote] = "name the realtime APIs cannot take"
+            return None
+        if name in taken:
+            self.left_out[remote] = "offered under a name another tool has"
+            return None
+        tool = Tool(name=name, server=cfg.name, remote_name=remote, description=str(t.description or t.title or remote),
+                    parameters=_parameters(t))
+        self.left_out.pop(remote, None)
+        self.tools[name] = tool
+        return tool
+
+    def _compare(self, state: ServerState, listed) -> None:
+        """What a server offers now against what the model was offered of it: a tool it withdrew, or whose inputs changed.
+        The model keeps the list it has; `call` goes by this."""
+        now = {t.name: _parameters(t) for t in listed.tools}
+        for tool in self.tools.values():
+            if tool.server != state.config.name:
+                continue
+            self.changed.pop(tool.name, None)
+            self.inputs.pop(tool.name, None)
+            if tool.remote_name not in now:
+                self.changed[tool.name] = f"the tool {tool.name!r} is no longer offered by its server"
+            elif now[tool.remote_name] != tool.parameters:
+                self.inputs[tool.name] = now[tool.remote_name]
+
+    async def refresh(self, fits: Callable[[list[dict]], bool] = lambda more: True) -> Refreshed | None:
+        """The tools of every server that said they changed, listed again, once each and at the same time; None when there
+        is nothing to tell the model. Called between a tool's result and the model's next request. What is new is offered
+        whole or, when it does not fit (`fits`, given all of it), not at all. A server that fails or hangs keeps the list it
+        has, and is asked again next time, REFRESH_FAILURES times at most."""
+        async with self.refreshing:
+            asked = [s for s in self.servers.values() if s.session is not None and s.refresh_failed < REFRESH_FAILURES]
+            late = [s for s in asked if s.waits and not s.stale]
+            for s in asked:
+                s.waits = False
+            if not self.grows:
+                return None
+            if late and not any(s.stale for s in asked):
+                waits = [asyncio.ensure_future(s.noticed.wait()) for s in late]
+                await asyncio.wait(waits, timeout=NOTICE_WAIT_S, return_when=asyncio.FIRST_COMPLETED)
+                for w in waits:
+                    w.cancel()
+            stale = [s for s in asked if s.stale]
+            if not stale:
+                return None
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            for s in stale:
+                s.noticed.clear()
+            seen = [s.notices for s in stale]           # a notice that comes while a server is asked counts for the next time
+            took: dict[int, int] = {}
+
+            async def ask(s: ServerState):
+                try:
+                    return await asyncio.wait_for(s.session.list_tools(), REFRESH_TIMEOUT_S)
+                finally:
+                    took[s.index] = round((loop.time() - started) * 1000)
+            answers = await asyncio.gather(*(ask(s) for s in stale), return_exceptions=True)
+            out, counts, answered = Refreshed(), [], False
+            for s, n, listed in zip(stale, seen, answers):
+                if isinstance(listed, BaseException):
+                    if not isinstance(listed, Exception):
+                        raise listed
+                    s.refresh_failed += 1
+                    counts.append((s, "timeout" if isinstance(listed, TimeoutError) else "failed", 0, 0))
                     continue
-                name = remote if remote not in self.tools else f"{cfg.name}__{remote}"
-                if not _NAME.match(name):
-                    self.left_out[remote] = "name the realtime APIs cannot take"
-                    continue
-                self.tools[name] = Tool(name=name, server=cfg.name, remote_name=remote,
-                                        description=str(t.description or t.title or remote),
-                                        parameters=_parameters(t))
+                answered, s.listed = True, n
+                self._compare(s, listed)
+                had = {t.remote_name for t in self.tools.values() if t.server == s.config.name}
+                fresh = [t for t in listed.tools if t.name not in had]
+                added = [t for t in (self._offer(s.config, t) for t in fresh) if t is not None]
+                out.added += added
+                counts.append((s, "ok", len(added), len(fresh) - len(added)))
+            if out.added and not fits(out.functions()):
+                self.withdraw(out, "not offered: it does not fit in this conversation any more")
+                out.too_much = True
+                counts = [(s, result, 0, refused + added) for s, result, added, refused in counts]
+            for s, result, added, refused in counts:
+                logs.line("INFO" if result == "ok" else "WARNING",
+                          f"call.tools_refreshed sid={logs.code(self.sid)} server_index={s.index} result={result} "
+                          f"added={added} refused={refused} total={len(self.tools)} ms={took[s.index]}")
+            return out if answered else None
+
+    def withdraw(self, refreshed: Refreshed, why: str) -> None:
+        """Takes back what `refreshed` added: the model does not have it, so a call to it is refused."""
+        for t in refreshed.added:
+            self.tools.pop(t.name, None)
+            self.left_out[t.name] = why
+        refreshed.added, refreshed.not_taken = [], True
 
     async def _hold(self, state: ServerState, ready: asyncio.Future) -> None:
         """One server's connection, from open to close, in this task."""
         try:
             async with contextlib.AsyncExitStack() as stack:
                 async with asyncio.timeout(CONNECT_TIMEOUT_S):
-                    session = await self._connect(stack, state.config, self.harness.tool_timeout_seconds)
+                    session = await self._connect(stack, state.config, self.harness.tool_timeout_seconds,
+                                                  self._listener(state))
                     listed = await session.list_tools()
                 ready.set_result((session, listed))
                 await state.stop.wait()
@@ -206,8 +391,19 @@ class ToolExecutor:
             if not ready.done():
                 ready.set_exception(e if isinstance(e, Exception) else RuntimeError(type(e).__name__))
 
+    def _listener(self, state: ServerState):
+        """What a server's connection tells beside its answers: here, only that its tools changed."""
+        async def heard(message) -> None:
+            if getattr(message, "method", None) != "notifications/tools/list_changed":
+                return
+            if not self.grows and not state.notices:
+                logs.line("INFO", f"call.tools_fixed sid={logs.code(self.sid)} server_index={state.index}")
+            state.notices += 1
+            state.noticed.set()
+        return heard
+
     @staticmethod
-    async def _connect(stack: contextlib.AsyncExitStack, cfg: McpServer, tool_timeout_s: float):
+    async def _connect(stack: contextlib.AsyncExitStack, cfg: McpServer, tool_timeout_s: float, heard=None):
         """One server's MCP session. Its reads wait the longest a call may take (tool_timeout_s) and TOOL_READ_MARGIN_S
         more. Over Streamable HTTP every request shares the one client: the POST that carries a call reads its answer
         under that read timeout; the GET stream the server may push on reconnects by itself after a read that long with
@@ -229,7 +425,7 @@ class ToolExecutor:
             streams = await stack.enter_async_context(streamable_http_client(cfg.url, http_client=client,
                                                                              **streamable_options(streamable_http_client)))
         read, write = streams[0], streams[1]
-        session = await stack.enter_async_context(ClientSession(read, write))
+        session = await stack.enter_async_context(ClientSession(read, write, message_handler=heard))
         await session.initialize()
         return session
 
@@ -256,17 +452,21 @@ class ToolExecutor:
                 return {"error": "tool_error", "detail": "the tool server's connection closed, and connecting to it again failed"}
         if name in self.changed:
             return {"error": "refused", "detail": self.changed[name]}
+        if name in self.inputs and not _takes(self.inputs[name], arguments):
+            return {"error": "refused", "detail": f"the tool {name!r} takes different inputs than this call was set up with"}
         session = state.session
         timeout = self.harness.tool_timeout_seconds
         meta = {CALL_ID_META: str(call_id)} if call_id else None
         try:
             result = await asyncio.wait_for(session.call_tool(tool.remote_name, arguments, meta=meta), timeout)
         except asyncio.TimeoutError:
+            state.waits = state.says_when_tools_change()
             return {"error": "timeout", "detail": f"the tool did not answer within {timeout:g} second{'' if timeout == 1 else 's'}"}
         except Exception as e:  # noqa: BLE001  # the model is told, and the record keeps it
             if _connection_gone(e) and state.session is session:
                 state.broken = True             # this call is not run again (the server may have run it): the next one
             return {"error": "tool_error", "detail": f"{type(e).__name__}: {e}"}        # whole: the model reads why
+        state.waits = state.says_when_tools_change()
         text = output_text(result)
         if getattr(result, "is_error", False):
             return {"error": "tool_error", "detail": text}
@@ -277,9 +477,8 @@ class ToolExecutor:
 
     async def _reopen(self, state: ServerState) -> bool:
         """Connect to a server again whose connection closed or broke, once, for the call about to run on it: initialize
-        and list its tools, in a task of its own as at open. Its tools are checked against the ones offered as the call
-        was set up: one it no longer offers, or whose inputs changed, is refused from now on (`changed`); calling
-        something other than what the model was offered is never right. Calls that find it broken together wait for the
+        and list its tools, in a task of its own as at open. Its tools are checked against the ones the model was offered
+        (`_compare`), as after a notice that they changed. Calls that find it broken together wait for the
         one reconnection. False when it cannot be reached (the next call tries once again)."""
         if state.reopening is None:
             state.reopening = asyncio.Lock()
@@ -302,16 +501,7 @@ class ToolExecutor:
                                      f"result=failed ms={round((loop.time() - started) * 1000)}")
                 return False
             state.session, state.broken = session, False
-            offered = {t.name: _parameters(t) for t in listed.tools}
-            for tool in self.tools.values():
-                if tool.server != state.config.name:
-                    continue
-                if tool.remote_name not in offered:
-                    self.changed[tool.name] = f"the tool {tool.name!r} is no longer offered by its server"
-                elif offered[tool.remote_name] != tool.parameters:
-                    self.changed[tool.name] = f"the tool {tool.name!r} takes different inputs than this call was set up with"
-                else:
-                    self.changed.pop(tool.name, None)
+            self._compare(state, listed)
             logs.line("INFO", f"call.tool_server_reconnect sid={logs.code(self.sid)} server_index={state.index} "
                               f"result=ok ms={round((loop.time() - started) * 1000)}")
             return True

@@ -196,7 +196,10 @@ class FakeLive:
 
 class FakeBrain:
     def __init__(self, think_s: float = 0.0, refuse_over: int | None = None, refuse_in_stream: bool = False,
-                 fail: int = 0, count=None, window: int | None = None, says_limit: bool = False, fail_status: int = 503):
+                 fail: int = 0, count=None, window: int | None = None, says_limit: bool = False, fail_status: int = 503,
+                 takes_item: bool = True):
+        self.takes_item = takes_item         # tools added as an item of the input are taken, or refused (HTTP 400)
+        self.item_refusals = 0
         self.fail_status = fail_status       # what each of the `fail` requests is answered with: 503, 429, or a 400
         self.count, self.window, self.says_limit = count, window, says_limit
         self.reads: list[int] = []           # with `count`: what each request read, in tokens
@@ -214,6 +217,12 @@ class FakeBrain:
         msgs = body.get("messages") or []
         last = msgs[-1] if msgs else {}
         tools = {t["function"]["name"] for t in body.get("tools") or [] if t.get("type") == "function"}
+        asked = " ".join(str(m.get("content") or "") for m in msgs if m.get("role") == "user").lower()
+        ran = json.dumps([m.get("tool_calls") for m in msgs if m.get("tool_calls")])
+        if "the tide" in asked and "load_tools" in tools:
+            if "load_tools" not in ran or ("tide" in tools and '"tide"' not in ran):
+                return {"call": ("tide" if "load_tools" in ran else "load_tools", {})}
+            return {"text": f"{SPOKEN} High at noon." if '"tide"' in ran else f"{SPOKEN} I have no tide table."}
         if last.get("role") == "tool":
             try:
                 r = json.loads(last.get("content") or "{}")
@@ -245,8 +254,9 @@ class FakeBrain:
                 if isinstance(content, list):
                     content = " ".join(str(c.get("text") or "") for c in content if isinstance(c, dict))
                 msgs.append({"role": it["role"], "content": content})
-        tools = [{"type": "function", "function": {"name": t.get("name")}} for t in body.get("tools") or []
-                 if t.get("type") == "function"]
+        given = [*(body.get("tools") or []), *(t for it in body.get("input") or [] if it.get("type") == "additional_tools"
+                                               for t in it["tools"])]
+        tools = [{"type": "function", "function": {"name": t.get("name")}} for t in given if t.get("type") == "function"]
         return {"messages": msgs, "tools": tools}
 
     def _read(self, body: dict) -> int:
@@ -276,6 +286,10 @@ class FakeBrain:
                         else "invalid_request_error")
                 return JSONResponse({"error": {"type": kind, "message": "Overloaded." if self.fail_status >= 500 else "No."}},
                                     self.fail_status, {"x-should-retry": "false"})
+            if not self.takes_item and any(it.get("type") == "additional_tools" for it in body.get("input") or []):
+                self.item_refusals += 1
+                return JSONResponse({"error": {"type": "invalid_request_error", "code": "invalid_value", "param": "input",
+                                               "message": "Invalid value: 'additional_tools'."}}, 400)
             read = self._read(body) if self.count is not None else 40
             if self.count is not None:
                 self.reads.append(read)

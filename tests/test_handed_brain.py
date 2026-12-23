@@ -88,6 +88,7 @@ def test_an_operators_call_takes_the_brain_it_was_handed_and_needs_no_brain_mode
     b = call.credentials.brain("whatever the harness names")
     assert (b.base_url, b.model, b.api, b.reasoning_effort) == (BRAIN["base_url"], "gpt-6.1-sol", "responses", "medium")
     assert "call-brain-key" not in r.text and "call-token" not in r.text
+    assert b.appends_tools is None                          # not said: its address says (tools.appends_tools)
     call.credentials.forget()
     assert call.credentials.brain("x").api_key == "" and call.credentials.inner._token == ""
 
@@ -101,6 +102,7 @@ def test_a_brain_from_anyone_but_an_operator_is_ignored():
 
 @pytest.mark.parametrize("bad, says", [
     ("a string", "brain is an object"),
+    ({**BRAIN, "appends_tools": "yes"}, "appends_tools is true or false"),
     ({**BRAIN, "base_url": "ftp://x"}, "base_url"),
     ({**BRAIN, "api_key": " "}, "api_key"),
     ({**BRAIN, "model": ""}, "model"),

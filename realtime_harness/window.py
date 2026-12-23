@@ -34,6 +34,7 @@ was read is the read itself: whatever an item's count misses is in the base, and
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -277,6 +278,11 @@ def log_line(sid: str, entry: dict) -> str:
             f"estimate_tokens={entry['estimate_tokens']} placed_items={entry['placed_items']}")
 
 
+def has_room(window: int, held: int, texts: list[str]) -> bool:
+    """Whether a conversation of `held` tokens has room for these texts too, in a model's window; True when none is known."""
+    return not window or held + sum(count(t) for t in texts) <= window
+
+
 # ── a GPT-Live call's brain ───────────────────────────────────────────────────────────────────────────────────────────
 
 def _is_specific(m: Any) -> bool:
@@ -284,9 +290,18 @@ def _is_specific(m: Any) -> bool:
     return not isinstance(m, dict)
 
 
+def _stays(m: Any) -> bool:
+    """The tools added to the brain's conversation as it went (tools.tools_item): what they offer holds to the end, so they
+    are never taken out."""
+    said = getattr(m, "message", None) if _is_specific(m) else None
+    return isinstance(said, dict) and said.get("type") == "additional_tools"
+
+
 def _message_tokens(m: Any) -> int:
     """What a message of the brain's conversation counts: its text, its tool calls' names and arguments. Reasoning the
     provider returned encrypted is counted by the provider only, so it is in the base."""
+    if _stays(m):
+        return count(json.dumps(m.message.get("tools"), default=str))
     if _is_specific(m):
         return 0
     content = m.get("content")
@@ -354,7 +369,8 @@ class BrainWindow(_Budget):
             unit = []
             j = k
             while j < start and _is_specific(messages[j]):
-                unit.append(j)                      # reasoning goes with what it led to
+                if not _stays(messages[j]):
+                    unit.append(j)                  # reasoning goes with what it led to
                 j += 1
             if j >= start:
                 break                               # what it led to is in the latest exchange: it stays with it
