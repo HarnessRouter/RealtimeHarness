@@ -58,8 +58,8 @@ class FakeLive:
     def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
                  seconds: list[float] | None = None, refuse: str = "", silent_close: bool = False,
                  unfinished: str = "", refuse_setup: bool = False, start_delay: float = 0.0,
-                 unsaid: str = "", late_s: float | None = None, talks_over: bool = False):
-        self.unsaid, self.late_s = unsaid, late_s    # it takes what has these words and says nothing, or says it so much later
+                 unsaid: str = "", late_s: float | tuple[float, ...] | None = None, talks_over: bool = False):
+        self.unsaid, self.late_s = unsaid, late_s    # it takes what has these words and says nothing, or says it so much later (after each of these waits)
         self.talks_over = talks_over         # it hands a request over in the middle of its own line, and ends the line as the answer comes
         self.start_delay = start_delay       # how long the first session takes to start
         self.refuse_setup = refuse_setup     # every session.start is refused, as instructions too long for it are
@@ -154,8 +154,9 @@ class FakeLive:
                     if self.unsaid and self.unsaid in ev["content"]:
                         if self.late_s is not None:
                             async def later(text=ev["content"].removeprefix(SAY_NOW)) -> None:
-                                await asyncio.sleep(self.late_s)
-                                await say(text)
+                                for wait in self.late_s if isinstance(self.late_s, tuple) else (self.late_s,):
+                                    await asyncio.sleep(wait)
+                                    await say(text)
                             saying.add(asyncio.create_task(later()))
                     elif t == "session.commentary.append":
                         await say(ev["content"])

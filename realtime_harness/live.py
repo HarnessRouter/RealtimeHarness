@@ -707,6 +707,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
 
         _rth_unsaid: list[Answer] = []          # the brain's answers the voice has not begun to say
         _rth_shown = False                      # one was given as text: what the voice says next, by itself, is that one, late
+        _rth_late_at: float | None = None       # when it last said a word of that
 
         def _rth_giving(self) -> None:
             """The voice is given something to say now: from here an answer in it has UNSAID_S to begin."""
@@ -726,7 +727,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             if not due:
                 return
             self._rth_unsaid = [a for a in self._rth_unsaid if a not in due]
-            self._rth_shown = True
+            self._rth_shown, self._rth_late_at = True, None
             logs.line("WARNING", f"call.answer_unsaid sid={self._rth_sid} count={len(due)}")
             if self._rth_on_unsaid is not None:
                 self._rth_on_unsaid("\n\n".join(a.text for a in due))
@@ -884,7 +885,12 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             elif self._rth_quiet:
                 return                                        # words the caller stopped, and does not hear
             elif evt.role != "user" and self._rth_shown:
-                return                                        # the answer, late: the caller has it as text already
+                if (evt.delta or "").strip():                 # the answer, late: the caller has it as text already
+                    now = asyncio.get_running_loop().time()
+                    if self._rth_late_at is None or now - self._rth_late_at >= TALKING_S:
+                        logs.line("WARNING", f"call.answer_said_late sid={self._rth_sid} count=1")
+                    self._rth_late_at = now
+                return
             elif evt.role != "user" and (evt.delta or "").strip():
                 now = asyncio.get_running_loop().time()       # the voice begins on what it was given
                 self._rth_unsaid = [a for a in self._rth_unsaid

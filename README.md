@@ -649,6 +649,7 @@ counts, codes and reasons:
 | `call.answer_asked` | The harness asked for an answer itself, with how many items were `owed` one ([Every tool result gets an answer](#every-tool-result-gets-an-answer)). `call.answer_ask_refused` (with the provider's `code`) and `call.answer_unasked` (after three asks with no response) are its rare ends. |
 | `call.tool_result_unanswered` | At the call's end, how many results were still owed an answer (`count`), when any were. |
 | `call.answer_unsaid` | A GPT-Live voice did not say what the brain answered: `count` answers went to the caller as text. |
+| `call.answer_said_late` | The voice spoke after that with nothing new to answer: one line (`count=1`) each time it began to, never what it said. It is heard, and not written again. |
 | `call.ended` | The reason, the minutes, the turns, the transport, the usage numbers, and what never reached the model because the call ended first: `undelivered_typed`, `undelivered_results`, `dropped_audio_ms`. |
 | `turn.start` | A text turn (`sid`, `response`): `kind` (`text`, or `brain` on a GPT-Live harness), the `model`, `upstream=yes` when an operator handed it, and `earlier_items`, the conversation it carries. |
 | `turn.connect` | Per `attempt`: `result=ok`, or `result=failed` with its `code` (`provider_unavailable`, or the brain's `http_<status>`). |

@@ -76,8 +76,16 @@ def _only_turn(rec: dict) -> dict:
     return rec["responses"][0]
 
 
+def _lines(log_lines: list[str], what: str) -> list[str]:
+    return [o.split(what, 1)[1].split(" ", 2)[2].strip() for o in log_lines if what in o]
+
+
 def _unsaid_lines(log_lines: list[str]) -> list[str]:
-    return [o.split("call.answer_unsaid", 1)[1].split(" ", 2)[2].strip() for o in log_lines if "call.answer_unsaid" in o]
+    return _lines(log_lines, "call.answer_unsaid")
+
+
+def _late_lines(log_lines: list[str]) -> list[str]:
+    return _lines(log_lines, "call.answer_said_late")
 
 
 def test_an_answer_to_typed_words_the_voice_never_says_is_the_turns_text(mcp_url, log_lines):
@@ -141,6 +149,51 @@ def test_an_answer_said_after_all_is_not_there_twice_and_the_next_things_said_ar
     assert late.strip() == "Hello."
     assert [_messages(t) for t in rec["responses"]] == [
         ["Hello."], ["The weather in Tokyo: clear, 18 degrees."], ["Let me check.", "The weather in Lisbon: clear, 18 degrees."]]
+
+
+def test_an_answer_said_late_is_one_log_line_for_each_time_the_voice_speaks(mcp_url, log_lines):
+    fake = FakeLive([], unsaid="18 degrees", late_s=(live.UNSAID_S + 0.5, live.TALKING_S + 1.5), word_s=0.1)
+    brain = FakeBrain()
+
+    async def steps(p):
+        await _type(p, "What is the weather in Tokyo?")
+        await _until(lambda: _given(fake, "18 degrees"))
+        await asyncio.sleep(live.UNSAID_S + 1.5)
+        first = _late_lines(log_lines)
+        await _until(lambda: len(_late_lines(log_lines)) > 1)
+        await asyncio.sleep(1.5)
+        return first
+    p, rec, first = _call(mcp_url, fake, brain, steps)
+    assert first == ["count=1"] and _late_lines(log_lines) == ["count=1"] * 2
+    assert _messages(_only_turn(rec)) == ["The weather in Tokyo: clear, 18 degrees."]
+    assert "18 degrees" not in "".join(log_lines) and "Tokyo" not in "".join(log_lines)
+
+
+def test_an_answer_that_was_not_shown_is_never_logged_as_said_late(mcp_url, log_lines):
+    fake, brain = FakeLive([], unsaid="Hello.", late_s=0.85), FakeBrain()
+
+    async def steps(p):
+        await _type(p, "Reply with one word")
+        await _until(lambda: "Hello." in _voiced(p))
+        await asyncio.sleep(SHOWN_S)
+    _call(mcp_url, fake, brain, steps)
+    assert not _unsaid_lines(log_lines) and _late_lines(log_lines) == []
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["another-answer", "caller-speaks"])
+def test_what_the_voice_says_for_a_new_reason_is_never_logged_as_said_late(mcp_url, log_lines, typed):
+    fake, brain = FakeLive(["Are you there?"], unsaid="Hello."), FakeBrain(think_s=0.3)
+
+    async def steps(p):
+        await _type(p, "Reply with one word")
+        await _until(lambda: _given(fake))
+        await asyncio.sleep(SHOWN_S)
+        await (_type(p, "What is the weather in Tokyo?") if typed else p.say())
+        # what it was given, or its own line as it hands the caller's words over
+        await _until(lambda: _given(fake, "18 degrees.") if typed else len(brain.requests) > 1)
+        await asyncio.sleep(0.5)
+    _call(mcp_url, fake, brain, steps)
+    assert _unsaid_lines(log_lines)[0] == "count=1" and _late_lines(log_lines) == []
 
 
 def test_what_the_voice_says_to_the_caller_after_an_unsaid_answer_is_kept(mcp_url):
