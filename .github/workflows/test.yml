@@ -20,8 +20,18 @@ jobs:
       - run: pip install -e ".[test,webrtc,gemini]"
       # no provider key: whole calls run against tests/fake_provider.py, tools against tests/fixture_mcp.py
       - run: python -m pytest -q
-      # Pipecat's core install requires two LGPL packages the harness does not use (README, License).
-      # The same suite with them taken out: the install the README describes is the one that is tested.
+
+  # Pipecat's core install requires two LGPL packages the harness does not use (README, License).
+  # The same suite with them taken out: the install the README describes is the one that is tested.
+  test-without-lgpl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[test,webrtc,gemini]"
       - run: pip uninstall -y soxr num2words docopt
       - run: |
           python - <<'PY'
