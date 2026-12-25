@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.20/realtime_harness-0.4.20-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.21/realtime_harness-0.4.21-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -390,7 +390,7 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
     connection is opened, on a credential of its own, before the old one is closed: when there is none to be had (a server
     that gives a call only so many), the old voice stays: it is told that what it was saying ends there, and then the next
     thing to say.
-- **The brain's answer, said or shown.** Everything the brain writes, other than its reasoning, is for the
+- **The brain's answer, said or shown** (0.4.21). If the voice doesn't say an answer, it is shown as text. Everything the brain writes, other than its reasoning, is for the
   caller; it is told to write nothing else. The voice says it. When the voice has not begun to within 3 seconds, or the call
   ends or its connection drops first, the answer goes into the turn as its text (the same events and the same record as words that were
   said), and the log has `call.answer_unsaid`. If the voice says it after all, later, it is heard and not written twice.
