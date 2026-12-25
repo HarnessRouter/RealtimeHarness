@@ -95,6 +95,12 @@ ON_IT = "that you have what they typed and are on it. Say only that, in a few wo
 CUT_OFF = "The caller has cut off what you were saying. It ends there: do not take it up again unless they ask."
 # the session's word for a text that was still going in as the session closed: the harness closed it for a new voice
 NOT_ALL_IN = "context_injection_incomplete"
+# The voice may say nothing at all of an answer of the brain's that it took, a hand-over's as well as one to typed words, and
+# the wire says only that it has it. Its first words come 0.55 to 0.85 s after (measured, above): FIRST_WORD_S, sooner than
+# any, so that a word this soon from a voice that was talking already is still what it was saying before; FIRST_WORD_BY_S,
+# later than any, so that an answer unsaid by then is given as text before anything else goes on; and UNSAID_S, over three
+# times the slowest and as long as typed words wait (ANSWER_WAIT_S), after which it is given as text in any case
+FIRST_WORD_S, FIRST_WORD_BY_S, UNSAID_S = 0.5, 1.0, 3.0
 TALKING_S = 1.0                    # a voice whose last word is longer ago than this has stopped talking
 USAGE_WAIT_S = 2.0                 # how long a call that ends waits for the voice's last count of its seconds
 # How a provider says no to a text, when the brain's request fails: the status of a request it will not take, or, in a stream
@@ -116,6 +122,14 @@ STILL_ON_IT = "Still working on that."
 GONE_START_S, GONE_SAY_S = 5.0, 15.0        # how long the voice may take to begin saying that, and to say it, before the call ends
 TOO_LONG = re.compile(r"context.?(window|length)|too (long|large)|maximum (context|length)", re.IGNORECASE)
 LEFT_OUT = "(Left out: the model's provider would not take this text.)"
+
+
+@dataclasses.dataclass(eq=False)
+class Answer:
+    """What the brain wants said, until the voice begins to say it."""
+    text: str
+    at: float | None = None        # when the voice was given it; None while it waits for a voice
+    talking: bool = False          # the voice was saying something else then
 
 
 def is_live(model: str) -> bool:
@@ -276,7 +290,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     from pipecat.frames.frames import LLMContextFrame
     from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
     from pipecat.services.openai.live import events as ev
-    from pipecat.workers.llm.backend_llm_worker import BackendError
+    from pipecat.workers.llm.backend_llm_worker import BackendError, BackendOutput
     from pipecat.services.openai.live.llm import ClientDelegation, OpenAILiveLLMService, OpenAILiveLLMSettings
     from pipecat.utils.errors import extract_http_status_code
     from pipecat.workers.llm.backend_llm_worker import BackendLLMWorker
@@ -455,6 +469,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         _rth_on_refused = None                     # (why, call_id, tool): a text the provider would not take (CallRecord.refused)
         _rth_on_dropped = None                     # drop_oldest: told each drop of the brain's oldest (CallRecord.dropped)
         _rth_refused = None                        # (message, param): the provider refused the session's own set-up (call._seeded)
+        _rth_on_unsaid = None                      # (text): an answer the voice never said (CallRecord.model_unsaid)
         _rth_on_brain_usage = None                 # (tokens, model): one response of the brain (CallRecord.brain_usage)
         _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
         _rth_seconds = 0.0                         # what this connection's session has reported so far
@@ -620,6 +635,9 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             question (a hand-over): words the caller typed have none, and were met with silence. A brain that cannot be
             used at all ends the call once the voice has said so."""
             if not isinstance(event, BackendError):
+                if (isinstance(event, BackendOutput) and event.text and event.prefers_spoken
+                        and (self._rth_resume or not self._rth_quiet)):          # else the caller stopped it: it is not said
+                    self._rth_unsaid.append(Answer(event.text))
                 await super()._on_backend_event(event)
                 return
             current, gone = self._current_delegation, refit["gone"]
@@ -677,6 +695,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 self._rth_quiet = self._rth_resume = False      # what the caller asked next: the voice is heard again
             if self._rth_replacing and await self._rth_ready():
                 delegation_id = None                            # as above: its hand-over went with the voice before it
+            if spoken:
+                self._rth_giving()
             if delegation_id is not None or text == GREETING or (not spoken and result is None):
                 await super()._send_context_append(delegation_id, text, spoken=spoken)
                 return
@@ -684,6 +704,33 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 piece = (ev.SessionInstructionsAppendEvent(delegation_id=None, content=SAY_NOW + chunk) if spoken else
                          ev.SessionThinkingAppendEvent(delegation_id=None, content=chunk))
                 await self._rth_piece(piece, result, None if spoken else chunk)
+
+        _rth_unsaid: list[Answer] = []          # the brain's answers the voice has not begun to say
+        _rth_shown = False                      # one was given as text: what the voice says next, by itself, is that one, late
+        _rth_late_at: float | None = None       # when it last said a word of that
+
+        def _rth_giving(self) -> None:
+            """The voice is given something to say now: from here an answer in it has UNSAID_S to begin."""
+            loop = asyncio.get_running_loop()
+            self.rth_show_unsaid(FIRST_WORD_BY_S)
+            self._rth_shown = False
+            for a in self._rth_unsaid:
+                if a.at is None:
+                    a.at, a.talking = loop.time(), self._rth_talking()
+                    loop.call_later(UNSAID_S, self.rth_show_unsaid, UNSAID_S - 0.05)       # a loop's clock may be coarse
+
+        def rth_show_unsaid(self, after: float | None = None) -> None:
+            """The answers the voice was given `after` seconds ago or more and has not begun to say (None: every one, given or
+            not) go to the caller, and into the record, as text."""
+            now = asyncio.get_running_loop().time()
+            due = [a for a in self._rth_unsaid if after is None or (a.at is not None and now - a.at >= after)]
+            if not due:
+                return
+            self._rth_unsaid = [a for a in self._rth_unsaid if a not in due]
+            self._rth_shown, self._rth_late_at = True, None
+            logs.line("WARNING", f"call.answer_unsaid sid={self._rth_sid} count={len(due)}")
+            if self._rth_on_unsaid is not None:
+                self._rth_on_unsaid("\n\n".join(a.text for a in due))
 
         _rth_again: list[tuple[tuple[str, str], str]] = []      # data the closing session had not taken in: the next one has it
 
@@ -723,17 +770,18 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             """The call is over. The session is closed in the wire's own way first, because its answer is the voice's
             last count; Pipecat only drops the connection here, and the seconds since the last report were lost."""
             self._rth_unanswered = None
+            self.rth_show_unsaid()                # nothing more will be said
             await self._rth_unprepare()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._close_session(), USAGE_WAIT_S)
             await super().cancel(frame)
 
         def rth_busy(self) -> bool:
-            """Still on the turn: a hand-over the brain has not finished, the brain at work on typed words, or the
-            voice mid-sentence. The voice says its short line and goes quiet while the brain works, and the record
-            keeps the turn open until the answer has been said (CallRecord.held)."""
+            """Still on the turn: a hand-over the brain has not finished, the brain at work on typed words, an answer the
+            voice has not begun to say, or the voice mid-sentence. The voice says its short line and goes quiet while the
+            brain works, and the record keeps the turn open until the answer has been said (CallRecord.held)."""
             return (self._current_delegation is not None or bool(self._queued_delegations) or worker.working
-                    or self._assistant_turn.open)
+                    or bool(self._rth_unsaid) or self._assistant_turn.open)
 
         def _rth_resumable(self) -> bool:
             return False                      # a GPT-Live session is not resumed on a new connection: it is replaced
@@ -819,6 +867,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
             voice takes its place, at once for typed words (rth_send_text), else when there is something to say
             (_send_context_append). An answer to the stopped request that comes later is not said."""
             self._rth_quiet, self._rth_resume, self._rth_unanswered = True, False, None
+            self._rth_unsaid = []
             await self._close_turn("assistant")
 
         async def _handle_evt_audio_delta(self, evt):
@@ -831,8 +880,21 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 self._rth_word_at = asyncio.get_running_loop().time()
             if evt.role == "user" and (evt.delta or "").strip():
                 self._rth_quiet = self._rth_resume = False    # the caller speaks: the conversation goes on
+                self.rth_show_unsaid(FIRST_WORD_BY_S)         # ... and what the voice says next answers that
+                self._rth_shown = False
             elif self._rth_quiet:
                 return                                        # words the caller stopped, and does not hear
+            elif evt.role != "user" and self._rth_shown:
+                if (evt.delta or "").strip():                 # the answer, late: the caller has it as text already
+                    now = asyncio.get_running_loop().time()
+                    if self._rth_late_at is None or now - self._rth_late_at >= TALKING_S:
+                        logs.line("WARNING", f"call.answer_said_late sid={self._rth_sid} count=1")
+                    self._rth_late_at = now
+                return
+            elif evt.role != "user" and (evt.delta or "").strip():
+                now = asyncio.get_running_loop().time()       # the voice begins on what it was given
+                self._rth_unsaid = [a for a in self._rth_unsaid
+                                    if a.at is None or (a.talking and now - a.at < FIRST_WORD_S)]
             await super()._handle_evt_transcript_delta(evt)
 
         async def _rth_ready(self) -> bool:

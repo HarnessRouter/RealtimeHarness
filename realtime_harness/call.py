@@ -440,6 +440,15 @@ class CallRecord:
         t.spoke_on = True
         self.event({"type": "realtime.output_transcript.delta", "response_id": t.id, "item_id": t.message["id"], "delta": delta})
 
+    def model_unsaid(self, text: str) -> None:
+        """An answer the model finished and its voice never said (GPT-Live, live.py): the turn's words all the same, in a
+        message of its own, so the caller has it to read. The turn ends with it, unless there is more to come in it."""
+        t = self.open_turn()
+        self._close_message(t)
+        self.model_said(" " + text)             # with the space a voice's own words come with, as they follow others
+        self._close_message(t)
+        self._end_if_settled()
+
     def _close_message(self, t: Turn, status: str = "completed") -> None:
         """What the model said so far in this turn is one message item; it closes when the model calls a tool
         or the turn ends, and anything it says after a tool's result is a new item."""
@@ -1971,6 +1980,7 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         llm._rth_on_greet, llm._rth_on_refused = record.note_greeted, record.refused
         record.held = getattr(llm, "rth_busy", None)
         llm._rth_on_failed = record.answer_failed
+        llm._rth_on_unsaid = record.model_unsaid        # GPT-Live: an answer its voice never said
         llm._rth_on_dropped = record.dropped            # drop_oldest: each drop of the oldest of the conversation
         llm._rth_on_answered = record.harness_answered  # every tool result gets an answer: the ones the harness asked for
         llm._rth_on_brain_usage, llm._rth_on_voice_seconds = record.brain_usage, record.voice_seconds     # GPT-Live's two
@@ -2038,6 +2048,8 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
             async with switching:
                 if end_reason:
                     return
+                if hasattr(llm, "rth_show_unsaid"):
+                    llm.rth_show_unsaid()               # the voice that had it is gone
                 record.provider_lost()
                 if llm._rth_resumable() and resumes < MAX_PROVIDER_RESUMES:
                     resumes += 1

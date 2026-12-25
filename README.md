@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.20/realtime_harness-0.4.20-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.21/realtime_harness-0.4.21-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -390,8 +390,10 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
     connection is opened, on a credential of its own, before the old one is closed: when there is none to be had (a server
     that gives a call only so many), the old voice stays: it is told that what it was saying ends there, and then the next
     thing to say.
-- **The brain's answer is always said.** Everything the brain writes, other than its reasoning, is for the
-  caller; it is told to write nothing else.
+- **The brain's answer, said or shown** (0.4.21). If the voice doesn't say an answer, it is shown as text. Everything the brain writes, other than its reasoning, is for the
+  caller; it is told to write nothing else. The voice says it. When the voice has not begun to within 3 seconds, or the call
+  ends or its connection drops first, the answer goes into the turn as its text (the same events and the same record as words that were
+  said), and the log has `call.answer_unsaid`. If the voice says it after all, later, it is heard and not written twice, unless the caller has spoken in between.
 - **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.
 - **A call placed by a server** (an operator key) may bring, beside its `harness` and `upstream`:
   - **`brain`** {base_url, api_key, model, api?, reasoning_effort?, appends_tools?}: an endpoint that server brokers and meters, and
@@ -646,6 +648,8 @@ counts, codes and reasons:
 | `call.tool_result_requeued` | A response that took results in ended with no output at all (`reason=cancelled_no_output`, or `incomplete_no_output`, `failed_no_output`): `count` results are owed an answer again. |
 | `call.answer_asked` | The harness asked for an answer itself, with how many items were `owed` one ([Every tool result gets an answer](#every-tool-result-gets-an-answer)). `call.answer_ask_refused` (with the provider's `code`) and `call.answer_unasked` (after three asks with no response) are its rare ends. |
 | `call.tool_result_unanswered` | At the call's end, how many results were still owed an answer (`count`), when any were. |
+| `call.answer_unsaid` | A GPT-Live voice did not say what the brain answered: `count` answers went to the caller as text. |
+| `call.answer_said_late` | The voice spoke after that with nothing new to answer: one line (`count=1`) each time it began to, never what it said. It is heard, and not written again. |
 | `call.ended` | The reason, the minutes, the turns, the transport, the usage numbers, and what never reached the model because the call ended first: `undelivered_typed`, `undelivered_results`, `dropped_audio_ms`. |
 | `turn.start` | A text turn (`sid`, `response`): `kind` (`text`, or `brain` on a GPT-Live harness), the `model`, `upstream=yes` when an operator handed it, and `earlier_items`, the conversation it carries. |
 | `turn.connect` | Per `attempt`: `result=ok`, or `result=failed` with its `code` (`provider_unavailable`, or the brain's `http_<status>`). |
