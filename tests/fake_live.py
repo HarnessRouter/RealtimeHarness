@@ -57,7 +57,10 @@ SETUP_TOO_LONG = "Invalid 'session.instructions': string too long."
 class FakeLive:
     def __init__(self, utterances: list[str], drop_after: int | None = None, word_s: float = 0.0,
                  seconds: list[float] | None = None, refuse: str = "", silent_close: bool = False,
-                 unfinished: str = "", refuse_setup: bool = False, start_delay: float = 0.0):
+                 unfinished: str = "", refuse_setup: bool = False, start_delay: float = 0.0,
+                 unsaid: str = "", late_s: float | None = None, talks_over: bool = False):
+        self.unsaid, self.late_s = unsaid, late_s    # it takes what has these words and says nothing, or says it so much later
+        self.talks_over = talks_over         # it hands a request over in the middle of its own line, and ends the line as the answer comes
         self.start_delay = start_delay       # how long the first session takes to start
         self.refuse_setup = refuse_setup     # every session.start is refused, as instructions too long for it are
         self.unfinished = unfinished         # a piece with these words is still going in when the session closes
@@ -89,7 +92,7 @@ class FakeLive:
                                                                  "code": "session_not_started"}}))
             return
         s = {"start": first["session"], "sent": [], "auth": h.get("Authorization") or h.get("api-key"),
-             "handovers": 0, "id": _id("live")}
+             "handovers": 0, "id": _id("live"), "drop": ws.transport.abort}
         self.sessions.append(s)
         words = [str(p.get("text") or "") for m in s["start"].get("input") or [] for p in m["content"]]
         if self.refuse_setup or len(s["start"].get("input") or []) > 128 or sum(map(len, words)) / 4 > 8192:
@@ -146,7 +149,15 @@ class FakeLive:
                     continue
                 if t in ("session.commentary.append", "session.thinking.append", "session.instructions.append"):
                     await send({"type": t.replace(".append", ".appended"), "start_ms": 0, "end_ms": 0})
-                    if t == "session.commentary.append":
+                    if s.get("rest"):
+                        await say(s.pop("rest"))
+                    if self.unsaid and self.unsaid in ev["content"]:
+                        if self.late_s is not None:
+                            async def later(text=ev["content"].removeprefix(SAY_NOW)) -> None:
+                                await asyncio.sleep(self.late_s)
+                                await say(text)
+                            saying.add(asyncio.create_task(later()))
+                    elif t == "session.commentary.append":
                         await say(ev["content"])
                     elif t == "session.instructions.append" and ev["content"].startswith(SAY_NOW):
                         await say(ev["content"][len(SAY_NOW):])
@@ -173,7 +184,8 @@ class FakeLive:
         text = self.utterances.pop(0) if self.utterances else "Hello?"
         for w in text.split(" "):
             await send({"type": "session.input_transcript.delta", "delta": " " + w})
-        await self._say(send, "Let me check.")
+        await self._say(send, "Let me" if self.talks_over else "Let me check.")
+        s["rest"] = "check." if self.talks_over else ""
         if self.drop_after is not None and s["handovers"] >= self.drop_after and not self.dropped:
             self.dropped = True
             ws.transport.abort()
@@ -197,7 +209,8 @@ class FakeLive:
 class FakeBrain:
     def __init__(self, think_s: float = 0.0, refuse_over: int | None = None, refuse_in_stream: bool = False,
                  fail: int = 0, count=None, window: int | None = None, says_limit: bool = False, fail_status: int = 503,
-                 takes_item: bool = True):
+                 takes_item: bool = True, thinks: str = ""):
+        self.thinks = thinks                 # its reasoning summary, before an answer in words
         self.takes_item = takes_item         # tools added as an item of the input are taken, or refused (HTTP 400)
         self.item_refusals = 0
         self.fail_status = fail_status       # what each of the `fail` requests is answered with: 503, 429, or a 400
@@ -333,6 +346,13 @@ class FakeBrain:
                     yield ev({"type": "response.output_item.done", "output_index": 0, "item": done})
                     out = [done]
                 else:
+                    if self.thinks:
+                        rs = {"type": "reasoning", "id": _id("rs"), "summary": []}
+                        yield ev({"type": "response.output_item.added", "output_index": 0, "item": rs})
+                        yield ev({"type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0,
+                                  "item_id": rs["id"], "delta": self.thinks})
+                        yield ev({"type": "response.output_item.done", "output_index": 0, "item": {
+                            **rs, "summary": [{"type": "summary_text", "text": self.thinks}]}})
                     mid = _id("msg")
                     item = {"type": "message", "id": mid, "role": "assistant", "status": "in_progress", "content": []}
                     yield ev({"type": "response.output_item.added", "output_index": 0, "item": item})

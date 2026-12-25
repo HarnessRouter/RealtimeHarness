@@ -32,6 +32,13 @@ def _fixture_server(*args: str, port: int | None = None, env: dict | None = None
     return port, proc
 
 
+@pytest.fixture(autouse=True)
+def the_fake_voice_answers_at_once(monkeypatch):
+    """tests/fake_live.py's voice begins on what it is given with no delay, sooner than any real one (live.FIRST_WORD_S)."""
+    from realtime_harness import live
+    monkeypatch.setattr(live, "FIRST_WORD_S", 0.0)
+
+
 @pytest.fixture(scope="session")
 def mcp_url():
     port, proc = _fixture_server()
