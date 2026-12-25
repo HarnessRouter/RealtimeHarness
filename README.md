@@ -393,7 +393,7 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
 - **The brain's answer, said or shown** (0.4.21). If the voice doesn't say an answer, it is shown as text. Everything the brain writes, other than its reasoning, is for the
   caller; it is told to write nothing else. The voice says it. When the voice has not begun to within 3 seconds, or the call
   ends or its connection drops first, the answer goes into the turn as its text (the same events and the same record as words that were
-  said), and the log has `call.answer_unsaid`. If the voice says it after all, later, it is heard and not written twice.
+  said), and the log has `call.answer_unsaid`. If the voice says it after all, later, it is heard and not written twice, unless the caller has spoken in between.
 - **A greeting** (`greet`) is spoken by the voice, from its instructions, as on the OpenAI realtime wire.
 - **A call placed by a server** (an operator key) may bring, beside its `harness` and `upstream`:
   - **`brain`** {base_url, api_key, model, api?, reasoning_effort?, appends_tools?}: an endpoint that server brokers and meters, and
