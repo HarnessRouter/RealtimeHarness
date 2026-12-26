@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import urllib.parse
 import hmac
 import json
@@ -33,7 +34,7 @@ from . import webrtc
 from .device import DeviceLink
 from .config import BRAIN_APIS, BRAIN_EFFORTS, ConfigError, HarnessConfig
 from .credentials import Brain, CredentialError, Credentials, HandedBrain, HandedUpstreams, ServerCall
-from .brainturn import run_brain_turn
+from .brainturn import run_brain_turn, unless_cancelled
 from .textturn import Listener, TurnResult, failure, run_text_turn
 from .tools import TASK_ID, ToolExecutor
 
@@ -57,6 +58,8 @@ OPERATOR_FIELDS = {"harness", "upstream", "brain"}
 # 404 of an id this server never had, as before. A session with a running task or a call is never dropped.
 FINISHED_TTL_S = 86_400
 FINISHED_MAX = 100_000
+# How long the key of a brain handed for one text turn is remembered as used (Server._claim_brain), in seconds
+BRAIN_KEY_KEPT_S = 86_400
 # A task's result the operator puts into a live call (POST /v1/sessions/{id}/items): the tool it is the result of is named
 # as a function is; its text goes in whole, however long (the provider may refuse it); its arguments are a JSON object of
 # at most ITEM_ARGUMENTS_MAX characters, the one bound, so that one request cannot hold the server's memory: past it the
@@ -457,6 +460,7 @@ class Server:
         self.finished_ttl_s = float(FINISHED_TTL_S if finished_ttl_s is None else finished_ttl_s)
         self.finished_max = int(FINISHED_MAX if finished_max is None else finished_max)
         self.clock = time.monotonic
+        self.brain_keys: dict[str, float] = {}               # sha256 of a handed brain's key -> when a turn took it
         # what was dropped, by session id, oldest first: (the key that made it, why, when, its session and response ids)
         self.dropped: OrderedDict[str, Dropped] = OrderedDict()
         self.dropped_ids: dict[str, str] = {}               # a dropped session's id or response id -> the session's id
@@ -526,10 +530,10 @@ class Server:
         if brain is not None:
             credentials = HandedBrain(credentials, self._handed_brain(brain))
         model = str(body.get("model") or h.default_model or self.models[0])
-        if upstream is not None:
+        if upstream is not None or (what == "turn" and brain is not None and live.is_live(model)):
             # The operator brings the way to the provider, so the model is the operator's to choose: this server's
             # own list says what its own credentials run, and a model the operator's provider does not run is
-            # refused there, at the first connection.
+            # refused there, at the first connection. A text turn on GPT-Live opens no voice, so its brain is that way.
             if not model.strip() or len(model) > 200:
                 raise UhpError(400, "invalid_input", f"model names the {what}'s realtime model.", param="model")
         elif model not in self.models:
@@ -614,6 +618,8 @@ class Server:
                                                              "This session is already running a task.", kid)
         if credentials is None:
             raise UhpError(503, "server_unavailable", "This server has no model connection configured.", etype="server_error")
+        if "brain" in handed:
+            self._claim_brain(credentials.handed_brain.api_key)
         if session is None:
             session = Session(id=_rid("hsess"), harness=h, key_id=kid, handed="harness" in handed)
             self.sessions[session.id] = session
@@ -638,14 +644,25 @@ class Server:
         instructions = session.harness.instructions
         if isinstance(body.get("instructions"), str) and body["instructions"].strip():
             instructions = f"{instructions}\n\n{body['instructions']}".strip()
-        task.runner = asyncio.create_task(self._run(task, credentials, "upstream" in handed, earlier, text, instructions,
-                                                    max_step, timeout))
+        task.runner = asyncio.create_task(self._run(task, credentials, handed & {"upstream", "brain"}, earlier, text,
+                                                    instructions, max_step, timeout))
         return task, queue
 
-    async def _run(self, task: Task, credentials: Credentials, handed_upstream: bool, earlier: list[dict], text: str,
+    def _claim_brain(self, key: str) -> None:
+        """A handed brain's key is good for one text turn: a second turn that brings it is refused. Kept as its hash
+        alone, for BRAIN_KEY_KEPT_S, in this process (the server that made the key is the one that ends it)."""
+        now = self.clock()
+        for k in [k for k, at in self.brain_keys.items() if now - at > BRAIN_KEY_KEPT_S]:
+            del self.brain_keys[k]
+        k = hashlib.sha256(key.encode()).hexdigest()
+        if k in self.brain_keys:
+            raise UhpError(409, "credential_used", "This brain's key was already used for a turn.", param="brain")
+        self.brain_keys[k] = now
+
+    async def _run(self, task: Task, credentials: Credentials, handed_ways: set[str], earlier: list[dict], text: str,
                    instructions: str, max_step: int | None, timeout: float | None) -> None:
-        """`credentials` are this turn's way to the provider: an operator's upstream (one, or two for the retry), held for
-        this turn only and forgotten when it ends (`handed_upstream`), or this server's own. `earlier` is the
+        """`credentials` are this turn's way to the provider: an operator's upstream (one, or two for the retry)
+        or brain, held for this turn only and forgotten when it ends (`handed_ways` names them), or this server's own. `earlier` is the
         conversation the request's input carried, after the session's own.
 
         A turn that fails before anything reached the caller, with nothing billed, for a reason a new connection may not
@@ -661,7 +678,7 @@ class Server:
                      "content": [{"type": "input_text", "text": text}]}
         result = TurnResult(status="failed", error={"code": "harness_error", "message": "The turn did not run."})
         logs.line("INFO", f"turn.start sid={session.id} response={task.id} kind={'brain' if brain_turn else 'text'} "
-                          f"model={logs.code(task.model)} upstream={'yes' if handed_upstream else 'no'} "
+                          f"model={logs.code(task.model)} upstream={'yes' if 'upstream' in handed_ways else 'no'} "
                           f"earlier_items={len(history)}")
 
         async def attempt() -> TurnResult:
@@ -703,8 +720,10 @@ class Server:
             return await attempt()
 
         try:
-            await executor.open()
-            if timeout:
+            await unless_cancelled(task.cancelled, executor.open())
+            if task.cancelled.is_set():
+                result = TurnResult(status="cancelled")
+            elif timeout:
                 try:
                     async with asyncio.timeout(timeout):
                         result = await attempts()
@@ -718,7 +737,7 @@ class Server:
         finally:
             await executor.close()
             # what an operator handed for this turn alone goes as soon as it is over, however it ended
-            if handed_upstream:
+            if handed_ways:
                 credentials.forget()
             if session.handed:
                 _drop_secrets(session.harness)

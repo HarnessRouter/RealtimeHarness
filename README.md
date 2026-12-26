@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.21/realtime_harness-0.4.21-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.22/realtime_harness-0.4.22-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -377,7 +377,9 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
   the wire takes (500 tokens each). The brain has it whole, as a tool's output, for what the caller asks about it next, with a
   line before it that says whether the caller is being told it.
 - **A text turn** (`POST /v1/responses`) on a GPT-Live model is answered by the brain alone, with the harness's tools,
-  and nothing is spoken. One harness serves a product's calls and its typed messages.
+  and nothing is spoken. One harness serves a product's calls and its typed messages. No voice connection is opened, so
+  an operator that hands the turn its `brain` hands no `upstream` (0.4.22). A cancel ends the turn at once, also while the
+  brain has said nothing yet or a tool is running.
 - **Stop** (`realtime.response.cancel`). The GPT-Live wire has no cancel, so the harness stops the voice itself:
   - its audio goes on as silence of the same length, so the stream keeps its pace;
   - its words are dropped, and its turn ends where the caller stopped it;
@@ -398,7 +400,8 @@ brain_reasoning_effort: low     # default low: none, minimal, low, medium, high,
 - **A call placed by a server** (an operator key) may bring, beside its `harness` and `upstream`:
   - **`brain`** {base_url, api_key, model, api?, reasoning_effort?, appends_tools?}: an endpoint that server brokers and meters, and
     a key good for the call alone. It is sent as `Authorization: Bearer`. It replaces the harness's brain for that
-    call or text turn, is never logged, and is forgotten when the call ends.
+    call or text turn, is never logged, and is forgotten when the call or the turn ends. A key that ran one text turn is
+    refused for another (409 `credential_used`, 0.4.22).
   - **The voice connection**: the upstream's mint answers
     `{"provider": "openai-live", "url": "wss://…/live/sessions", "token": "…", "deployment": "…"}`. The token opens
     that one connection. The url is `wss://`, or `ws://` only on a loopback address (`127.0.0.1`, `::1`, `localhost`),

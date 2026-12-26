@@ -415,24 +415,29 @@ class HandedBrain(Credentials):
     the inner credentials', and the brain is this one whatever model the harness names. The key is for this call
     alone, never logged, and forgotten with the call."""
 
-    def __init__(self, inner: Credentials, brain: Brain):
-        self.inner, self.handed_brain = inner, brain
+    def __init__(self, inner: Credentials | None, brain: Brain):
+        self.inner, self.handed_brain = inner, brain        # inner None: this server has no way to a voice, only the brain
 
     async def connect(self, model: str) -> Connection:
+        if self.inner is None:
+            raise CredentialError("this server has no model connection configured")
         return await self.inner.connect(model)
 
     def brain(self, model: str) -> Brain:
         return self.handed_brain
 
     async def release(self, conn: Connection) -> None:
-        await self.inner.release(conn)
+        if self.inner is not None:
+            await self.inner.release(conn)
 
     def forget(self) -> None:
         self.handed_brain = dataclasses.replace(self.handed_brain, api_key="", headers={})
-        self.inner.forget()
+        if self.inner is not None:
+            self.inner.forget()
 
     def again(self) -> None:
-        self.inner.again()
+        if self.inner is not None:
+            self.inner.again()
 
 
 class HandedUpstreams(Credentials):
