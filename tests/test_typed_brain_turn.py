@@ -59,6 +59,15 @@ async def until(cond, s: float = 5.0) -> None:
         await asyncio.sleep(0.01)
 
 
+async def stop(c: httpx.AsyncClient, server: Server, turn: asyncio.Task, within: float) -> dict:
+    """Cancels the server's one turn and gives its answer, which has come `within` seconds of the cancel."""
+    asked = asyncio.create_task(c.post(f"/v1/responses/{next(iter(server.tasks))}/cancel", headers=HOP))
+    done, _ = await asyncio.wait({turn}, timeout=within)
+    asked.cancel()
+    assert done, f"the turn had not ended {within:g} s after the cancel"
+    return turn.result().json()
+
+
 @pytest.mark.parametrize("creds", [None, NoVoice()], ids=["no-voice-here", "own-voice-unused"])
 def test_a_handed_brain_answers_a_text_turn_with_its_tools_and_no_voice(mcp_url, creds):
     brain = FakeBrain()
@@ -175,7 +184,7 @@ def test_a_cancel_ends_the_turn_while_a_tool_runs(monkeypatch, mcp_url):
     async def slow(self, name, arguments, call_id=None):
         running.append(name)
         try:
-            await asyncio.sleep(60)
+            await asyncio.sleep(12)
         except asyncio.CancelledError:
             let_go.append(name)
             raise
@@ -186,11 +195,9 @@ def test_a_cancel_ends_the_turn_while_a_tool_runs(monkeypatch, mcp_url):
             turn = asyncio.create_task(c.post("/v1/responses", headers=HOP,
                                               json=body(url, mcp_url=mcp_url, input="What is the weather in Paris?")))
             await until(lambda: running)
-            began = time.monotonic()
-            await c.post(f"/v1/responses/{next(iter(server.tasks))}/cancel", headers=HOP)
-            return (await turn).json(), time.monotonic() - began
-    t, took = asyncio.run(go())
-    assert t["status"] == "cancelled" and took < 6, (took, t)
+            return await stop(c, server, turn, 6)
+    t = asyncio.run(go())
+    assert t["status"] == "cancelled", t
     assert let_go == ["weather"] and len(brain.requests) == 1         # the tool's wait ended, and the brain was not asked again
     assert t["usage"]["input_tokens"] == 40                          # the request that was answered is still counted
 
@@ -200,15 +207,14 @@ def test_a_cancel_ends_the_turn_while_its_tool_servers_connect(monkeypatch):
 
     async def slow(self):
         opening.append(1)
-        await asyncio.sleep(60)
+        await asyncio.sleep(12)
     monkeypatch.setattr(uhp.ToolExecutor, "open", slow)
 
     async def go():
         async with serving(brain) as (c, server, url):
             turn = asyncio.create_task(c.post("/v1/responses", headers=HOP, json=body(url)))
             await until(lambda: opening)
-            await c.post(f"/v1/responses/{next(iter(server.tasks))}/cancel", headers=HOP)
-            return (await turn).json()
+            return await stop(c, server, turn, 6)
     t = asyncio.run(go())
     assert t["status"] == "cancelled" and not brain.requests, t
 
