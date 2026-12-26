@@ -100,11 +100,45 @@ def _server_side(error: dict, status: int | None = None) -> bool:
             or str(error.get("code") or "") == "rate_limit_exceeded")
 
 
+async def unless_cancelled(cancelled: asyncio.Event, work) -> bool:
+    """Runs `work` to its end, or until `cancelled` is set, whichever is first: whether it ended. What it raises is
+    raised; a caller that is itself cancelled (the turn's time is up) takes the work with it."""
+    task, stop = asyncio.ensure_future(work), asyncio.ensure_future(cancelled.wait())
+    try:
+        await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            task.result()
+            return True
+        return False
+    finally:
+        for t in (task, stop):
+            t.cancel()
+        await asyncio.gather(task, stop, return_exceptions=True)
+
+
 async def run_brain_turn(brain: Brain, *, api: str, effort: str, instructions: str, executor, history: list[dict],
                          text: str, listener: Listener, cancelled: asyncio.Event,
                          max_step: int | None = None) -> TurnResult:
-    """One typed turn on the brain. `api` and `effort` are the call's (credentials.Brain over the harness's)."""
+    """One typed turn on the brain. `api` and `effort` are the call's (credentials.Brain over the harness's).
+
+    A cancel ends the turn at once, whatever it waits for: a brain that has said nothing yet, or a tool that is still
+    running. What was said until then stays, and the usage of the requests that were answered."""
     result = TurnResult(model=brain.model)
+    if await unless_cancelled(cancelled, _turn(brain, result, api=api, effort=effort, instructions=instructions,
+                                               executor=executor, history=history, text=text, listener=listener,
+                                               cancelled=cancelled, max_step=max_step)):
+        return result
+    result.status, result.error = "cancelled", None
+    for item in result.output:
+        if item.get("status") == "in_progress":
+            item["status"] = "incomplete"
+            await listener.item_done(item)
+    return result
+
+
+async def _turn(brain: Brain, result: TurnResult, *, api: str, effort: str, instructions: str, executor,
+                history: list[dict], text: str, listener: Listener, cancelled: asyncio.Event,
+                max_step: int | None) -> TurnResult:
     convo = _history(history) + [{"role": "user", "content": [{"type": "input_text", "text": text}]}]
     headers = {"Authorization": f"Bearer {brain.api_key}", **(brain.headers or {})}
     steps = 0
