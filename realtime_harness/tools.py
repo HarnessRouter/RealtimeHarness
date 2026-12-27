@@ -215,15 +215,27 @@ def _not_run(e: BaseException) -> bool:
     return isinstance(e, MCPError) and not _connection_gone(e) and e.error.code not in UNSURE_CODES
 
 
-def _http_client(**kwargs):
+def _http_client(sid: str = "", **kwargs):
     """The Streamable HTTP client. The SDK gives every status from 400 on one same error and drops the status; an answer that
-    turned a tool call away (TURNED_AWAY) goes to it as a JSON-RPC error with the status as its code, and the server's words."""
+    turned a tool call away (TURNED_AWAY) goes to it as a JSON-RPC error with the status as its code, and the server's words,
+    unless they repeat a header the harness sent (a key). Every other request, the opening too, is left as it is."""
     import httpx2
+    sent = [part for value in (kwargs.get("headers") or {}).values() for part in str(value).split() if len(part) >= 8]
+
+    def calls_a_tool(request) -> bool:
+        try:
+            asked = json.loads(request.content)
+        except (ValueError, httpx2.RequestNotRead):
+            return False
+        return isinstance(asked, dict) and asked.get("method") == "tools/call"
 
     class Client(httpx2.AsyncClient):
         async def send(self, request, **options):
             r = await super().send(request, **options)
-            if r.status_code not in TURNED_AWAY or request.method != "POST":
+            if r.status_code < 400 or not calls_a_tool(request):
+                return r
+            logs.line("WARNING", f"call.tool_http sid={logs.code(sid)} status={r.status_code}")
+            if r.status_code not in TURNED_AWAY:
                 return r
             try:
                 said = json.loads(await r.aread())
@@ -232,7 +244,9 @@ def _http_client(**kwargs):
             finally:
                 await r.aclose()
             error = said.get("error") if isinstance(said, dict) and said.get("jsonrpc") else None
-            why = str((error.get("message") if isinstance(error, dict) else None) or "the tool server did not take the call")
+            why = str((error.get("message") if isinstance(error, dict) else None) or "")
+            if not why or any(part in why for part in sent):
+                why = "the tool server did not take the call"
             return httpx2.Response(r.status_code, request=request, json={
                 "jsonrpc": "2.0", "id": None, "error": {"code": r.status_code, "message": f"{why} (HTTP {r.status_code})"}})
     return Client(**kwargs)
@@ -474,7 +488,7 @@ class ToolExecutor:
             async with contextlib.AsyncExitStack() as stack:
                 async with asyncio.timeout(CONNECT_TIMEOUT_S):
                     session = await self._connect(stack, state.config, self.harness.tool_timeout_seconds,
-                                                  self._listener(state))
+                                                  self._listener(state), self.sid)
                     listed = await list_tools(session)
                 ready.set_result((session, listed))
                 await state.stop.wait()
@@ -494,7 +508,7 @@ class ToolExecutor:
         return heard
 
     @staticmethod
-    async def _connect(stack: contextlib.AsyncExitStack, cfg: McpServer, tool_timeout_s: float, heard=None):
+    async def _connect(stack: contextlib.AsyncExitStack, cfg: McpServer, tool_timeout_s: float, heard=None, sid: str = ""):
         """One server's MCP session. Its reads wait the longest a call may take (tool_timeout_s) and TOOL_READ_MARGIN_S
         more. Over Streamable HTTP every request shares the one client: the POST that carries a call reads its answer
         under that read timeout; the GET stream the server may push on reconnects by itself after a read that long with
@@ -509,7 +523,7 @@ class ToolExecutor:
             import httpx2
             from mcp.client.streamable_http import streamable_http_client
             timeout = httpx2.Timeout(connect=HTTP_CONNECT_S, read=read_s, write=HTTP_SEND_S, pool=HTTP_SEND_S)
-            client = await stack.enter_async_context(_http_client(headers=cfg.headers or None, timeout=timeout))
+            client = await stack.enter_async_context(_http_client(sid, headers=cfg.headers or None, timeout=timeout))
             # A network error under one request fails that request (ConnectionClosedError) and leaves the transport
             # open: the SDK's default closed it, so a read timeout under one call (30 s until 0.4.12) failed every call
             # after it at once, and every other call then under way
@@ -561,7 +575,7 @@ class ToolExecutor:
             if gone and state.session is session:
                 state.broken = True             # this call is not run again (the server may have run it): the next one
             if not tool.reads and not _not_run(e):
-                self._uncertain(state, type(e).__name__)
+                self._uncertain(state, type(e).__name__, getattr(getattr(e, "error", None), "code", None))
                 return {"error": "tool_error", "detail": UNCERTAIN}
             return {"error": "tool_error", "detail": f"{type(e).__name__}: {e}"}        # whole: the model reads why
         state.waits = state.says_when_tools_change()
@@ -573,9 +587,10 @@ class ToolExecutor:
             self.on_task(name, task, str(call_id) if call_id else None)
         return {"status": "done", "output": text}
 
-    def _uncertain(self, state: ServerState, why: str) -> None:
-        """What the model is not told of a call whose answer never came: why, for the log."""
-        logs.line("WARNING", f"call.tool_uncertain sid={logs.code(self.sid)} server_index={state.index} why={logs.code(why)}")
+    def _uncertain(self, state: ServerState, why: str, code: int | None = None) -> None:
+        """What the model is not told of a call that is uncertain: why, and an error's number, for the log. No words of it."""
+        logs.line("WARNING", f"call.tool_uncertain sid={logs.code(self.sid)} server_index={state.index} why={logs.code(why)}"
+                             + (f" code={code}" if isinstance(code, int) else ""))
 
     async def _reopen(self, state: ServerState) -> bool:
         """Connect to a server again whose connection closed or broke, once, for the call about to run on it: initialize

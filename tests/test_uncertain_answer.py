@@ -101,7 +101,8 @@ def _rpc(code, message):
 class Door:
     """A tool server behind something that answers a tools/call in its place, once the tool has run (`runs`) or before."""
 
-    def __init__(self, status, content_type, body, runs):
+    def __init__(self, status, content_type, body, runs, opening=False):
+        self.opening = opening              # whether it answers so from the first request on
         self.ran, self.answer, self.runs = [], (status, content_type, body), runs
         mcp = MCPServer("door")
 
@@ -128,7 +129,7 @@ class Door:
 
         async def nowhere(message):
             pass
-        if json.loads(body).get("method") != "tools/call":
+        if not self.opening and json.loads(body).get("method") != "tools/call":
             return await self.app(scope, again, send)
         if self.runs:
             await self.app(scope, again, nowhere)
@@ -137,7 +138,7 @@ class Door:
         await send({"type": "http.response.body", "body": said})
 
 
-def _through(door):
+def _through(door, headers=None, seen=lambda ex: None):
     async def go():
         port = free_port()
         uv = uvicorn.Server(uvicorn.Config(door, host="127.0.0.1", port=port, log_level="warning"))
@@ -145,8 +146,9 @@ def _through(door):
         while not uv.started:
             await asyncio.sleep(0.05)
         ex = ToolExecutor(HarnessConfig(id="h", name="H", tool_timeout_seconds=5,
-                                        mcp_servers=[McpServer("fx", f"http://127.0.0.1:{port}/mcp")]))
+                                        mcp_servers=[McpServer("fx", f"http://127.0.0.1:{port}/mcp", headers=headers or {})]))
         await ex.open()
+        seen(ex)
         try:
             return await ex.call("act", {"n": 1})
         finally:
@@ -215,3 +217,35 @@ def test_a_tool_that_is_no_longer_listed_as_one_that_reads_is_one_that_may_write
     assert tool.reads is False
     ex._compare(state, [_listed(reads)])
     assert tool.reads is False              # the model was told nothing in between: it stays on the careful side
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_a_server_that_turns_the_opening_away_is_reported_as_the_client_alone_does(status, monkeypatch):
+    """Only an answer to a tool call is handed on with its status: a wrong key at the start of a call reads as it always did."""
+    import httpx2
+    from realtime_harness import tools
+    told = []
+    for client in (tools._http_client, lambda sid, **options: httpx2.AsyncClient(**options)):
+        monkeypatch.setattr(tools, "_http_client", client)
+        door = Door(status, *_rpc(-32000, "The key k-secret-123 is wrong."), runs=False, opening=True)
+        out = _through(door, {"X-Key": "k-secret-123"}, lambda ex: told.append((ex.left_out, ex.servers["fx"].error)))
+        told.append(out)
+    assert told[:2] == told[2:] and told[0][1].startswith("unreachable: ")
+    assert "k-secret-123" not in json.dumps(told)
+
+
+@pytest.mark.parametrize("headers", [{"X-Key": "k-secret-123"}, {"Authorization": "Bearer k-secret-123"}], ids=["header", "bearer"])
+def test_words_that_repeat_the_harnesss_key_do_not_reach_the_model(headers):
+    door = Door(403, *_rpc(-32000, "The key k-secret-123 may not do this."), runs=False)
+    assert _through(door, headers) == {"error": "tool_error", "detail": "MCPError: the tool server did not take the call (HTTP 403)"}
+
+
+def test_the_log_has_the_errors_number_and_none_of_its_words(monkeypatch):
+    from realtime_harness import tools
+    lines = []
+    monkeypatch.setattr(tools.logs, "line", lambda level, text: lines.append(text))
+    _through(Door(502, *PAGE, runs=True))
+    _through(Door(500, *_rpc(-32603, "the ledger is down"), runs=True))
+    assert [x for x in lines if x.startswith("call.tool_http ")] == ["call.tool_http sid=- status=502", "call.tool_http sid=- status=500"]
+    lines = [x for x in lines if x.startswith("call.tool_uncertain ")]
+    assert len(lines) == 2 and all(x.endswith("server_index=0 why=MCPError code=-32603") for x in lines), lines
