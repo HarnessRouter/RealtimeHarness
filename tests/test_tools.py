@@ -8,7 +8,7 @@ import types
 import pytest
 
 from realtime_harness.config import HarnessConfig, McpServer
-from realtime_harness.tools import ToolExecutor, started_task
+from realtime_harness.tools import UNCERTAIN, ToolExecutor, started_task
 
 
 def _run(coro):
@@ -90,7 +90,7 @@ def test_every_call_is_answered(mcp_url):
             # the fixture server's structured answer, as JSON however the MCP package spaces it (compact since 12-2026)
             assert done["status"] == "done" and json.loads(done["output"])["celsius"] == 18
             assert await ex.call("order_status", {"order": "1", "delay_s": 3}) == {
-                "error": "timeout", "detail": "the tool did not answer within 1 second"}
+                "error": "timeout", "detail": UNCERTAIN}
             failed = await ex.call("broken", {})
             assert failed["error"] == "tool_error"
             assert (await ex.call("nope", {}))["error"] == "refused"

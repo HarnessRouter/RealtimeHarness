@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.22/realtime_harness-0.4.22-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.23/realtime_harness-0.4.23-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -545,13 +545,17 @@ tools once, at the start, and keeps them.
 
 `tool_timeout_seconds` is the only limit on a tool call. Since 0.4.13 the harness's connection to a tool server waits as
 long as that and 30 seconds more for a tool's answer, on Streamable HTTP and on SSE alike, so the harness's own limit
-always answers first: the call's output is `{"error": "timeout", "detail": "the tool did not answer within N seconds"}`,
-and the model reads it. (Until 0.4.12 a call that sent nothing for 30 seconds over Streamable HTTP, or 300 seconds over
+always answers first, and the model reads it. The tool may have done what it was asked, so the call's output is
+`{"error": "timeout", "detail": "It isn't certain whether this was done. Check before asking again."}`. For a tool its
+server lists with `readOnlyHint: true` the detail is "the tool did not answer within N seconds". (Until 0.4.12 a call that sent nothing for 30 seconds over Streamable HTTP, or 300 seconds over
 SSE, failed with a closed connection whatever this said.) A typed turn on Gemini Live no longer counts a tool's time as
 the provider's silence.
 
 A tool server whose connection closes or breaks is connected to again once, before the next call to it runs; a call
-that was under way when it broke is answered with its error and never run again, since the server may have run it. A
+that was under way when it broke is never run again, since the server may have run it: the model reads the same "It isn't
+certain whether this was done", or, for a tool that only reads, the error. So does any answer that is not the tool
+server's own, such as a proxy's 502 or 504. An error of the server's own, and a call turned away with HTTP 401, 403 or 429,
+keep their words. A
 tool the server no longer offers after that, or whose inputs changed, is refused in words, and its other tools go on
 (`call.tool_server_reconnect` in the log). Since 0.4.14 the harness needs the MCP SDK 2.4 or later, whose Streamable
 HTTP client keeps its connection open when one request meets a network error, so other calls under way go on; an older
@@ -644,6 +648,8 @@ counts, codes and reasons:
 | `call.response` | Each response, as it begins (`event=created`) and as it ends (`event=done`): its `id`, `status` and `output_items`, and when it failed the provider's `type` and `code`. |
 | `call.tool_result` | Each result of the model's own tool calls, once the response that took it in has ended having said something, or completed: `ms` (how long the tool ran), `answered_by` (`response`, or `rth` when the harness asked for that response itself) and `wait_ms` (from the provider having the result to that response beginning). |
 | `call.tool_server_reconnect` | A tool server's connection closed or broke and was opened again before the next call to it: `server_index` (its place in the harness's `mcp_servers`), `result` (`ok` or `failed`) and `ms`. |
+| `call.tool_uncertain` | A tool call was sent and the tool server itself did not answer it, so the model was told that it isn't certain whether it was done: `server_index`, `why` (`timeout`, or the kind of error) and, for an error that has one, its `code`. |
+| `call.tool_http` | A tool call over Streamable HTTP was answered with an HTTP status from 400 on, by the tool server or by something in front of it: `status`. |
 | `call.tools_refreshed` | A tool server that said its tools changed was listed again: `server_index`, `result` (`ok`, `failed` or `timeout`), how many tools were `added` and `refused`, the `total` offered, and `ms`. |
 | `call.tools_refused` | The provider did not take the added tools, with its `code` (`timeout` when it said nothing in 5 seconds). The conversation goes on with the ones it had. |
 | `call.tools_replaced` | A brain's provider did not take added tools as an item of the input (its `status` and `code`): the request is asked again with all of them in `tools`, and so are the later ones. |

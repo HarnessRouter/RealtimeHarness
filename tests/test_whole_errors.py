@@ -10,6 +10,7 @@ import fake_live
 import fake_provider
 from fake_live import FakeBrain, FakeLive
 from fake_provider import TOO_LARGE, FakeRealtime
+from mcp.shared.exceptions import MCPError
 from realtime_harness.config import HarnessConfig, McpServer
 from realtime_harness.tools import ServerState, Tool, ToolExecutor
 from test_call_e2e import Phone, serving
@@ -19,15 +20,15 @@ from test_operator_items import _put, serving as serving_items
 WHY = "The provider's reason, " + "every word of it " * 120 + "END"         # about 2,000 characters
 
 
-def test_a_tools_exception_reaches_the_model_whole():
+def test_a_tool_servers_own_error_reaches_the_model_whole():
     class Failing:
         async def call_tool(self, name, arguments, meta=None):
-            raise RuntimeError(WHY)
+            raise MCPError(-32602, WHY)
     ex = ToolExecutor(HarnessConfig(id="h", name="H", mcp_servers=[McpServer("fx", "https://tools.example/mcp")]))
     ex.servers["fx"] = ServerState(ex.harness.mcp_servers[0], session=Failing())
     ex.tools["lookup"] = Tool("lookup", "fx", "lookup", "Looks it up.", {"type": "object", "properties": {}})
     out = asyncio.run(ex.call("lookup", {}))
-    assert out == {"error": "tool_error", "detail": f"RuntimeError: {WHY}"}
+    assert out == {"error": "tool_error", "detail": f"MCPError: {WHY}"}
 
 
 def test_an_answer_the_provider_failed_keeps_its_whole_reason_in_the_record(mcp_url):
