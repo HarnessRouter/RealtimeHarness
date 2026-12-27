@@ -1,17 +1,20 @@
-"""A call that was sent and whose answer never came may have been done: past the harness's limit or over a connection that
-broke, the model reads that it isn't certain and to check first. A tool its server lists as one that only reads keeps the
-plain words, and so does every call that was answered or never sent."""
+"""A call that was sent and that the tool server itself did not answer may have been done: past the harness's limit, over a
+connection that broke, behind a proxy that answered in its place. The model reads that it isn't certain and to check first.
+A tool its server lists as one that only reads keeps the plain words, and so does a call the server answered or turned away."""
 import asyncio
 import json
 import types
 
 import pytest
+import uvicorn
 from mcp import ClientSession
-from mcp.shared.exceptions import ConnectionClosedError
+from mcp.server.mcpserver import MCPServer
+from mcp.shared.exceptions import ConnectionClosedError, MCPError
 from mcp.types import ToolAnnotations
 
 import test_call_e2e as e2e
 import test_live_call as live_call
+from conftest import free_port
 from fake_live import FakeBrain, FakeLive
 from fake_provider import FakeRealtime
 from realtime_harness.config import HarnessConfig, McpServer
@@ -28,6 +31,12 @@ async def _late(self, name, arguments, meta=None):
 async def _broke(self, name, arguments, meta=None):
     raise ConnectionClosedError(-32000, "the connection closed")
 
+
+def _listed(hints):
+    return types.SimpleNamespace(name="act", title=None, description="Acts.", annotations=hints,
+                                 input_schema={"type": "object", "properties": {}})
+
+
 CASES = {"timeout": (_late, "timeout", "the tool did not answer within 1 second"), "broken": (_broke, "tool_error", CUT)}
 
 
@@ -39,8 +48,7 @@ def test_only_a_tool_listed_as_one_that_reads_keeps_the_plain_words(case, hints,
     cfg = McpServer("fx", "https://tools.example/mcp")
     ex = ToolExecutor(HarnessConfig(id="h", name="H", mcp_servers=[cfg], tool_timeout_seconds=1))
     ex.servers["fx"] = ServerState(cfg, session=types.SimpleNamespace(call_tool=types.MethodType(call_tool, object())))
-    ex._offer(cfg, types.SimpleNamespace(name="act", title=None, description="Acts.", annotations=hints,
-                                         input_schema={"type": "object", "properties": {}}))
+    ex._offer(cfg, _listed(hints))
     assert asyncio.run(ex.call("act", {})) == {"error": error, "detail": plain if reads else SAID}
 
 
@@ -84,3 +92,126 @@ def test_gpt_lives_brain_reads_exactly_that(mcp_url, monkeypatch, case):
     asyncio.run(go())
     outs = [i for r in brain.requests for i in r["input"] if i.get("type") == "function_call_output"]
     assert outs and all(json.loads(i["output"]) == {"error": error, "detail": SAID} for i in outs)
+
+
+def _rpc(code, message):
+    return "application/json", json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}).encode()
+
+
+class Door:
+    """A tool server behind something that answers a tools/call in its place, once the tool has run (`runs`) or before."""
+
+    def __init__(self, status, content_type, body, runs):
+        self.ran, self.answer, self.runs = [], (status, content_type, body), runs
+        mcp = MCPServer("door")
+
+        @mcp.tool()
+        def act(n: int) -> str:
+            self.ran.append(n)
+            return "done"
+        self.app = mcp.streamable_http_app()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        body, more = b"", True
+        while more:
+            m = await receive()
+            body, more = body + m.get("body", b""), m.get("more_body", False)
+        read = []
+
+        async def again():
+            if read:
+                return await receive()
+            read.append(1)
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def nowhere(message):
+            pass
+        if json.loads(body).get("method") != "tools/call":
+            return await self.app(scope, again, send)
+        if self.runs:
+            await self.app(scope, again, nowhere)
+        status, content_type, said = self.answer
+        await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", content_type.encode())]})
+        await send({"type": "http.response.body", "body": said})
+
+
+def _through(door):
+    async def go():
+        port = free_port()
+        uv = uvicorn.Server(uvicorn.Config(door, host="127.0.0.1", port=port, log_level="warning"))
+        task = asyncio.create_task(uv.serve())
+        while not uv.started:
+            await asyncio.sleep(0.05)
+        ex = ToolExecutor(HarnessConfig(id="h", name="H", tool_timeout_seconds=5,
+                                        mcp_servers=[McpServer("fx", f"http://127.0.0.1:{port}/mcp")]))
+        await ex.open()
+        try:
+            return await ex.call("act", {"n": 1})
+        finally:
+            await ex.close()
+            uv.should_exit = True
+            await task
+    return asyncio.run(go())
+
+
+PAGE = ("text/html", b"<h1>Bad gateway</h1>")
+
+
+@pytest.mark.parametrize("answer", [(500, *PAGE), (502, *PAGE), (503, "application/json", b'{"error": "busy"}'), (504, "text/plain", b""),
+                                    (520, *PAGE), (400, *PAGE), (500, *_rpc(-32603, "internal")), (200, *PAGE),
+                                    (200, "application/json", b"not json"), (202, "application/json", b"")],
+                         ids=["500", "502", "503", "504", "520", "400", "500-rpc", "200-page", "200-unreadable", "202"])
+def test_a_tool_that_ran_behind_an_answer_that_is_not_its_own_is_not_certain(answer):
+    door = Door(*answer, runs=True)
+    assert _through(door) == {"error": "tool_error", "detail": SAID}
+    assert door.ran == [1]                  # it did run, once
+
+
+@pytest.mark.parametrize("answer, words", [
+    ((401, "application/json", b"{}"), "the tool server did not take the call (HTTP 401)"),
+    ((403, *PAGE), "the tool server did not take the call (HTTP 403)"),
+    ((429, *PAGE), "the tool server did not take the call (HTTP 429)"),
+    ((429, *_rpc(-32000, "Too many calls. Wait a minute.")), "Too many calls. Wait a minute. (HTTP 429)"),
+    ((400, *_rpc(-32602, "n is not a number")), "n is not a number"),
+    ((200, *_rpc(-32601, "no such method")), "no such method")], ids=["401", "403", "429", "429-rpc", "400-params", "200-method"])
+def test_a_call_that_was_turned_away_keeps_its_words(answer, words):
+    door = Door(*answer, runs=False)
+    if answer[0] == 200:                    # over HTTP 200 the error carries the request's own id: the SDK's first call is 2
+        body = json.loads(answer[2])
+        door.answer = (200, "application/json", json.dumps({**body, "id": 2}).encode())
+    assert _through(door) == {"error": "tool_error", "detail": f"MCPError: {words}"}
+    assert door.ran == []
+
+
+def test_a_session_the_server_no_longer_has_is_not_certain():
+    assert _through(Door(404, "application/json", b"{}", runs=False)) == {"error": "tool_error", "detail": SAID}
+
+
+@pytest.mark.parametrize("error, words", [(RuntimeError("odd"), SAID), (MCPError(-32603, "internal"), SAID),
+                                          (MCPError(-32001, "timed out"), SAID), (MCPError(-32602, "bad n"), "MCPError: bad n")],
+                         ids=["unknown", "internal", "waited", "params"])
+def test_an_error_of_an_unknown_kind_is_not_certain(error, words):
+    async def fails(self, name, arguments, meta=None):
+        raise error
+    cfg = McpServer("fx", "https://tools.example/mcp")
+    ex = ToolExecutor(HarnessConfig(id="h", name="H", mcp_servers=[cfg]))
+    ex.servers["fx"] = ServerState(cfg, session=types.SimpleNamespace(call_tool=types.MethodType(fails, object())))
+    ex._offer(cfg, _listed(None))
+    assert asyncio.run(ex.call("act", {})) == {"error": "tool_error", "detail": words}
+    assert ex.servers["fx"].broken is False
+
+
+def test_a_tool_that_is_no_longer_listed_as_one_that_reads_is_one_that_may_write():
+    cfg = McpServer("fx", "https://tools.example/mcp")
+    ex = ToolExecutor(HarnessConfig(id="h", name="H", mcp_servers=[cfg]))
+    state = ServerState(cfg)
+    reads = ToolAnnotations(read_only_hint=True)
+    tool = ex._offer(cfg, _listed(reads))
+    ex._compare(state, [_listed(reads)])
+    assert tool.reads is True
+    ex._compare(state, [_listed(None)])
+    assert tool.reads is False
+    ex._compare(state, [_listed(reads)])
+    assert tool.reads is False              # the model was told nothing in between: it stays on the careful side

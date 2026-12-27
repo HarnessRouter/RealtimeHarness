@@ -75,8 +75,9 @@ NOTICE_WAIT_S = 0.25            # a server that says it sends the notice may sen
 NOTICE_WAITS = 2                # and after so many results in a row that brought none, it is not waited for
 UPDATE_TIMEOUT_S = 5            # the provider's answer to tools added to its session: without it, it has the ones it had
 NAMES_TOLD = 20                 # how many added tools the model is told by name
-# What the model reads of a call that was sent and whose answer never came (past the harness's limit, or its connection
-# broke): the tool may have done it. Not said of a tool its server lists as one that only reads.
+# What the model reads of a call that was sent and that the tool server itself did not answer (past the harness's limit, a
+# connection that broke, a proxy's 502): the tool may have done it. Not said of a tool its server lists as one that only
+# reads, nor of a call that surely did not run (_not_run).
 UNCERTAIN = "It isn't certain whether this was done. Check before asking again."
 CALL_ID_META = "ai.harnessrouter/tool_call_id"     # the `_meta` key of a tools/call's function call id
 
@@ -184,6 +185,11 @@ def _parameters(t) -> dict:
     return params
 
 
+def _only_reads(t) -> bool:
+    """Whether a server lists a tool as one that only reads (readOnlyHint)."""
+    return getattr(getattr(t, "annotations", None), "read_only_hint", None) is True
+
+
 def _connection_gone(e: BaseException) -> bool:
     """Whether a call's failure says the server's connection closed or broke, rather than the tool failing: the SDK's
     closed connection or unknown session, a closed stream, a network error."""
@@ -192,6 +198,44 @@ def _connection_gone(e: BaseException) -> bool:
     from mcp.shared.exceptions import ConnectionClosedError, SessionNotFoundError
     return isinstance(e, (ConnectionClosedError, SessionNotFoundError, anyio.ClosedResourceError,
                           anyio.BrokenResourceError, anyio.EndOfStream, httpx2.TransportError, ConnectionError))
+
+
+# The JSON-RPC errors that do not say a call was not run: the ones the SDK makes itself of an answer that is none (any HTTP
+# status from 400 on, a page, a body it cannot read, an SSE server's POST that failed), and a server's own word for a
+# failure of its own or a wait that ran out. Every other code is the server's answer.
+UNSURE_CODES = frozenset({-32700, -32600, -32603, -32000, -32001})
+# a call answered with one of these was turned away before any tool ran. (A 404 over a session is the SDK's
+# SessionNotFoundError, by which the harness connects again: left as it is)
+TURNED_AWAY = frozenset({401, 403, 429})
+
+
+def _not_run(e: BaseException) -> bool:
+    """Whether a call's failure says that it was not run: the server's own JSON-RPC error, or a status that turned it away."""
+    from mcp.shared.exceptions import MCPError
+    return isinstance(e, MCPError) and not _connection_gone(e) and e.error.code not in UNSURE_CODES
+
+
+def _http_client(**kwargs):
+    """The Streamable HTTP client. The SDK gives every status from 400 on one same error and drops the status; an answer that
+    turned a tool call away (TURNED_AWAY) goes to it as a JSON-RPC error with the status as its code, and the server's words."""
+    import httpx2
+
+    class Client(httpx2.AsyncClient):
+        async def send(self, request, **options):
+            r = await super().send(request, **options)
+            if r.status_code not in TURNED_AWAY or request.method != "POST":
+                return r
+            try:
+                said = json.loads(await r.aread())
+            except ValueError:
+                said = None
+            finally:
+                await r.aclose()
+            error = said.get("error") if isinstance(said, dict) and said.get("jsonrpc") else None
+            why = str((error.get("message") if isinstance(error, dict) else None) or "the tool server did not take the call")
+            return httpx2.Response(r.status_code, request=request, json={
+                "jsonrpc": "2.0", "id": None, "error": {"code": r.status_code, "message": f"{why} (HTTP {r.status_code})"}})
+    return Client(**kwargs)
 
 
 _JSON = {"string": str, "number": (int, float), "integer": int, "boolean": bool, "object": dict, "array": list, "null": type(None)}
@@ -336,7 +380,7 @@ class ToolExecutor:
             return None
         tool = Tool(name=name, server=cfg.name, remote_name=remote, description=str(t.description or t.title or remote),
                     parameters=_parameters(t),
-                    reads=getattr(getattr(t, "annotations", None), "read_only_hint", None) is True)
+                    reads=_only_reads(t))
         self.left_out.pop(remote, None)
         self.tools[name] = tool
         return tool
@@ -345,9 +389,11 @@ class ToolExecutor:
         """What a server offers now against what the model was offered of it: a tool it withdrew, or whose inputs changed.
         The model keeps the list it has; `call` goes by this."""
         now = {t.name: _parameters(t) for t in listed}
+        reads = {t.name for t in listed if _only_reads(t)}
         for tool in self.tools.values():
             if tool.server != state.config.name:
                 continue
+            tool.reads = tool.reads and tool.remote_name in reads
             self.changed.pop(tool.name, None)
             self.inputs.pop(tool.name, None)
             if tool.remote_name not in now:
@@ -463,7 +509,7 @@ class ToolExecutor:
             import httpx2
             from mcp.client.streamable_http import streamable_http_client
             timeout = httpx2.Timeout(connect=HTTP_CONNECT_S, read=read_s, write=HTTP_SEND_S, pool=HTTP_SEND_S)
-            client = await stack.enter_async_context(httpx2.AsyncClient(headers=cfg.headers or None, timeout=timeout))
+            client = await stack.enter_async_context(_http_client(headers=cfg.headers or None, timeout=timeout))
             # A network error under one request fails that request (ConnectionClosedError) and leaves the transport
             # open: the SDK's default closed it, so a read timeout under one call (30 s until 0.4.12) failed every call
             # after it at once, and every other call then under way
@@ -514,7 +560,7 @@ class ToolExecutor:
             gone = _connection_gone(e)
             if gone and state.session is session:
                 state.broken = True             # this call is not run again (the server may have run it): the next one
-            if gone and not tool.reads:
+            if not tool.reads and not _not_run(e):
                 self._uncertain(state, type(e).__name__)
                 return {"error": "tool_error", "detail": UNCERTAIN}
             return {"error": "tool_error", "detail": f"{type(e).__name__}: {e}"}        # whole: the model reads why

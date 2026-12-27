@@ -553,7 +553,9 @@ the provider's silence.
 
 A tool server whose connection closes or breaks is connected to again once, before the next call to it runs; a call
 that was under way when it broke is never run again, since the server may have run it: the model reads the same "It isn't
-certain whether this was done", or, for a tool that only reads, the error. A
+certain whether this was done", or, for a tool that only reads, the error. So does any answer that is not the tool
+server's own, such as a proxy's 502 or 504. An error of the server's own, and a call turned away with HTTP 401, 403 or 429,
+keep their words. A
 tool the server no longer offers after that, or whose inputs changed, is refused in words, and its other tools go on
 (`call.tool_server_reconnect` in the log). Since 0.4.14 the harness needs the MCP SDK 2.4 or later, whose Streamable
 HTTP client keeps its connection open when one request meets a network error, so other calls under way go on; an older
@@ -646,7 +648,7 @@ counts, codes and reasons:
 | `call.response` | Each response, as it begins (`event=created`) and as it ends (`event=done`): its `id`, `status` and `output_items`, and when it failed the provider's `type` and `code`. |
 | `call.tool_result` | Each result of the model's own tool calls, once the response that took it in has ended having said something, or completed: `ms` (how long the tool ran), `answered_by` (`response`, or `rth` when the harness asked for that response itself) and `wait_ms` (from the provider having the result to that response beginning). |
 | `call.tool_server_reconnect` | A tool server's connection closed or broke and was opened again before the next call to it: `server_index` (its place in the harness's `mcp_servers`), `result` (`ok` or `failed`) and `ms`. |
-| `call.tool_uncertain` | A tool call was sent and its answer never came, so the model was told that it isn't certain whether it was done: `server_index` and `why` (`timeout`, or the kind of error). |
+| `call.tool_uncertain` | A tool call was sent and the tool server itself did not answer it, so the model was told that it isn't certain whether it was done: `server_index` and `why` (`timeout`, or the kind of error). |
 | `call.tools_refreshed` | A tool server that said its tools changed was listed again: `server_index`, `result` (`ok`, `failed` or `timeout`), how many tools were `added` and `refused`, the `total` offered, and `ms`. |
 | `call.tools_refused` | The provider did not take the added tools, with its `code` (`timeout` when it said nothing in 5 seconds). The conversation goes on with the ones it had. |
 | `call.tools_replaced` | A brain's provider did not take added tools as an item of the input (its `status` and `code`): the request is asked again with all of them in `tools`, and so are the later ones. |
