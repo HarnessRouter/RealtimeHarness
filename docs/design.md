@@ -394,8 +394,10 @@ that way; otherwise all results go back together, followed by one `response.crea
 
 The model always gets an answer to its call: a refusal, a timeout or a server error each come back
 as the call's result, a short JSON object such as
-`{"error": "timeout", "detail": "the tool did not answer within 10 seconds"}`. The model can then say
-so. A call left unanswered stalls Gemini 3.1 Flash Live and GPT-Live's responses delegation
+`{"error": "refused", "detail": "the arguments are not JSON"}`. The model can then say
+so. A call that was sent and whose answer never came, past the limit or over a broken connection, says
+"It isn't certain whether this was done. Check before asking again." unless its server lists the tool
+as one that only reads (`readOnlyHint`). A call left unanswered stalls Gemini 3.1 Flash Live and GPT-Live's responses delegation
 outright, and the others in practice. The recorded `function_call_output` carries the same object.
 
 **A call that needs a person's approval is held, never waited on.** A server that gates some tool

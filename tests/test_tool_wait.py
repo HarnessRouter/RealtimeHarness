@@ -13,7 +13,7 @@ from fake_gemini import FakeGemini
 from realtime_harness import gemini
 from realtime_harness import tools as tools_
 from realtime_harness.config import HarnessConfig, McpServer
-from realtime_harness.tools import ToolExecutor
+from realtime_harness.tools import UNCERTAIN, ToolExecutor
 from test_gemini import _ask
 from test_gemini import serving as serving_gemini
 from test_result_answered import lines  # noqa: F401
@@ -103,7 +103,7 @@ def test_a_tool_past_the_harness_limit_is_answered_with_a_timeout_in_words_and_t
         finally:
             await ex.close()
     late, after = asyncio.run(go())
-    assert late == {"error": "timeout", "detail": "the tool did not answer within 1 second"}
+    assert late == {"error": "timeout", "detail": UNCERTAIN}
     assert after == SHIPPED
 
 
@@ -181,7 +181,7 @@ def _died_and_came_back(tmp_path, lines, variant: str = ""):
 def test_a_server_whose_connection_died_is_connected_again_once_and_the_call_it_cut_is_not_run_again(tmp_path, lines):
     first, cut_out, after, asked, out, url = _died_and_came_back(tmp_path, lines)
     assert first["status"] == "done"
-    assert cut_out["error"] == "tool_error" and cut_out["detail"].startswith("ConnectionClosedError"), cut_out
+    assert cut_out == {"error": "tool_error", "detail": UNCERTAIN}
     assert all(a["status"] == "done" for a in after), after
     assert asked == ["weather:Paris", "order_status:1", "weather:Lisbon", "order_status:2", "weather:Rome",
                      "research:tides"]                                  # the cut call ran once, and was not run again
@@ -222,7 +222,7 @@ def test_a_server_that_cannot_be_reached_again_fails_the_call_in_words_and_the_n
         finally:
             await ex.close()
     cut_out, nxt, again = asyncio.run(go())
-    assert cut_out["error"] == "tool_error"
+    assert cut_out == {"error": "tool_error", "detail": UNCERTAIN}
     assert nxt == again == {"error": "tool_error",
                             "detail": "the tool server's connection closed, and connecting to it again failed"}
     tried = [o.strip() for o in out if " - call.tool_server_reconnect " in o]

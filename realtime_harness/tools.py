@@ -75,6 +75,9 @@ NOTICE_WAIT_S = 0.25            # a server that says it sends the notice may sen
 NOTICE_WAITS = 2                # and after so many results in a row that brought none, it is not waited for
 UPDATE_TIMEOUT_S = 5            # the provider's answer to tools added to its session: without it, it has the ones it had
 NAMES_TOLD = 20                 # how many added tools the model is told by name
+# What the model reads of a call that was sent and whose answer never came (past the harness's limit, or its connection
+# broke): the tool may have done it. Not said of a tool its server lists as one that only reads.
+UNCERTAIN = "It isn't certain whether this was done. Check before asking again."
 CALL_ID_META = "ai.harnessrouter/tool_call_id"     # the `_meta` key of a tools/call's function call id
 
 
@@ -85,6 +88,7 @@ class Tool:
     remote_name: str            # the name on that server
     description: str
     parameters: dict
+    reads: bool = False         # its server says it only reads (readOnlyHint); a server that says nothing leaves it False
 
     def function(self) -> dict:
         """The tool as a realtime session's function definition."""
@@ -331,7 +335,8 @@ class ToolExecutor:
             self.left_out[remote] = "offered under a name another tool has"
             return None
         tool = Tool(name=name, server=cfg.name, remote_name=remote, description=str(t.description or t.title or remote),
-                    parameters=_parameters(t))
+                    parameters=_parameters(t),
+                    reads=getattr(getattr(t, "annotations", None), "read_only_hint", None) is True)
         self.left_out.pop(remote, None)
         self.tools[name] = tool
         return tool
@@ -501,10 +506,17 @@ class ToolExecutor:
             result = await asyncio.wait_for(session.call_tool(tool.remote_name, arguments, meta=meta), timeout)
         except asyncio.TimeoutError:
             state.waits = state.says_when_tools_change()
+            if not tool.reads:
+                self._uncertain(state, "timeout")
+                return {"error": "timeout", "detail": UNCERTAIN}
             return {"error": "timeout", "detail": f"the tool did not answer within {timeout:g} second{'' if timeout == 1 else 's'}"}
         except Exception as e:  # noqa: BLE001  # the model is told, and the record keeps it
-            if _connection_gone(e) and state.session is session:
+            gone = _connection_gone(e)
+            if gone and state.session is session:
                 state.broken = True             # this call is not run again (the server may have run it): the next one
+            if gone and not tool.reads:
+                self._uncertain(state, type(e).__name__)
+                return {"error": "tool_error", "detail": UNCERTAIN}
             return {"error": "tool_error", "detail": f"{type(e).__name__}: {e}"}        # whole: the model reads why
         state.waits = state.says_when_tools_change()
         text = output_text(result)
@@ -514,6 +526,10 @@ class ToolExecutor:
         if task and self.on_task is not None:
             self.on_task(name, task, str(call_id) if call_id else None)
         return {"status": "done", "output": text}
+
+    def _uncertain(self, state: ServerState, why: str) -> None:
+        """What the model is not told of a call whose answer never came: why, for the log."""
+        logs.line("WARNING", f"call.tool_uncertain sid={logs.code(self.sid)} server_index={state.index} why={logs.code(why)}")
 
     async def _reopen(self, state: ServerState) -> bool:
         """Connect to a server again whose connection closed or broke, once, for the call about to run on it: initialize
