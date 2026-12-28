@@ -56,6 +56,12 @@ OPERATOR_FIELDS = {"harness", "upstream", "brain"}
 # responses, with the key that made it, is told so (410 session_expired), with which bound dropped it; the server remembers
 # that for as long again (the same two bounds), and only then does the id read as one it never had. Any other key gets the
 # 404 of an id this server never had, as before. A session with a running task or a call is never dropped.
+# The longest a text turn runs, its connections to the tools included: a request's `timeout_seconds` may ask for less, and a
+# longer one is cut to this. The server's to set (RTH_TYPED_RUN_MAX_S).
+TYPED_RUN_MAX_S = 1_800
+# A streamed turn an operator placed ends when nobody has read it for this long: its stream is gone and nothing asks for the
+# response. An operator's turn is somebody's elsewhere, and that server either reads it or is gone.
+UNREAD_S = 120
 FINISHED_TTL_S = 86_400
 FINISHED_MAX = 100_000
 # How long the key of a brain handed for one text turn is remembered as used (Server._claim_brain), in seconds
@@ -228,6 +234,9 @@ class Task:
     # nothing was billed (Server._run), with that failure's type, code and param (never its words)
     attempts: int = 1
     first_attempt_error: dict | None = None
+    # the streams reading the turn now, and when the last one left or the response was last asked for (Server._unread)
+    readers: int = 0
+    read_at: float = 0.0
 
     def to_dict(self) -> dict:
         return {"id": self.id, "object": "response", "created_at": self.created_at, "status": self.status,
@@ -263,8 +272,10 @@ class StreamListener(Listener):
     async def stepped(self, step: int, calls: int) -> None:
         logs.line("INFO", f"turn.step {self._where()} step={step} tool_calls={calls}")
 
-    async def requested(self, n: int, numbers: dict) -> None:
+    async def requested(self, n: int, numbers: dict, usage: dict | None = None) -> None:
         self.requests += 1
+        if usage is not None:
+            self.task.usage = usage                # what a turn that is cut short has used until then
         logs.line("INFO", f"turn.request {self._where()} n={n} "
                           + " ".join(f"{k}={v}" for k, v in numbers.items() if v is not None))
 
@@ -439,7 +450,8 @@ def _turn_input(inp) -> tuple[list[dict], str]:
 class Server:
     def __init__(self, harnesses: list[HarnessConfig], credentials: Credentials | None, api_keys: set[str],
                  models: list[str] | None = None, operator_keys: set[str] | None = None,
-                 finished_ttl_s: float | None = None, finished_max: int | None = None):
+                 finished_ttl_s: float | None = None, finished_max: int | None = None,
+                 typed_run_max_s: float | None = None):
         # An operator key is the key of a server this harness works for (HarnessRouter). It is an API key
         # that may also hand a call or a text turn its configuration and its provider connection (_place); a
         # server with one needs no harness of its own.
@@ -459,6 +471,7 @@ class Server:
         self.finished: OrderedDict[str, float] = OrderedDict()
         self.finished_ttl_s = float(FINISHED_TTL_S if finished_ttl_s is None else finished_ttl_s)
         self.finished_max = int(FINISHED_MAX if finished_max is None else finished_max)
+        self.typed_run_max_s = float(TYPED_RUN_MAX_S if typed_run_max_s is None else typed_run_max_s)
         self.clock = time.monotonic
         self.brain_keys: dict[str, float] = {}               # sha256 of a handed brain's key -> when a turn took it
         # what was dropped, by session id, oldest first: (the key that made it, why, when, its session and response ids)
@@ -644,8 +657,11 @@ class Server:
         instructions = session.harness.instructions
         if isinstance(body.get("instructions"), str) and body["instructions"].strip():
             instructions = f"{instructions}\n\n{body['instructions']}".strip()
+        limit = min(timeout or self.typed_run_max_s, self.typed_run_max_s)
+        task.read_at = self.clock()
+        watched = operator and subscribe and not body.get("background")
         task.runner = asyncio.create_task(self._run(task, credentials, handed & {"upstream", "brain"}, earlier, text,
-                                                    instructions, max_step, timeout))
+                                                    instructions, max_step, limit, watched))
         return task, queue
 
     def _claim_brain(self, key: str) -> None:
@@ -660,7 +676,7 @@ class Server:
         self.brain_keys[k] = now
 
     async def _run(self, task: Task, credentials: Credentials, handed_ways: set[str], earlier: list[dict], text: str,
-                   instructions: str, max_step: int | None, timeout: float | None) -> None:
+                   instructions: str, max_step: int | None, limit: float, watched: bool) -> None:
         """`credentials` are this turn's way to the provider: an operator's upstream (one, or two for the retry)
         or brain, held for this turn only and forgotten when it ends (`handed_ways` names them), or this server's own. `earlier` is the
         conversation the request's input carried, after the session's own.
@@ -668,7 +684,10 @@ class Server:
         A turn that fails before anything reached the caller, with nothing billed, for a reason a new connection may not
         meet (the provider could not be reached, or failed on its own side: `_again`), is asked once more on a new
         connection, on the second upstream when the operator handed two. The response says so (`attempts`,
-        `first_attempt_error`)."""
+        `first_attempt_error`).
+
+        `limit` is the turn's time in seconds, from opening its tools on. A `watched` turn also ends when nobody reads
+        it any more (`_unread`)."""
         session = task.session
         executor = ToolExecutor(session.harness, sid=session.id)
         brain_turn = live.is_live(task.model)
@@ -719,22 +738,26 @@ class Server:
             credentials.again()
             return await attempt()
 
+        watch = asyncio.create_task(self._unread(task)) if watched else None
         try:
-            await unless_cancelled(task.cancelled, executor.open())
-            if task.cancelled.is_set():
-                result = TurnResult(status="cancelled")
-            elif timeout:
-                try:
-                    async with asyncio.timeout(timeout):
-                        result = await attempts()
-                except TimeoutError:
-                    result = TurnResult(status="incomplete", output=task.output, usage=task.usage)
-                    task.incomplete_details = {"reason": "timeout_seconds"}
-            else:
-                result = await attempts()
+            try:
+                async with asyncio.timeout(limit) as time_limit:
+                    await unless_cancelled(task.cancelled, executor.open())
+                    result = TurnResult(status="cancelled") if task.cancelled.is_set() else await attempts()
+            except TimeoutError:
+                if not time_limit.expired():
+                    raise                                   # something inside it gave up waiting, not the turn's time
+                result = TurnResult(status="incomplete", output=task.output, usage=task.usage)
+                task.incomplete_details = {"reason": "timeout_seconds"}
+                for item in task.output:
+                    if item.get("status") == "in_progress":
+                        item["status"] = "incomplete"
+                        await listener.item_done(item)
         except Exception as e:  # noqa: BLE001  # a failed task is a 200 with status failed, never a crash
             result = TurnResult(status="failed", error={"code": "harness_error", "message": f"The turn failed ({type(e).__name__})."})
         finally:
+            if watch is not None:
+                watch.cancel()
             await executor.close()
             # what an operator handed for this turn alone goes as soon as it is over, however it ended
             if handed_ways:
@@ -745,7 +768,7 @@ class Server:
             result.status = "cancelled"
         if result.output and len(result.output) >= len(task.output):
             task.output = result.output
-        task.usage = result.usage
+        task.usage = result.usage or task.usage
         task.status = result.status
         if result.status == "failed":
             err = result.error or {}
@@ -778,6 +801,17 @@ class Server:
         task.done.set()
         for q in list(task.subscribers):
             q.put_nowait(None)
+
+    async def _unread(self, task: Task) -> None:
+        """Ends an operator's streamed turn once nobody has read it for UNREAD_S: no stream is open, and nothing asked for the
+        response. A stream that comes back, or a read of the response, starts that time again."""
+        while True:
+            left = UNREAD_S if task.readers else task.read_at + UNREAD_S - self.clock()
+            if left <= 0:
+                break
+            await asyncio.sleep(left)
+        logs.line("WARNING", f"turn.unread sid={task.session.id} response={task.id} after_s={UNREAD_S:g}")
+        task.cancelled.set()
 
     @staticmethod
     def _again(task: Task, result: TurnResult) -> bool:
@@ -1280,6 +1314,7 @@ class Server:
             seq += 1
             return f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode()
 
+        task.readers += 1
         try:
             created = task.to_dict()
             created["status"] = "in_progress"
@@ -1295,6 +1330,8 @@ class Server:
                     return
                 yield line(ev)
         finally:
+            task.readers -= 1
+            task.read_at = self.clock()
             if q in task.subscribers:
                 task.subscribers.remove(q)
 
@@ -1416,7 +1453,11 @@ def create_app(server: Server) -> FastAPI:
     async def get_response(request: Request, rid: str):
         async def h():
             in_call = server.response_of_call(rid, request.state.key_id)
-            return in_call if in_call is not None else server.get(rid, request.state.key_id).to_dict()
+            if in_call is not None:
+                return in_call
+            task = server.get(rid, request.state.key_id)
+            task.read_at = server.clock()
+            return task.to_dict()
         return await guarded(request, h)
 
     @app.post("/v1/realtime/sessions")
@@ -1524,22 +1565,30 @@ def api_keys_from_env() -> set[str]:
     return _keys_from_env("RTH_API_KEYS")
 
 
+def _positive_from_env(name: str, default, kind):
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = kind(raw)
+    except ValueError:
+        value = 0
+    if not value > 0 or value == float("inf"):
+        raise ValueError(f"{name} is a positive {'whole number' if kind is int else 'number of seconds'}, not {raw!r}")
+    return value
+
+
 def finished_from_env() -> tuple[float, int]:
     """RTH_FINISHED_TTL_S (seconds, default FINISHED_TTL_S) and RTH_FINISHED_MAX (sessions, default FINISHED_MAX): how long,
     and how many, finished operator sessions are kept. ValueError, naming the variable, for one that is not a positive
     number (a whole one for the count)."""
-    def read(name: str, default, kind):
-        raw = (os.environ.get(name) or "").strip()
-        if not raw:
-            return default
-        try:
-            value = kind(raw)
-        except ValueError:
-            value = 0
-        if not value > 0 or value != value or value == float("inf"):
-            raise ValueError(f"{name} is a positive {'whole number' if kind is int else 'number of seconds'}, not {raw!r}")
-        return value
-    return read("RTH_FINISHED_TTL_S", float(FINISHED_TTL_S), float), read("RTH_FINISHED_MAX", FINISHED_MAX, int)
+    return (_positive_from_env("RTH_FINISHED_TTL_S", float(FINISHED_TTL_S), float),
+            _positive_from_env("RTH_FINISHED_MAX", FINISHED_MAX, int))
+
+
+def typed_run_from_env() -> float:
+    """RTH_TYPED_RUN_MAX_S (seconds, default TYPED_RUN_MAX_S): the longest a text turn runs. ValueError as above."""
+    return _positive_from_env("RTH_TYPED_RUN_MAX_S", float(TYPED_RUN_MAX_S), float)
 
 
 def operator_keys_from_env() -> set[str]:
