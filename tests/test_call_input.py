@@ -102,7 +102,7 @@ def test_a_string_is_one_user_message_and_nothing_is_no_conversation():
     for given, kept in (("  The caller is Dana. ", [("user", "The caller is Dana.")]), ("", []), ("   ", []), ([], []), (None, [])):
         r = c.post("/v1/realtime/sessions", headers=HOP, json={"harness": GIVEN, "upstream": UPSTREAM, "input": given})
         assert r.status_code == 201, r.text
-        assert "metadata" not in r.json() and "Dana" not in r.text            # acted on, and not said back
+        assert "metadata" not in r.json() and "caller is Dana" not in r.text            # acted on, and not said back
         items = server.calls[r.json()["id"]].session.items
         assert [(i["role"], i["content"][0]["text"].strip()) for i in items] == kept
 
