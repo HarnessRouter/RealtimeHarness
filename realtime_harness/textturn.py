@@ -64,7 +64,7 @@ class TurnResult:
         self.held = read + (wrote or 0) if read is not None else None
         await listener.requested(self.requests, {
             "input_tokens": read, "cached_tokens": cached if isinstance(cached, int) else None, "output_tokens": wrote,
-            "tools": tools, "ms": round((asyncio.get_running_loop().time() - started) * 1000)})
+            "tools": tools, "ms": round((asyncio.get_running_loop().time() - started) * 1000)}, self.usage)
 
 
 class Listener:
@@ -76,8 +76,9 @@ class Listener:
     # of `calls` tool calls the model asked for, the `step`th of the turn. Codes and numbers only: they are logged
     async def connected(self, code: str | None) -> None: ...
     async def stepped(self, step: int, calls: int) -> None: ...
-    # the `n`th model request of the turn ended, with its numbers; None where the provider gave none
-    async def requested(self, n: int, numbers: dict) -> None: ...
+    # the `n`th model request of the turn ended, with its numbers, None where the provider gave none, and the turn's
+    # `usage` until then
+    async def requested(self, n: int, numbers: dict, usage: dict | None = None) -> None: ...
 
 
 async def refresh_tools(executor: ToolExecutor, result: TurnResult, outputs: list[dict], text: Callable[[], str],

@@ -47,7 +47,7 @@ You need Python 3.11 or newer and a provider key. These steps use Gemini Live, w
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.23/realtime_harness-0.4.23-py3-none-any.whl"
+pip install "realtime-harness[webrtc,gemini] @ https://github.com/HarnessRouter/RealtimeHarness/releases/download/v0.4.24/realtime_harness-0.4.24-py3-none-any.whl"
 ```
 
 **2. Describe the harness.** A harness file says what every call runs with:
@@ -260,6 +260,8 @@ Where a limit is real, it is refused loudly, with its number:
 | A GPT-Live voice's start | 128 messages, 8,192 tokens | The voice starts with the latest that fit; the brain has all of it. The log says how many. |
 | Listing a tool server's tools again | 3 seconds, and 2 that failed | The model has the tools it had; after the second, that server is not asked again in the turn or call. |
 | The model's context | the provider's, or `context_window_tokens` | By default the call ends with `context_full`. On `drop_oldest` the harness drops the oldest of the conversation, never what the call was placed with, and each drop is a `realtime.context.dropped` event ([when_context_is_full](#when-the-models-context-is-full)). |
+| A text turn | 1,800 seconds | Settable (`RTH_TYPED_RUN_MAX_S`). It ends `incomplete` with `timeout_seconds`, with what it had made and used until then. A request's `timeout_seconds` may ask for less. |
+| A streamed text turn an operator placed that nobody reads | 120 seconds | It ends `cancelled`. An open stream, or a read of the response, keeps it running. |
 | A finished session an operator's text turn placed | 86,400 seconds, 100,000 sessions | Settable (`RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX`). A request for a dropped one gets `410 session_expired`. |
 | A call | `max_call_minutes` | The call ends with `budget`. |
 | A provider connection that drops | 2 replacements (8 resumes on Gemini) | The call ends with `provider_closed`. |
@@ -627,6 +629,7 @@ this server runs (repeat it); the first is the default, `gpt-realtime-2.1` when 
 | `RTH_SERVER_URL`, `RTH_SERVER_HARNESS`, `RTH_SERVER_TOKEN` or `RTH_SERVER_TOKEN_FILE` | A HarnessRouter server's mint, in place of any provider key ([below](#behind-a-harnessrouter-server)). |
 | `RTH_ICE_SERVERS` | STUN servers for WebRTC, comma separated, for a server behind a NAT. |
 | `RTH_LOG_LEVEL` | The level of the server's own log lines: `INFO` (the default), `DEBUG`, `WARNING` or `ERROR` ([the log](#the-log)). |
+| `RTH_TYPED_RUN_MAX_S` | The longest a text turn runs, in seconds (default 1,800). |
 | `RTH_FINISHED_TTL_S`, `RTH_FINISHED_MAX` | How long a finished session an operator's text turn placed is kept after its last turn (seconds, default 86,400), and how many are kept at most (default 100,000). A request that names a dropped one is told so (`410 session_expired`). |
 
 ### The log

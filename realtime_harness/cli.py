@@ -19,7 +19,7 @@ import sys
 from . import __version__
 from .config import ConfigError, load
 from .credentials import CredentialError, from_env
-from .uhp import Server, api_keys_from_env, create_app, finished_from_env, operator_keys_from_env
+from .uhp import Server, api_keys_from_env, create_app, finished_from_env, operator_keys_from_env, typed_run_from_env
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -43,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         finished_ttl_s, finished_max = finished_from_env()
+        typed_run_max_s = typed_run_from_env()
     except ValueError as e:
         print(f"rth: {e}", file=sys.stderr)
         return 2
@@ -62,9 +63,10 @@ def main(argv: list[str] | None = None) -> int:
     from . import logs
     level = logs.setup()
     logs.line("INFO", f"serve rth={__version__} host={args.host} port={args.port} log_level={level} "
-                      f"finished_ttl_s={finished_ttl_s:g} finished_max={finished_max}")
+                      f"finished_ttl_s={finished_ttl_s:g} finished_max={finished_max} typed_run_max_s={typed_run_max_s:g}")
     app = create_app(Server(harnesses, creds, keys, models=args.model, operator_keys=operators,
-                            finished_ttl_s=finished_ttl_s, finished_max=finished_max))
+                            finished_ttl_s=finished_ttl_s, finished_max=finished_max,
+                            typed_run_max_s=typed_run_max_s))
     # GPT-Live's start is counted exactly once o200k_base is loaded (the `tokens` extra); loading may fetch it once, so it is
     # done beside the server, and a call that comes first is counted by the estimate (live.py ESTIMATE_SHARE)
     import threading

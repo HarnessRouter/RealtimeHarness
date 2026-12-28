@@ -331,7 +331,7 @@ class Heard(Listener):
     def __init__(self):
         self.requests = []
 
-    async def requested(self, n, numbers):
+    async def requested(self, n, numbers, usage=None):
         self.requests.append((n, numbers))
 
 
