@@ -27,12 +27,13 @@ class ToolServer:
 
     def __init__(self):
         self.calls: list[dict] = []
+        self.weather = lambda city: {"city": city, "sky": "clear", "celsius": 18}
         mcp = MCPServer("recording")
 
         @mcp.tool()
         def weather(city: str) -> dict:
             """The current weather in a city."""
-            return {"city": city, "sky": "clear", "celsius": 18}
+            return self.weather(city)
         self._app = mcp.streamable_http_app()
 
     async def __call__(self, scope, receive, send):

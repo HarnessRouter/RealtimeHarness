@@ -816,6 +816,7 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
         _rth_audio = None           # the caller's audio held while the connection cannot take it (HeldAudio)
         # drop_oldest (window.py): the conversation as the provider holds it, or None on a call that drops none of it
         _rth_window: window_.Window | None = None
+        _rth_room = None            # what the conversation has left for tools' answers (room.Room)
         _rth_placed: frozenset = frozenset()    # the ids of the items this connection was seeded with from the call's start
         _rth_drops: frozenset = frozenset()     # the event ids of the harness's deletes, to know a refusal of one
         _rth_refit = False          # an answer refused for a full context is asked for again, after a drop, and not done yet
@@ -1304,6 +1305,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
             self._rth_stop_waiting()            # and what an answer is still owed to
             if self._rth_window is not None:
                 self._rth_window.started()      # it reads what the conversation holds now
+            if self._rth_room is not None:
+                self._rth_room.asked()
             await super()._handle_evt_response_created(evt)
 
         async def _rth_put(self, *items) -> bool:
@@ -1492,6 +1495,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 delete = ev.ConversationItemDeleteEvent(item_id=item.id)
                 self._rth_drops = self._rth_drops | {delete.event_id}
                 await self.send_client_event(delete)        # and the window forgets it
+            if self._rth_room is not None:
+                self._rth_room.freed(sum(i.tokens or 0 for i in gone))
             entry = window_.dropped(trigger, "realtime", len(gone), sum(i.tokens or 0 for i in gone), w, w.read,
                                     w.estimate(), w.placed_count())
             logs.line("INFO", window_.log_line(self._rth_sid, entry))
@@ -1532,6 +1537,8 @@ def _seeded(cls, earlier: list[dict], connections: "Callable[[], Awaitable[Conne
                 logs.line("WARNING", f"call.context_full sid={self._rth_sid} code={logs.code(failed.get('code'))}")
             again = False                       # refused for a full context, it is asked for again after a drop
             usage, self._rth_usage = self._rth_usage, None
+            if self._rth_room is not None and isinstance(usage, dict):
+                self._rth_room.read(int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0))
             once, self._rth_once = self._rth_once, False
             if self._rth_window is not None:
                 # what the model read for this response, and what it wrote. Before Pipecat's own handling, which may ask for
@@ -1970,6 +1977,14 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         llm, context = await provider_service(credentials, model, harness, functions, instructions, opened,
                                               earlier=context_messages(history or []), greet=greet)
         llm._rth_sid = record.session_id
+        # what the conversation has left for tools' answers: counted from its text until the provider says what it read
+        setup = window_.count(instructions or "") + window_.count(json.dumps(functions, default=str))
+
+        def room_from(messages: list[dict]) -> None:
+            executor.room.restart(setup + window_.count(json.dumps(messages, default=str, ensure_ascii=False)))
+        room_from(context_messages(history or []))
+        llm._rth_room = executor.room
+        executor.room.of(getattr(llm, "_rth_brain", llm))
         llm._rth_over = over
         record.when_context_is_full = harness.when_context_is_full
         logs.line("INFO", f"call.setup sid={record.session_id} harness={logs.code(record.harness_id)} model={logs.code(model)} "
@@ -2070,6 +2085,8 @@ async def run_call(device, *, harness, credentials: Credentials, model: str, rec
         async def replace_connection(**how) -> None:
             """A new provider connection, started from what was said so far; without one the call ends."""
             said = context_messages(list(history or []) + [dict(i) for t in record.turns for i in t.input + t.output])
+            if not how.get("keep_brain"):
+                room_from(said)                     # it holds what was said, and no tool's answer
             try:
                 ok = await llm._rth_replace(said, **how)
             except Exception:  # noqa: BLE001  # no new connection (the mint refused): the call cannot go on

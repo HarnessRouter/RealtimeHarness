@@ -107,6 +107,7 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
 
         _rth_dropped = None
         _rth_over = None            # run_call's: set once the call is over; a wait for the session ends with it
+        _rth_room = None            # what the conversation has left for tools' answers (room.Room)
         _rth_images = None          # the image tokens of the usageMetadata being handled (Pipecat drops them)
 
         def __init__(self, context, **kw):
@@ -255,6 +256,8 @@ def gemini_service(connections, model: str, harness, functions: list[dict], inst
             # read here from the same usageMetadata, in the wire's names, the way a typed turn reads them
             um = message.usage_metadata
             self._rth_images = gemini.image_usage(um.model_dump(by_alias=True, mode="json", exclude_none=True)) if um else None
+            if um and self._rth_room is not None:
+                self._rth_room.read((um.prompt_token_count or 0) + (um.response_token_count or 0))
             await super()._handle_msg_usage_metadata(message)
 
         async def start_llm_usage_metrics(self, tokens):

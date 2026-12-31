@@ -362,6 +362,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     def brain_dropped(ctx, trigger: str, positions: list[int], freed: int) -> None:
         """Takes the oldest out of the brain's conversation, and says so in the record and the log."""
         without(ctx, positions)
+        if llm._rth_room is not None:
+            llm._rth_room.freed(freed)
         entry = window_.dropped(trigger, "brain", len(positions), freed, trim, trim.read, trim.estimate(ctx.messages),
                                 trim.placed)
         logs.line("INFO", window_.log_line(llm._rth_sid, entry))
@@ -378,6 +380,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                 if positions:
                     brain_dropped(frame.context, "proactive", positions, freed)
                 trim.asked(frame.context.messages)
+            if llm._rth_room is not None:
+                llm._rth_room.asked()
             refit["failed"] = False
             grown["asked"] = bool(grown["items"])       # this request has the tools added so far
             held[:] = given
@@ -470,6 +474,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
         _rth_on_dropped = None                     # drop_oldest: told each drop of the brain's oldest (CallRecord.dropped)
         _rth_refused = None                        # (message, param): the provider refused the session's own set-up (call._seeded)
         _rth_on_unsaid = None                      # (text): an answer the voice never said (CallRecord.model_unsaid)
+        _rth_room = None                           # what the brain's conversation has left for tools' answers (room.Room)
         _rth_on_brain_usage = None                 # (tokens, model): one response of the brain (CallRecord.brain_usage)
         _rth_on_voice_seconds = None               # (seconds): that much more of the voice (CallRecord.voice_seconds)
         _rth_seconds = 0.0                         # what this connection's session has reported so far
@@ -954,6 +959,7 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
                delegation=ClientDelegation(backend=worker))
     context = LLMContext([])                    # the voice's side: what the aggregators record; no tools
     llm._rth_context = context
+    llm._rth_brain = brain_llm                  # whose conversation the tools' answers go into
 
     # the brain runs in a pipeline of its own, which the call's recorder does not see: its count is taken at the source
     report = brain_llm.start_llm_usage_metrics
@@ -961,6 +967,8 @@ def live_service(connections: "Callable[[], Awaitable[Connection]]", first: "Con
     async def metered(tokens):
         if trim is not None:
             trim.after(int(getattr(tokens, "prompt_tokens", 0) or 0))      # what the brain read for the request
+        if llm._rth_room is not None:
+            llm._rth_room.read(int(getattr(tokens, "prompt_tokens", 0) or 0) + int(getattr(tokens, "completion_tokens", 0) or 0))
         if llm._rth_on_brain_usage is not None:
             llm._rth_on_brain_usage(tokens, brain.model)
         await report(tokens)

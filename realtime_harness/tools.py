@@ -41,6 +41,8 @@ from dataclasses import dataclass, field
 
 from . import logs
 from .config import HarnessConfig, McpServer
+from .room import ANSWER_TOKENS_META, Room
+from .window import count
 
 
 def streamable_options(client) -> dict:
@@ -349,6 +351,15 @@ class ToolExecutor:
     reserved: set[str] = field(default_factory=set)             # names the harness's own tools have: never a server's
     grows: bool = True          # the provider takes more tools in a session under way (Gemini Live does not)
     refreshing: asyncio.Lock = field(default_factory=asyncio.Lock)
+    room: Room = field(init=False)      # what the conversation has left for answers
+
+    def __post_init__(self):
+        self.room = Room(self.harness.context_reserve_percent)
+
+    def round(self, calls: int, held: int | None, text: Callable[[], str]) -> None:
+        """A typed turn's request asks for `calls` calls: its conversation holds `held` tokens, else what `text` counts."""
+        self.room.restart(held if held is not None else count(text()))
+        self.room.expect(calls)
 
     async def open(self) -> None:
         """Connect to the harness's enabled servers, at once, and list their tools. Each server's
@@ -541,6 +552,21 @@ class ToolExecutor:
         """Run one call and return its output object, which is also what the record keeps. `call_id` is the
         provider's id for the function call, sent with it as CALL_ID_META; None when the provider gave none."""
         tool = self.tools.get(name)
+        share, tokens = self.room.take(self._answer_window(tool))
+        try:
+            out = await self._call(tool, name, arguments, call_id, tokens)
+        finally:
+            self.room.give_back(share)          # however it ended: what it answered is counted instead
+        self.room.answered(count(json.dumps(out, ensure_ascii=False)))
+        return out
+
+    def _answer_window(self, tool: Tool | None) -> int:
+        """The window a tool's server is to be told the room of; 0 for a server that is not told."""
+        given = self.servers[tool.server].config.answer_window_tokens if tool is not None else 0
+        return min(given, self.harness.context_window_tokens or given)
+
+    async def _call(self, tool: Tool | None, name: str, arguments: str | dict, call_id: str | None,
+                    answer_tokens: int | None) -> dict:
         if tool is None:
             why = self.left_out.get(name)
             return {"error": "refused", "detail": f"the tool {name!r} is {why}" if why else f"no tool named {name!r} in this call"}
@@ -561,9 +587,11 @@ class ToolExecutor:
             return {"error": "refused", "detail": f"the tool {name!r} takes different inputs than this call was set up with"}
         session = state.session
         timeout = self.harness.tool_timeout_seconds
-        meta = {CALL_ID_META: str(call_id)} if call_id else None
+        meta = {CALL_ID_META: str(call_id)} if call_id else {}
+        if answer_tokens is not None:
+            meta[ANSWER_TOKENS_META] = answer_tokens
         try:
-            result = await asyncio.wait_for(session.call_tool(tool.remote_name, arguments, meta=meta), timeout)
+            result = await asyncio.wait_for(session.call_tool(tool.remote_name, arguments, meta=meta or None), timeout)
         except asyncio.TimeoutError:
             state.waits = state.says_when_tools_change()
             if not tool.reads:
