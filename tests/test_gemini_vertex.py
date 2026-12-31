@@ -107,6 +107,9 @@ def test_a_typed_turn_on_google_cloud_runs_the_tool_and_counts_what_was_said(mcp
                 def functions(self):
                     return [{"name": "weather", "description": "w", "parameters": {"type": "object", "properties": {}}}]
 
+                def round(self, calls, held, text):
+                    assert calls == 1 and text()
+
                 async def call(self, name, args, call_id):
                     return {"output": "18 degrees"}
 
