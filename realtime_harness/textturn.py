@@ -229,6 +229,9 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
         steps = 0
         waits = list(calls_.ROOM_WAITS_S)
         while True:
+            if cancelled.is_set():
+                result.status = "cancelled"
+                return result
             given, started = len(result.output), asyncio.get_running_loop().time()
             await send({"type": "response.create", "response": {"output_modalities": TEXT_OUT}})
             try:
@@ -244,6 +247,9 @@ async def run_text_turn(conn: Connection, *, instructions: str, executor: ToolEx
                 result.status = "cancelled"
                 return result
             waits = list(calls_.ROOM_WAITS_S)
+            if cancelled.is_set():
+                result.status = "cancelled"
+                return result
             if outcome != "completed":
                 result.status = outcome
                 return result

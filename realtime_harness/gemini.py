@@ -392,7 +392,9 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
         await send({"clientContent": {"turns": history_contents(history) + [
             {"role": "user", "parts": [{"text": text}]}], "turnComplete": True}})
         steps = 0
-        awaiting_answer = False             # results were sent and the model has not spoken since
+        pending_calls: list[dict] = []
+        late_end_possible = False
+        started = loop.time()
         answered_at: float | None = None    # when the model's answer was complete (generationComplete)
         cancel_sent: float | None = None
         last = loop.time()
@@ -406,17 +408,25 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                 await close_message("incomplete")
                 result.status = "cancelled"
                 return result
-            if answered_at is not None and now - answered_at >= USAGE_WAIT_S:
-                return result                                       # the answer is whole; its usage never came
-            try:
-                m = await recv(0.25)
-            except asyncio.TimeoutError:
-                if now - last >= EVENT_TIMEOUT_S:
-                    raise
-                continue
+            missing_end = cancel_sent is None and answered_at is not None and now - answered_at >= USAGE_WAIT_S
+            if missing_end:
+                if not pending_calls:
+                    return result                # the answer is whole and no tools are waiting
+                # A spoken preamble can end before the tool runs. Continue without a usage
+                # report for this generation, never count the preamble as the final answer.
+                m = {}
+            else:
+                try:
+                    m = await recv(0.25)
+                except asyncio.TimeoutError:
+                    if now - last >= EVENT_TIMEOUT_S:
+                        raise
+                    continue
             last = loop.time()
             sc = m.get("serverContent") if isinstance(m.get("serverContent"), dict) else {}
             said = (sc.get("outputTranscription") or {}).get("text") if isinstance(sc.get("outputTranscription"), dict) else None
+            if said or m.get("toolCall"):
+                late_end_possible = False
             if said:
                 if message[0] is None:
                     message[0] = _new_item("message")
@@ -424,14 +434,12 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                     await listener.item_added(message[0])
                 message[0]["content"][0]["text"] += said
                 await listener.text_delta(message[0], said)
-                awaiting_answer = False
                 answered_at = None
-            if sc.get("generationComplete") and not awaiting_answer and message[0] is not None:
+            if sc.get("generationComplete") and (message[0] is not None or pending_calls):
                 await close_message()
                 answered_at = loop.time()
             if isinstance(m.get("toolCall"), dict) and cancel_sent is None:
                 await close_message()
-                calls = []
                 for fc in m["toolCall"].get("functionCalls") or []:
                     if not isinstance(fc, dict):
                         continue
@@ -441,39 +449,59 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                     result.output.append(item)
                     await listener.item_added(item)
                     await listener.item_done(item)
-                    calls.append(item)
-                if calls:
-                    steps += 1
-                    await listener.stepped(steps, len(calls))
-                    if max_step is not None and steps > max_step:
-                        result.status = "incomplete"            # the step budget ended the turn (Tasks §1.4)
-                        return result
-                    executor.round(len(calls), None, lambda: instructions + json.dumps(
-                        [executor.functions(), history, text, result.output], default=str))
-                    outs = await asyncio.gather(*(executor.call(c["name"], c["arguments"], c["call_id"] or None)
-                                                  for c in calls))
-                    responses = []
-                    for c, out in zip(calls, outs):
-                        item = _new_item("function_call_output")
-                        item.update(call_id=c["call_id"], output=json.dumps(out, ensure_ascii=False))
-                        result.output.append(item)
-                        await listener.item_added(item)
-                        await listener.item_done(item)
-                        responses.append({"id": c["call_id"], "name": c["name"], "response": response_of(out)})
-                    await send({"toolResponse": {"functionResponses": responses}})
-                    awaiting_answer, answered_at = True, None
-                    # the provider's silence counts from when it has the results: the tools' own time is bounded by the
-                    # harness's tool_timeout_seconds alone, and a call longer than EVENT_TIMEOUT_S failed the turn here
-                    # as soon as it answered
-                    last = loop.time()
-            if sc.get("turnComplete"):
-                result.usage = add_usage(result.usage, usage_of(m.get("usageMetadata")))
-                if cancel_sent is not None:
+                    pending_calls.append(item)
+            # Non-blocking tools get a separate generation. Wait for its account before running
+            # them. A blocking tool is inside a single response and must answer to finish it.
+            complete = missing_end or sc.get("turnComplete")
+            if complete:
+                usage = usage_of(m.get("usageMetadata"))
+                result.usage = add_usage(result.usage, usage)
+                await result.asked(listener, usage, len(executor.functions()), started)
+                if cancel_sent is not None or cancelled.is_set():
                     await close_message("incomplete")
                     result.status = "cancelled"
                     return result
-                if awaiting_answer and nonblocking:
-                    continue                # a NON_BLOCKING call: the answer to its result is the next generation
+                if late_end_possible:
+                    # The previous generation ended after we sent the tool result. We have
+                    # counted its usage, but the model still owes the caller an answer.
+                    late_end_possible = False
+                    continue
+            if pending_calls and (complete or not nonblocking) and cancel_sent is None:
+                calls, pending_calls = pending_calls, []
+                if cancelled.is_set():
+                    result.status = "cancelled"
+                    return result
+                steps += 1
+                await listener.stepped(steps, len(calls))
+                if max_step is not None and steps > max_step:
+                    result.status = "incomplete"            # the step budget ended the turn (Tasks §1.4)
+                    return result
+                executor.round(len(calls), None, lambda: instructions + json.dumps(
+                    [executor.functions(), history, text, result.output], default=str))
+                outs = await asyncio.gather(*(executor.call(c["name"], c["arguments"], c["call_id"] or None)
+                                              for c in calls))
+                responses = []
+                for c, out in zip(calls, outs):
+                    item = _new_item("function_call_output")
+                    item.update(call_id=c["call_id"], output=json.dumps(out, ensure_ascii=False))
+                    result.output.append(item)
+                    await listener.item_added(item)
+                    await listener.item_done(item)
+                    responses.append({"id": c["call_id"], "name": c["name"], "response": response_of(out)})
+                if cancelled.is_set():
+                    result.status = "cancelled"
+                    return result
+                await send({"toolResponse": {"functionResponses": responses}})
+                late_end_possible = missing_end
+                if complete:
+                    started = loop.time()
+                answered_at = None
+                # the provider's silence counts from when it has the results: the tools' own time is bounded by the
+                # harness's tool_timeout_seconds alone, and a call longer than EVENT_TIMEOUT_S failed the turn here
+                # as soon as it answered
+                last = loop.time()
+                continue
+            if complete:
                 await close_message()
                 return result
             elif sc.get("interrupted") and cancel_sent is not None:

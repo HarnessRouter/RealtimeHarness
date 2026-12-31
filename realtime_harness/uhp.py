@@ -275,7 +275,10 @@ class StreamListener(Listener):
     async def requested(self, n: int, numbers: dict, usage: dict | None = None) -> None:
         self.requests += 1
         if usage is not None:
-            self.task.usage = usage                # what a turn that is cut short has used until then
+            # A snapshot of the whole typed turn, including any previous tool rounds.
+            self.task.usage = usage
+            self.task.publish({"type": "response.usage", "response_id": self.task.id, "usage": dict(usage)})
+            await asyncio.sleep(0)  # let waiting readers see the total before dispatching more work
         logs.line("INFO", f"turn.request {self._where()} n={n} "
                           + " ".join(f"{k}={v}" for k, v in numbers.items() if v is not None))
 
@@ -424,6 +427,23 @@ def _call_input(inp) -> list[dict]:
     if isinstance(inp, list):
         return _said(inp)
     raise UhpError(400, "invalid_input", "input is a string or a list of input items.", param="input")
+
+
+def _replayable(output: list[dict]) -> list[dict]:
+    """A step limit can leave a tool request without a result. Keep it in the response,
+    but skip it in future model input. Some providers reuse an empty call id."""
+    from collections import Counter
+
+    answers = Counter(i.get("call_id") for i in output if i.get("type") == "function_call_output")
+    kept = []
+    for item in output:
+        if item.get("type") == "function_call":
+            cid = item.get("call_id")
+            if not answers[cid]:
+                continue
+            answers[cid] -= 1
+        kept.append(item)
+    return kept
 
 
 def _turn_input(inp) -> tuple[list[dict], str]:
@@ -780,7 +800,8 @@ class Server:
         if result.status == "incomplete" and task.incomplete_details is None:
             task.incomplete_details = {"reason": "max_step"}
         if result.status in ("completed", "incomplete"):
-            session.items += earlier + [user_item] + [dict(i) for i in task.output]
+            replay = _replayable(task.output) if result.status == "incomplete" else task.output
+            session.items += earlier + [user_item] + [dict(i) for i in replay]
         session.last_response_id = task.id
         session.running = None
         if session.expires:

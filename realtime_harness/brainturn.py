@@ -180,6 +180,9 @@ async def _turn(brain: Brain, result: TurnResult, *, api: str, effort: str, inst
                         known = True
                         if not appends:
                             replaces_tools(brain.base_url, brain.model)
+                if cancelled.is_set():
+                    result.status = "cancelled"
+                    return result
                 if result.status != "completed" or not calls:
                     return result
                 steps += 1
