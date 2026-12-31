@@ -79,6 +79,9 @@ class McpServer:
     # its tools may start tasks (tools.py TASK_META): said by whoever wrote this entry, never by the server itself, so no
     # other server's result can make a call look as if work were going on
     starts_tasks: bool = False
+    # above 0: each call to it says how much the conversation still has room for (room.py), and this is the window of the
+    # model that reads the answers. Said by whoever wrote this entry; no other server is told
+    answer_window_tokens: int = 0
 
     @classmethod
     def from_dict(cls, d: dict, env: bool = True) -> "McpServer":
@@ -92,10 +95,12 @@ class McpServer:
         if transport not in ("http", "sse"):
             raise ConfigError(f"MCP server {name!r}: transport is http or sse, not {transport!r}")
         headers = {str(k): (_env(str(v)) if env else str(v)) for k, v in (d.get("headers") or {}).items()}
+        window = d.get("answer_window_tokens")
         return cls(name=name, url=url, transport=transport, headers=headers,
                    enabled=bool(d.get("enabled", True)),
                    disabled_tools=[str(t) for t in d.get("disabled_tools") or d.get("disabledTools") or []],
-                   starts_tasks=d.get("starts_tasks") is True)
+                   starts_tasks=d.get("starts_tasks") is True,
+                   answer_window_tokens=window if type(window) is int and window > 0 else 0)
 
 
 @dataclass

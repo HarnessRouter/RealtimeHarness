@@ -448,6 +448,8 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                     if max_step is not None and steps > max_step:
                         result.status = "incomplete"            # the step budget ended the turn (Tasks §1.4)
                         return result
+                    executor.round(len(calls), None, lambda: instructions + json.dumps(
+                        [executor.functions(), history, text, result.output], default=str))
                     outs = await asyncio.gather(*(executor.call(c["name"], c["arguments"], c["call_id"] or None)
                                                   for c in calls))
                     responses = []
