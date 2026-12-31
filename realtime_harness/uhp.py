@@ -429,6 +429,23 @@ def _call_input(inp) -> list[dict]:
     raise UhpError(400, "invalid_input", "input is a string or a list of input items.", param="input")
 
 
+def _replayable(output: list[dict]) -> list[dict]:
+    """A step limit can leave a tool request without a result. Keep it in the response,
+    but skip it in future model input. Some providers reuse an empty call id."""
+    from collections import Counter
+
+    answers = Counter(i.get("call_id") for i in output if i.get("type") == "function_call_output")
+    kept = []
+    for item in output:
+        if item.get("type") == "function_call":
+            cid = item.get("call_id")
+            if not answers[cid]:
+                continue
+            answers[cid] -= 1
+        kept.append(item)
+    return kept
+
+
 def _turn_input(inp) -> tuple[list[dict], str]:
     """A request's input: the earlier conversation it carries, as the session's items, and the user's new text.
 
@@ -783,7 +800,8 @@ class Server:
         if result.status == "incomplete" and task.incomplete_details is None:
             task.incomplete_details = {"reason": "max_step"}
         if result.status in ("completed", "incomplete"):
-            session.items += earlier + [user_item] + [dict(i) for i in task.output]
+            replay = _replayable(task.output) if result.status == "incomplete" else task.output
+            session.items += earlier + [user_item] + [dict(i) for i in replay]
         session.last_response_id = task.id
         session.running = None
         if session.expires:

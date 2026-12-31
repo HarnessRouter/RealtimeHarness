@@ -407,14 +407,20 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                 await close_message("incomplete")
                 result.status = "cancelled"
                 return result
-            if answered_at is not None and now - answered_at >= USAGE_WAIT_S:
-                return result                                       # the answer is whole; its usage never came
-            try:
-                m = await recv(0.25)
-            except asyncio.TimeoutError:
-                if now - last >= EVENT_TIMEOUT_S:
-                    raise
-                continue
+            missing_end = cancel_sent is None and answered_at is not None and now - answered_at >= USAGE_WAIT_S
+            if missing_end:
+                if not pending_calls:
+                    return result                # the answer is whole and no tools are waiting
+                # A spoken preamble can end before the tool runs. Continue without a usage
+                # report for this generation, never count the preamble as the final answer.
+                m = {}
+            else:
+                try:
+                    m = await recv(0.25)
+                except asyncio.TimeoutError:
+                    if now - last >= EVENT_TIMEOUT_S:
+                        raise
+                    continue
             last = loop.time()
             sc = m.get("serverContent") if isinstance(m.get("serverContent"), dict) else {}
             said = (sc.get("outputTranscription") or {}).get("text") if isinstance(sc.get("outputTranscription"), dict) else None
@@ -426,7 +432,7 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                 message[0]["content"][0]["text"] += said
                 await listener.text_delta(message[0], said)
                 answered_at = None
-            if sc.get("generationComplete") and message[0] is not None:
+            if sc.get("generationComplete") and (message[0] is not None or pending_calls):
                 await close_message()
                 answered_at = loop.time()
             if isinstance(m.get("toolCall"), dict) and cancel_sent is None:
@@ -443,7 +449,7 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                     pending_calls.append(item)
             # Non-blocking tools get a separate generation. Wait for its account before running
             # them. A blocking tool is inside a single response and must answer to finish it.
-            complete = sc.get("turnComplete")
+            complete = missing_end or sc.get("turnComplete")
             if complete:
                 usage = usage_of(m.get("usageMetadata"))
                 result.usage = add_usage(result.usage, usage)
