@@ -70,9 +70,16 @@ def test_usage_precedes_next_round_and_survives_cancel(kind, cancel, mcp_url, mo
         assert first["usage"]["total_tokens"] < last["usage"]["total_tokens"]
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-def test_gemini_speaks_after_call_but_never_reports_the_first_usage(mcp_url, monkeypatch, cancel):
+@pytest.mark.parametrize("ending", ["missing", "late", "cancel"])
+def test_gemini_speaks_after_call_but_the_first_usage_does_not_arrive_on_time(mcp_url, monkeypatch, ending):
+    cancel = ending == "cancel"
+
     class MissingEnd(gemini.FakeGemini):
+        async def _respond(self, conn, send, after_tool=False):
+            if after_tool and ending == "late":
+                await send(self.delayed)
+            await super()._respond(conn, send, after_tool)
+
         async def _call(self, conn, send, decl, args):
             async def drop_end(event):
                 content = event.get("serverContent", {})
@@ -81,6 +88,7 @@ def test_gemini_speaks_after_call_but_never_reports_the_first_usage(mcp_url, mon
                 if not content.get("turnComplete"):
                     await send(event)
                 else:
+                    self.delayed = event
                     ready.set()
             await super()._call(conn, drop_end, decl, args)
 
@@ -108,7 +116,9 @@ def test_gemini_speaks_after_call_but_never_reports_the_first_usage(mcp_url, mon
     assert bool(pending) == cancel
     assert sum(i["type"] == "function_call_output" for i in result["output"]) == int(not cancel)
     if not cancel:
-        assert result["output"][-1]["content"][0]["text"] == "Lisbon is clear and 18 degrees."
+        assert [i["content"][0]["text"] for i in result["output"] if i["type"] == "message"] == [
+            "Let me check.", "Lisbon is clear and 18 degrees."]
+        assert result["usage"]["output_tokens"] == (30 + 37) + ((10 + 37) if ending == "late" else 0)
 
 
 def test_resume_after_max_step_replays_only_answered_calls(mcp_url):

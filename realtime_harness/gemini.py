@@ -393,6 +393,7 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
             {"role": "user", "parts": [{"text": text}]}], "turnComplete": True}})
         steps = 0
         pending_calls: list[dict] = []
+        late_end_possible = False
         started = loop.time()
         answered_at: float | None = None    # when the model's answer was complete (generationComplete)
         cancel_sent: float | None = None
@@ -424,6 +425,8 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
             last = loop.time()
             sc = m.get("serverContent") if isinstance(m.get("serverContent"), dict) else {}
             said = (sc.get("outputTranscription") or {}).get("text") if isinstance(sc.get("outputTranscription"), dict) else None
+            if said or m.get("toolCall"):
+                late_end_possible = False
             if said:
                 if message[0] is None:
                     message[0] = _new_item("message")
@@ -458,6 +461,11 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                     await close_message("incomplete")
                     result.status = "cancelled"
                     return result
+                if late_end_possible:
+                    # The previous generation ended after we sent the tool result. We have
+                    # counted its usage, but the model still owes the caller an answer.
+                    late_end_possible = False
+                    continue
             if pending_calls and (complete or not nonblocking) and cancel_sent is None:
                 calls, pending_calls = pending_calls, []
                 if cancelled.is_set():
@@ -484,6 +492,7 @@ async def run_text_turn(conn, *, instructions: str, executor, history: list[dict
                     result.status = "cancelled"
                     return result
                 await send({"toolResponse": {"functionResponses": responses}})
+                late_end_possible = missing_end
                 if complete:
                     started = loop.time()
                 answered_at = None
