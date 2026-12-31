@@ -275,7 +275,10 @@ class StreamListener(Listener):
     async def requested(self, n: int, numbers: dict, usage: dict | None = None) -> None:
         self.requests += 1
         if usage is not None:
-            self.task.usage = usage                # what a turn that is cut short has used until then
+            # A snapshot of the whole typed turn, including any previous tool rounds.
+            self.task.usage = usage
+            self.task.publish({"type": "response.usage", "response_id": self.task.id, "usage": dict(usage)})
+            await asyncio.sleep(0)  # let waiting readers see the total before dispatching more work
         logs.line("INFO", f"turn.request {self._where()} n={n} "
                           + " ".join(f"{k}={v}" for k, v in numbers.items() if v is not None))
 

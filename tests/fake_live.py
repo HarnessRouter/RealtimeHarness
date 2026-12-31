@@ -373,6 +373,15 @@ class FakeBrain:
             self.auth.append(request.headers.get("api-key") or request.headers.get("authorization"))
             a = self._answer(body)
             cid, model = _id("chatcmpl"), body.get("model")
+            if not body.get("stream"):  # typed brain turns ask for a single JSON completion
+                message = {"role": "assistant", "content": a.get("text")}
+                if "call" in a:
+                    name, args = a["call"]
+                    message["tool_calls"] = [{"id": _id("call"), "type": "function",
+                                              "function": {"name": name, "arguments": json.dumps(args)}}]
+                return {"id": cid, "model": model, "choices": [{"index": 0, "message": message}],
+                        "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50}}
+
 
             def chunk(delta: dict, finish=None) -> str:
                 return "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk", "created": 0,
